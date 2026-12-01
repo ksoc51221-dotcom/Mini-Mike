@@ -5,7 +5,7 @@ extension FeatureTests {
     /// flow with a fake model, and the interactive graph spec check (`TeachGraph`). Never calls Claude.
     static func teachGraphChecks(_ check: (String, Bool) -> Void) {
         // MARK: The checker, on hand-made SVGs
-        func svg(_ body: String, w: Int = 640, h: Int = 360) -> String {
+        func svg(_ body: String, w: Int = 480, h: Int = 270) -> String {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \(w) \(h)\"><rect width=\"\(w)\" height=\"\(h)\" fill=\"#17181B\"/>\(body)</svg>"
         }
         func text(_ s: String, x: Int, y: Int, size: Int = 18, anchor: String? = nil) -> String {
@@ -15,7 +15,7 @@ extension FeatureTests {
             + "<rect x=\"32\" y=\"100\" width=\"200\" height=\"60\"/>" + text("Higher demand", x: 132, y: 136, anchor: "middle")
             + text("P₁", x: 400, y: 200) + text("P₂", x: 400, y: 240)))
         check("layout check: a clean picture has no problems; labels and shapes are counted (the background rect is not a shape)",
-              clean.isClean && clean.labels == 4 && clean.shapes == 1 && clean.viewBox == CGRect(x: 0, y: 0, width: 640, height: 360))
+              clean.isClean && clean.labels == 4 && clean.shapes == 1 && clean.viewBox == CGRect(x: 0, y: 0, width: 480, height: 270))
         let overlap = SVGLayout.check(svg(text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124)))
         check("layout check: two labels on top of each other are flagged, naming both and the place",
               overlap.problems.count == 1 && overlap.problems[0].contains("'P1' at (40, 120)") && overlap.problems[0].contains("'P2'")
@@ -23,29 +23,31 @@ extension FeatureTests {
         let touching = SVGLayout.check(svg(text("First line", x: 40, y: 100) + text("Second line", x: 40, y: 122)
             + text("Left", x: 40, y: 200) + text("Right", x: 140, y: 200)))
         check("layout check: lines 22 apart and labels side by side are fine", touching.isClean)
-        let past = SVGLayout.check(svg(text("Quantity demanded", x: 560, y: 340)))
+        let past = SVGLayout.check(svg(text("Quantity demanded", x: 440, y: 250)))
         check("layout check: text past the right edge is flagged", past.problems.count == 1 && past.problems[0].contains("'Quantity demanded'")
               && past.problems[0].contains("right edge"))
         let left = SVGLayout.check(svg(text("Quantity demanded", x: 30, y: 200, anchor: "end")))
         check("layout check: text-anchor end runs past the left edge, and middle is measured from its centre",
               left.problems.count == 1 && left.problems[0].contains("left edge")
-              && SVGLayout.check(svg(text("Quantity demanded", x: 320, y: 200, anchor: "middle"))).isClean
+              && SVGLayout.check(svg(text("Quantity demanded", x: 240, y: 200, anchor: "middle"))).isClean
               && !SVGLayout.check(svg(text("Quantity demanded", x: 30, y: 200, anchor: "middle"))).isClean
-              && SVGLayout.check(svg(text("Quantity demanded", x: 630, y: 200, anchor: "end"))).isClean)
-        let bottom = SVGLayout.check(svg(text("Footer", x: 40, y: 366)))
+              && SVGLayout.check(svg(text("Quantity demanded", x: 470, y: 200, anchor: "end"))).isClean)
+        let bottom = SVGLayout.check(svg(text("Footer", x: 40, y: 276)))
         check("layout check: text below the canvas is flagged", bottom.problems.count == 1 && bottom.problems[0].contains("bottom edge"))
         let small = SVGLayout.check(svg(text("tiny", x: 40, y: 100, size: 12)))
-        check("layout check: font-size under width ÷ 40 is flagged; the rule follows the viewBox width",
-              small.problems.count == 1 && small.problems[0].contains("font-size 12") && small.problems[0].contains("smallest allowed is 16")
-              && SVGLayout.minFontSize(viewBoxWidth: 640) == 16 && SVGLayout.minFontSize(viewBoxWidth: 960) == 24
-              && SVGLayout.check(svg(text("sixteen", x: 40, y: 100, size: 16), w: 640, h: 420)).isClean
-              && !SVGLayout.check(svg(text("sixteen", x: 40, y: 100, size: 16), w: 960, h: 400)).isClean)
-        check("layout check: the chat card is 354 pt wide, so 16 in a 640-wide picture shows at about 8.9 pt and 24 at about 13 pt; a wider picture shrinks it",
-              abs(SVGLayout.displayedSize(fontSize: 16, viewBoxWidth: 640) - 8.85) < 0.01
+        check("layout check: font-size under 17 (12 pt at the 354 pt card, 480 wide) is flagged; the rule follows the viewBox width",
+              small.problems.count == 1 && small.problems[0].contains("font-size 12") && small.problems[0].contains("smallest allowed is 17")
+              && SVGLayout.minFontSize(viewBoxWidth: 480) == 17 && SVGLayout.minFontSize(viewBoxWidth: 640) == 22 && SVGLayout.minFontSize(viewBoxWidth: 960) == 33
+              && SVGLayout.check(svg(text("seventeen", x: 40, y: 100, size: 17), w: 480, h: 420)).isClean
+              && !SVGLayout.check(svg(text("sixteen", x: 40, y: 100, size: 16), w: 480, h: 420)).isClean
+              && !SVGLayout.check(svg(text("seventeen", x: 40, y: 100, size: 17), w: 960, h: 400)).isClean)
+        check("layout check: the chat card is 354 pt wide, so 17 in a 480-wide picture shows at 12.5 pt (16 only 11.8); a wider picture shrinks it",
+              abs(SVGLayout.displayedSize(fontSize: 17, viewBoxWidth: 480) - 12.54) < 0.01
+              && SVGLayout.displayedSize(fontSize: 16, viewBoxWidth: 480) < 12
               && abs(SVGLayout.displayedSize(fontSize: 24, viewBoxWidth: 640) - 13.28) < 0.01
               && abs(SVGLayout.displayedSize(fontSize: 24, viewBoxWidth: 960, chatWidth: 520) - 13) < 0.01
-              && SVGLayout.displayedSize(fontSize: 16, viewBoxWidth: 960) < 6)
-        let inherited = SVGLayout.check(svg("<g font-size=\"14\" text-anchor=\"middle\">" + "<text x=\"320\" y=\"100\">inherited</text></g>"
+              && SVGLayout.displayedSize(fontSize: 17, viewBoxWidth: 960) < 7)
+        let inherited = SVGLayout.check(svg("<g font-size=\"14\" text-anchor=\"middle\">" + "<text x=\"240\" y=\"100\">inherited</text></g>"
             + "<text x=\"100\" y=\"200\" style=\"font-size:20px\">styled</text>"))
         check("layout check: font-size and text-anchor are inherited from a group, and a style attribute counts",
               inherited.problems.count == 1 && inherited.problems[0].contains("font-size 14") && inherited.labels == 2)
@@ -75,7 +77,7 @@ extension FeatureTests {
         let skeleton = TeachVisuals.extractSVG("```svg\n" + (TeachVisuals.fencedBlock(TeachBriefs.diagram, language: "svg") ?? "") + "\n```") ?? ""
         let skeletonReport = SVGLayout.check(skeleton)
         check("layout check: the brief's own example picture has no problems (the checker and the brief agree)",
-              !skeleton.isEmpty && skeletonReport.isClean && skeletonReport.labels == 4)
+              !skeleton.isEmpty && skeletonReport.isClean && skeletonReport.labels == 5 && skeletonReport.viewBox == CGRect(x: 0, y: 0, width: 480, height: 270))
 
         // MARK: The panel rule (pure)
         func panels(_ form: VisualForm, _ q: String, _ a: String, steps: Bool = false, medium: VisualPlan.Medium = .diagram) -> Int {
@@ -106,26 +108,32 @@ extension FeatureTests {
         check("panels: data chart compared with another group is two panels",
               panels(.dataChart, "How did scores change?", "Scores in 2023 were 62 compared with 71 in 2024.") == 2 && panels(.dataChart, "Mean?", "The mean score was 62.") == 1)
         func canvas(_ form: VisualForm, _ panelCount: Int) -> Int { VisualPlan(form: form, medium: .diagram, focus: "", panels: panelCount).canvasHeight }
-        check("panels: the canvas is 640 wide and grows only in height: 360 one figure, 480 a rich figure, 420 two panels, 624 three",
-              canvas(.cycle, 1) == 360 && canvas(.physicsSetup, 1) == 480 && canvas(.comparison, 2) == 420 && canvas(.processFlow, 3) == 624)
+        check("panels: the canvas is 480 wide and grows only in height: 270 one figure, 360 a rich figure or a comparison's two columns, 496 two stacked panels, 588 three rows",
+              canvas(.functionGraph, 1) == 270 && canvas(.algebraSteps, 1) == 270 && canvas(.cycle, 1) == 360 && canvas(.physicsSetup, 1) == 360
+              && canvas(.comparison, 2) == 360 && canvas(.economics, 2) == 496 && canvas(.processFlow, 3) == 588 && canvas(.comparison, 3) == 588)
 
         // MARK: The brief and the form section
         let brief = TeachBriefs.diagram
-        check("brief: it allows panels, up to 30 labelled elements in all, and keeps one figure at 12",
-              brief.contains("2–3 panels") && brief.contains("up to 30 labelled elements") && brief.contains("at most 12 labelled elements")
+        check("brief: it allows panels, up to 22 text lines in all, and keeps one figure at 9 text lines",
+              brief.contains("2–3 panels") && brief.contains("up to 22 text lines") && brief.contains("at most 9 text lines")
               && brief.contains("never more than the one idea needs") && brief.contains("the CANVAS line"))
-        check("brief: it states the text rule (font-size ≥ width ÷ 40, never below 16, 0.55 per character), width 640, no transforms, and that Merlin measures",
-              brief.contains("font-size ≥ width ÷ 40 = 16") && brief.contains("NEVER below 16") && brief.contains("0.55 × font-size")
-              && brief.contains("Width is always 640") && brief.contains("no transform attribute") && brief.contains("Merlin measures every text"))
+        check("brief: it states the text rule (12 pt at the 354 pt card: font-size ≥ 17, never below 17, 0.55 per character), width 480, no transforms, and that Merlin measures",
+              brief.contains("font-size ≥ 17") && brief.contains("NEVER below 17") && brief.contains("0.55 × font-size") && !brief.contains("640")
+              && brief.contains("Width is always 480") && brief.contains("viewBox=\"0 0 480 270\"") && brief.contains("no transform attribute") && brief.contains("Merlin measures every text"))
         let two = TeachBriefs.formSection(VisualPlan(form: .economics, medium: .diagram, focus: "demand shifts right", panels: 2))
         let three = TeachBriefs.formSection(VisualPlan(form: .processFlow, medium: .diagram, focus: "x", stepByStep: true, panels: 3))
         let rich = TeachBriefs.formSection(VisualPlan(form: .physicsSetup, medium: .diagram, focus: "x"))
         let one = TeachBriefs.formSection(VisualPlan(form: .cycle, medium: .diagram, focus: "x"))
-        check("form section: each panel count names its canvas and panel coordinates",
-              two.contains("viewBox=\"0 0 640 420\"") && two.contains("x 32–304") && two.contains("x 336–608") && two.contains("Two panels side by side")
-              && three.contains("viewBox=\"0 0 640 624\"") && three.contains("row 3 y 424–592")
-              && rich.contains("viewBox=\"0 0 640 480\"") && rich.contains("Up to 30 labelled elements")
-              && one.contains("viewBox=\"0 0 640 360\"") && one.contains("at most 12 labelled elements")
+        let cols = TeachBriefs.formSection(VisualPlan(form: .comparison, medium: .diagram, focus: "x", panels: 2))
+        check("form section: each panel count names its canvas and panel coordinates (the plan's table) and its text-line limit",
+              two.contains("viewBox=\"0 0 480 496\"") && two.contains("x 24–456, y 52–252") && two.contains("y 272–472") && two.contains("Two panels stacked")
+              && two.contains("Up to 20 text lines") && two.contains("PANELS: Panel 1 \"Before\"")
+              && cols.contains("viewBox=\"0 0 480 360\"") && cols.contains("x 24–232, y 52–336") && cols.contains("x 248–456") && cols.contains("Up to 14 text lines")
+              && three.contains("viewBox=\"0 0 480 588\"") && three.contains("row 3 x 24–456, y 404–564") && three.contains("Up to 22 text lines")
+              && rich.contains("viewBox=\"0 0 480 360\"") && rich.contains("at most 18 text lines") && rich.contains("Font sizes stay 17 or more")
+              && one.contains("viewBox=\"0 0 480 360\"") && !TeachBriefs.formSection(VisualPlan(form: .functionGraph, medium: .diagram, focus: "x")).contains("PANELS")
+              && TeachBriefs.formSection(VisualPlan(form: .functionGraph, medium: .diagram, focus: "x")).contains("viewBox=\"0 0 480 270\"")
+              && TeachBriefs.formSection(VisualPlan(form: .functionGraph, medium: .diagram, focus: "x")).contains("at most 9 text lines")
               && !TeachBriefs.formSection(VisualPlan(form: .economics, medium: .video, focus: "x")).contains("CANVAS"))
         check("form section: economics before / after and a physics set-up + graph describe both panels",
               VisualForm.economics.panelGuidance(2).contains("Before") && VisualForm.economics.panelGuidance(2).contains("After")
@@ -133,7 +141,7 @@ extension FeatureTests {
               && VisualForm.allCases.allSatisfy { $0.panelGuidance(2).count > 40 && $0.panelGuidance(3).count > 40 })
         check("brief: the diagram brief's fix request lists the problems, asks for one full svg block and never smaller text",
               TeachBriefs.diagramFix(problems: ["label 'P2' at (40, 120) overlaps 'P1'"]).contains("- label 'P2' at (40, 120) overlaps 'P1'")
-              && TeachBriefs.diagramFix(problems: ["x"]).contains("```svg") && TeachBriefs.diagramFix(problems: ["x"]).contains("smaller than 16"))
+              && TeachBriefs.diagramFix(problems: ["x"]).contains("```svg") && TeachBriefs.diagramFix(problems: ["x"]).contains("smaller than 17"))
 
         // MARK: The repair flow with a fake model
         let fm = FileManager.default
@@ -142,10 +150,10 @@ extension FeatureTests {
         let savedRun = TeachVisuals.claudeRun, savedTrace = TeachVisuals.diagramTrace
         defer { TeachVisuals.claudeRun = savedRun; TeachVisuals.diagramTrace = savedTrace }
         func fenced(_ s: String) -> String { "```svg\n" + s + "\n```" }
-        let bad = svg("<title>first</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("Quantity demanded", x: 560, y: 300))
-        let good = svg("<title>second</title>" + text("P1", x: 40, y: 120) + text("P2", x: 40, y: 160) + text("Quantity demanded", x: 400, y: 300))
-        let worse = svg("<title>worse</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("P3", x: 46, y: 126) + text("Quantity demanded", x: 560, y: 300))
-        let same = svg("<title>same</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("Quantity demanded", x: 560, y: 300))
+        let bad = svg("<title>first</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("Quantity demanded", x: 400, y: 240))
+        let good = svg("<title>second</title>" + text("P1", x: 40, y: 120) + text("P2", x: 40, y: 160) + text("Quantity demanded", x: 240, y: 240))
+        let worse = svg("<title>worse</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("P3", x: 46, y: 126) + text("Quantity demanded", x: 400, y: 240))
+        let same = svg("<title>same</title>" + text("P1", x: 40, y: 120) + text("P2", x: 44, y: 124) + text("Quantity demanded", x: 400, y: 240))
         var prompts: [String] = []
         var systems: [String] = []
         var trace: [String] = []
@@ -253,6 +261,6 @@ extension FeatureTests {
         TeachPlanner.plan(request: .graph, question: "What happens when demand rises?", answer: econShift, manimAvailable: true, classify: { _, _, done in done(.failure(.timedOut)) }) { p, _ in chosen.append(p) }
         TeachPlanner.plan(request: .diagram, question: "What happens when demand rises?", answer: econShift, manimAvailable: true, classify: { _, _, done in done(.failure(.timedOut)) }) { p, _ in chosen.append(p) }
         check("interactive rule: the plan carries it (Graph on a shift: interactive, one panel; Diagram on a shift: two panels)",
-              chosen.count == 2 && chosen[0].interactive && chosen[0].panels == 1 && !chosen[1].interactive && chosen[1].panels == 2 && chosen[1].canvasHeight == 420)
+              chosen.count == 2 && chosen[0].interactive && chosen[0].panels == 1 && !chosen[1].interactive && chosen[1].panels == 2 && chosen[1].canvasHeight == 496)
     }
 }

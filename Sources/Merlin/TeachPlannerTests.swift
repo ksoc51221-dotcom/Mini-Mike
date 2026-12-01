@@ -184,10 +184,10 @@ extension FeatureTests {
               steps.contains("numbered steps") && TeachBriefs.formSection(VisualPlan(form: .cycle, medium: .video, focus: "")).contains("one step at a time") == false
               && steps.contains("replaces the brief's own list of forms") && steps.contains("Every other rule and limit"))
         check("prompts: comparison gets two panels and timeline up to 8 marks (the two limits that grow)",
-              VisualForm.comparison.diagramGuidance.contains("TWO panels") && VisualForm.comparison.diagramGuidance.contains("16 labelled elements")
+              VisualForm.comparison.diagramGuidance.contains("TWO panels") && VisualForm.comparison.diagramGuidance.contains("14 labelled elements")
               && VisualForm.timeline.diagramGuidance.contains("8 marks") && VisualForm.timeline.videoGuidance.contains("up to 8"))
         check("prompts: the system briefs are untouched by the plan (same constants, so the existing brief checks still hold)",
-              TeachBriefs.diagram.contains("at most 12 labelled elements") && TeachBriefs.manim(latex: false).contains("at most 10 self.play calls")
+              TeachBriefs.diagram.contains("at most 9 text lines") && TeachBriefs.manim(latex: false).contains("at most 10 self.play calls")
               && !TeachBriefs.diagram.contains("FORM:") && !TeachBriefs.manim(latex: true).contains("FORM:"))
         check("prompts: the 3D scene the guidance allows (TeachScene on ThreeDScene) passes the scene checker",
               TeachVisuals.checkScene("from manim import *\n\nclass TeachScene(ThreeDScene):\n    def construct(self):\n        self.set_camera_orientation(phi=70 * DEGREES)\n        self.play(Create(Cube()))\n") == nil
@@ -208,7 +208,7 @@ extension FeatureTests {
         var classifierCalls = 0
         TeachPlanner.classify = { _, _, done in classifierCalls += 1; done(.failure(.timedOut)) }
         var prompts: [String] = []
-        let svg = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 360\" width=\"640\" height=\"360\"><title id=\"v-title\">t</title><rect width=\"640\" height=\"360\" fill=\"#17181B\"/></svg>\n```"
+        let svg = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 480 270\" width=\"480\" height=\"270\"><title id=\"v-title\">t</title><rect width=\"480\" height=\"270\" fill=\"#17181B\"/></svg>\n```"
         TeachVisuals.claudeRun = { prompt, _, _, done in prompts.append(prompt); done(fakeReply(svg)) }
         func job(_ request: TeachPlanner.Request, _ i: Int, chat: UUID = UUID()) -> (Result<String, TeachVisuals.Failure>?, [TeachVisuals.Stage], VisualPlan?) {
             var result: Result<String, TeachVisuals.Failure>?

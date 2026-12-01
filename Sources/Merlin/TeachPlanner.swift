@@ -68,49 +68,55 @@ enum VisualForm: String, CaseIterable, Equatable {
         case .functionGraph:
             return "Draw one pair of axes (x and y, each with a short label) and 1–2 curves of the functions in the answer. Mark the "
                 + "feature the answer is about (a root, the turning point, an intercept, the tangent) with one yellow dot and one label "
-                + "that carries its value. Tick labels only for values the answer gives. Axes take the left two thirds, the key values the right third."
+                + "that carries its value. Tick labels only for values the answer gives. Axes take the left part (x 24–314), the key values the right "
+                + "part (x 330–456) as at most 3 short lines of 12 characters."
         case .dataChart:
-            return "Draw a bar chart (or one line, or a number line with a marked mean) of the numbers in the answer, 3–7 bars. Every "
-                + "bar carries its value on top; the axis label names the unit. Colour all bars blue and make the bar or the mean the "
+            return "Draw a bar chart (or one line, or a number line with a marked mean) of the numbers in the answer, 3–5 bars of equal width. Every "
+                + "bar carries its value on top (5 characters at most) and a name under it (7 characters at most); the axis label names the unit. Colour all bars blue and make the bar or the mean the "
                 + "answer is about yellow. A dashed grey line may mark an average. Never invent data that is not in the answer."
         case .processFlow:
-            return "Draw 3–6 numbered boxes in one row (or one column when a label is long), one arrow between each pair, each box a "
-                + "verb phrase of 2–4 words. The step that matters most is yellow. A branch is allowed only when the answer has one."
+            return "Draw 3 numbered boxes in one row (each 120 wide, 36 between them for the arrow; a verb phrase of 2–3 words on at most two lines "
+                + "22 apart, 9 characters a line), or 4–5 boxes in one column (each 240 wide and 32 tall, 28 between them for the arrow; a verb "
+                + "phrase of at most 20 characters). One arrow between each pair. The step that matters most is yellow. A branch is allowed only "
+                + "when the answer has one."
         case .cycle:
-            return "Place 3–6 labelled stages evenly on a circle with curved arrows between them, clockwise, starting at the top. "
-                + "Name the thing that circulates in the centre. The step the answer stresses (or the one that restarts the loop) is yellow."
+            return "Place 3–6 labelled stages evenly on a ring of radius 100 around (240, 196) with curved arrows between them, clockwise, starting "
+                + "at the top. Each stage is a box at most 112 wide with a label of at most 8 characters (a second line 22 below). Name the "
+                + "thing that circulates in the centre in at most 8 characters. The step the answer stresses (or the one that restarts the loop) is yellow."
         case .causeEffect:
-            return "Draw a chain of 3–5 boxes left to right: cause, links, effect. Each arrow carries a 1–3 word label of how one "
-                + "leads to the next (\"raises\", \"reduces\"). The final effect is yellow. Use red for a harmful link."
+            return "Draw a chain of 3–5 boxes in one column, cause at the top, effect at the bottom (each 224 wide and 32 tall, centred at x=200, a label of at most 20 characters, "
+                + "28 between them for the arrow). Each arrow carries a 1–2 word label of how one leads to the next (\"raises\", \"reduces\"), "
+                + "right of the arrow from x=326. The final effect is yellow. Use red for a harmful link."
         case .comparison:
-            return "Draw TWO panels side by side (each 272 wide, a 32 gap), each with a heading and 3–4 matching rows in the "
-                + "same order. Row labels sit between or above the panels so every row lines up. The row that differs most is yellow. "
-                + "This form may use up to 16 labelled elements, 8 per panel."
+            return "Draw TWO panels as columns side by side (each 208 wide, a 16 gap), each with a heading and 3–4 matching rows in the "
+                + "same order, one text line of at most 18 characters per row, every row at the same y in both columns. The row that differs "
+                + "most is yellow. This form may use up to 14 labelled elements, 7 per column."
         case .timeline:
-            return "Draw one horizontal line with 4–8 marks, evenly spaced (not to scale). Each mark has the date above it and a "
-                + "2–4 word event below it, alternating above and below only when labels would touch. The turning-point event is yellow. "
-                + "This form may use up to 8 marks and 20 labelled elements."
+            return "Draw one vertical line at x=112 from y=56 to y=328 with 4–8 marks, evenly spaced (not to scale). Each mark has its date to the "
+                + "left of the line (right-aligned at x=100, 8 characters at most) and a 2–4 word event to the right (from x=128, 30 characters "
+                + "at most). The turning-point event is yellow. This form may use up to 8 marks and 17 labelled elements."
         case .hierarchy:
-            return "Draw a tree: one box at the top, 2–4 boxes on the second level, at most 3 children each on the third (3 levels at most). "
-                + "Elbow connectors, same-level boxes the same size, labels are the answer's own category names. The category the answer "
-                + "focuses on is yellow."
+            return "Draw a tree: one box at the top, 2–3 boxes on the second level, at most 3 children under each on the third (3 levels and 12 boxes "
+                + "at most). Every box is 128 wide at most, with a label of at most 10 characters (a second line 22 below); the children of "
+                + "one parent stand in a column under it. Elbow connectors, same-level boxes the same size, labels are the answer's own "
+                + "category names. The category the answer focuses on is yellow."
         case .physicsSetup:
             return "Draw the physical objects first (block, slope, ball, lens, wire, resistor, wave), then the arrows or rays from the "
                 + "point where each force or ray acts: length shows size, the label sits beside the arrow tip with its value and unit. "
                 + "Opposing quantities use red, the resultant (or the key reading) is yellow. For a circuit use a closed rectangle of wire "
                 + "with simple symbols. For a wave draw one labelled wavelength and amplitude."
         case .geometryProof:
-            return "Draw the figure large and clean on the left (x 32–340: triangle, circle, parallel lines), vertices labelled A, B, C. Mark "
-                + "equal angles with the same coloured arc and equal sides with the same tick. Put the reasoning beside it, on the right "
-                + "(x 364–608), as 2–4 numbered short lines of at most 22 characters each, a long one on two lines (\"1. Alternate angles are equal\"). "
+            return "Draw the figure large and clean in the top part (x 24–456, y 52–216: triangle, circle, parallel lines), vertices labelled A, B, C. "
+                + "Mark equal angles with the same coloured arc and equal sides with the same tick. Put the reasoning below it (y 240–336) as "
+                + "2–4 numbered short lines of at most 44 characters each, 24 apart (\"1. Alternate angles are equal\"). "
                 + "The angle or length being proved is yellow."
         case .vectors:
             return "Draw a pair of axes (or a plain grid) with each vector from the origin or head to tail as an arrow, each labelled with "
                 + "its name and components (\"a = 3i + 2j\"). Show the resultant as a yellow arrow, and dashed grey component lines when "
                 + "the answer splits a vector. Keep every arrow inside the frame."
         case .algebraSteps:
-            return "Write the working as 3–5 numbered lines, one equation per line, in a single column, each with a short grey note "
-                + "on the right (\"subtract 5\", \"divide by 3\"). Align the equals signs. Only the final line is yellow. Plain Unicode "
+            return "Write the working as 3–4 numbered lines, one equation per line (20 characters at most), in a single column, each with a short "
+                + "grey note on the right (14 characters at most: \"subtract 5\", \"divide by 3\"). Align the equals signs. Only the final line is yellow. Plain Unicode "
                 + "maths (x², √, ½)."
         case .economics:
             return "Draw a pair of axes with price (P) up the side and quantity (Q) along the bottom, a downward demand curve (D) and an "
@@ -130,11 +136,11 @@ enum VisualForm: String, CaseIterable, Equatable {
         case (.comparison, 3):
             return "Each panel is one of the three things: a heading, then 3–4 labelled parts in the same order and at the same relative places in every panel. The part that differs most is yellow."
         case (.comparison, _):
-            return "Panel 1 and panel 2 are the two things, with 3–5 matching rows at the same y in both. The row that differs most is yellow in both."
+            return "Panel 1 and panel 2 are the two things, with 3–4 matching rows of one text line each (18 characters at most) at the same y in both columns. The row that differs most is yellow in both."
         case (.economics, _):
             return "Panel 1 \"Before\": axes P and Q, demand D and supply S, the starting equilibrium as a dot with dashed guides. Panel 2 \"After\": the same axes at the "
                 + "same scale and positions, the old curve in grey, the moved curve in its colour with an arrow between them, the new equilibrium in yellow with its "
-                + "P and Q guides. A reader must see the shift by looking from one panel to the other."
+                + "P and Q guides. A reader must see the shift by looking from the upper panel to the lower one."
         case (.physicsSetup, _):
             return "Panel 1 \"Set-up\": the objects and the force or ray arrows with their values. Panel 2 \"Graph\": the axes of the graph that follows (for motion, "
                 + "velocity–time) with the line or curve and its key values. The same quantity keeps the same colour in both panels."
@@ -147,7 +153,7 @@ enum VisualForm: String, CaseIterable, Equatable {
         case (.causeEffect, _):
             return "Panel 1 \"Before\": the starting situation. Panel 2 \"After\": the result. Same layout of boxes in both, the part that changed in yellow."
         case (.processFlow, 3):
-            return "Steps 1, 2 and 3 as rows: each row has a numbered heading (\"1  Prepare\"), a verb phrase, and 2–3 small labelled boxes of what happens. The last row's result is yellow."
+            return "Steps 1, 2 and 3 as rows: each row has a numbered heading (\"1  Prepare\"), a verb phrase, and 2–3 small labelled boxes of what happens (a label of at most 9 characters, or two lines). The last row's result is yellow."
         default:
             return "Split the one idea into \(panels) panels (before / after, step by step, or cause / effect), each with a short heading. Keep the same colours and scale in every panel."
         }
@@ -243,23 +249,71 @@ struct VisualPlan: Equatable {
     var stepByStep = false
     /// A video's scenes (1 to 4, see `TeachPlanner.sceneCount`): one for a single idea, more for a change or a chain.
     var scenes = 1
-    /// A still's panels (1 to 3, see `TeachPlanner.panelCount`): 1 figure, 2 side by side (before / after), 3 in rows (steps 1-2-3).
+    /// A still's panels (1 to 3, see `TeachPlanner.panelCount`): 1 figure; 2 (before / after) stacked, or side by side for a comparison; 3 in rows (steps 1-2-3).
     var panels = 1
     /// A Graph request whose answer holds a function or a shift: the model writes the app's graph spec (sliders) instead of an SVG.
     var interactive = false
 
-    /// Forms whose one figure carries many parts (forces and axes, a figure with its reasoning, a tree, a dated line).
-    static let richForms: Set<VisualForm> = [.physicsSetup, .geometryProof, .hierarchy, .timeline, .dataChart, .economics, .vectors, .threeD]
+    /// Forms whose one figure carries many parts (forces and axes, a figure with its reasoning, a tree, a dated list, a chain, a ring).
+    /// They get the taller one-figure canvas (480 × 360); the others get 480 × 270.
+    static let richForms: Set<VisualForm> = [.physicsSetup, .geometryProof, .hierarchy, .timeline, .dataChart, .economics, .vectors, .threeD,
+                                             .processFlow, .cycle, .causeEffect, .comparison]
 
-    /// The still's canvas height; the width is always 640 (the chat card is about 354 pt wide, so a font size of 16 shows at about
-    /// 9 pt; the smallest allowed text is width / 40). More height, never more width: a wider picture would shrink every letter.
+    // MARK: The still's canvas (one table; the brief text and the tests read it)
+
+    /// A rectangle on the canvas, in the picture's own units.
+    struct Box: Equatable {
+        var x: Int, y: Int, w: Int, h: Int
+        var maxX: Int { x + w }
+        var maxY: Int { y + h }
+        var text: String { "x \(x)–\(maxX), y \(y)–\(maxY)" }
+    }
+
+    /// The canvas width of every still. The chat card is `SVGLayout.chatCardWidth` (354 pt) wide, so 1 unit is 0.7375 pt and the
+    /// smallest text (`SVGLayout.minFontSize`: 17) shows at 12.5 pt. A wider picture would shrink every letter; more height never does.
+    static let canvasWidth = 480
+    /// Space kept free on every side, and where the title sits (baseline y).
+    static let padding = 24
+    static let titleBaseline = 36
+    /// The top of the first panel or figure (below the title).
+    static let contentTop = 52
+
+    /// Two panels side by side: only a comparison's two columns (short rows) are narrow enough. Every other 2-panel still stacks them.
+    var sideBySide: Bool { panels == 2 && form == .comparison }
+
+    /// The still's canvas height: 270 one figure; 360 a rich figure or a comparison's two columns; 496 two stacked panels; 588 three rows.
     var canvasHeight: Int {
         switch panels {
-        case 2: return 420
-        case 3: return 624
-        default: return Self.richForms.contains(form) ? 480 : 360
+        case 2: return sideBySide ? 360 : 496
+        case 3: return 588
+        default: return Self.richForms.contains(form) ? 360 : 270
         }
     }
+
+    /// Where each panel (or the one figure) sits.
+    var panelBoxes: [Box] {
+        let x = Self.padding, w = Self.canvasWidth - 2 * Self.padding, top = Self.contentTop
+        switch panels {
+        case 2 where sideBySide:
+            let half = (w - 16) / 2
+            return [Box(x: x, y: top, w: half, h: canvasHeight - top - Self.padding), Box(x: x + half + 16, y: top, w: half, h: canvasHeight - top - Self.padding)]
+        case 2: return [Box(x: x, y: top, w: w, h: 200), Box(x: x, y: top + 220, w: w, h: 200)]
+        case 3: return (0..<3).map { Box(x: x, y: top + $0 * 176, w: w, h: 160) }
+        default: return [Box(x: x, y: top, w: w, h: canvasHeight - top - Self.padding)]
+        }
+    }
+
+    /// The most text lines (the title included, as `SVGLayout.check` counts them) the canvas holds at 17 and above: about 9 on 480 × 270, 14-22 on the taller ones.
+    var labelBudget: Int {
+        switch panels {
+        case 2: return sideBySide ? 14 : 20
+        case 3: return 22
+        default: return Self.richForms.contains(form) ? 18 : 9
+        }
+    }
+
+    /// The share of the budget for each panel (rounded down).
+    var panelBudget: Int { panels > 1 ? labelBudget / panels : labelBudget }
 }
 
 // MARK: - The planner
@@ -532,7 +586,7 @@ enum TeachPlanner {
     private static let opposedRegex = rx(#"\bopens? upwards?\b[\s\S]*\bdownwards?\b|\ba\s*>\s*0\b[\s\S]*\ba\s*<\s*0\b|\bpositive\b[\s\S]*\bnegative\b"#)
     private static let functionRegex = rx(#"\by\s*=\s*\S|\bf\s*\(\s*x\s*\)|\bx\s?[²^]|\bquadratic|\bparabola"#)
 
-    /// How many panels a still gets: 1 figure, 2 (before / after, set-up and graph, two things side by side) or 3 (three cases
+    /// How many panels a still gets: 1 figure, 2 (before / after and set-up with graph stacked, a comparison's two columns) or 3 (three cases
     /// or steps 1-2-3 in rows). Pure rules over the form and the answer; a video, and an interactive graph, always have 1.
     static func panelCount(form: VisualForm, medium: VisualPlan.Medium, stepByStep: Bool, question: String, answer: String) -> Int {
         guard medium == .diagram else { return 1 }

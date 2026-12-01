@@ -29,7 +29,7 @@ extension FeatureTests {
           <image href="https://evil.example/p.png"/>
           <rect style="fill:url(https://evil.example/f)" width="1" height="1"/>
           <line x1="0" y1="0" x2="10" y2="0" stroke="#58C4DD" marker-end="url(#arrow-blue)"/>
-          <text x="40" y="52" fill="#FFFFFF" font-size="24">Weight &amp; normal</text>
+          <text x="40" y="52" fill="#FFFFFF" font-size="34">Weight &amp; normal</text>
         </svg>
         ```
         """
@@ -214,17 +214,17 @@ extension FeatureTests {
         let example = TeachVisuals.fencedBlock(manimNoTeX, language: "python") ?? ""
         check("visual brief (video): its example passes checkScene and is a short scene",
               TeachVisuals.checkScene(example) == nil && example.components(separatedBy: "self.play").count - 1 <= 10)
-        check("visual brief (diagram): one idea, 640-wide canvas (360 for one figure), text never below 16, at most 12 elements for one figure, no LaTeX",
-              TeachBriefs.diagram.contains("viewBox=\"0 0 640 360\"") && !TeachBriefs.diagram.contains("960") && !TeachBriefs.diagram.contains("0 0 960")
-              && TeachBriefs.diagram.contains("NEVER below 16") && TeachBriefs.diagram.contains("at most 12 labelled elements")
+        check("visual brief (diagram): one idea, 480-wide canvas (270 for one figure), text never below 17, at most 9 text lines for one figure, no LaTeX",
+              TeachBriefs.diagram.contains("viewBox=\"0 0 480 270\"") && !TeachBriefs.diagram.contains("960") && !TeachBriefs.diagram.contains("0 0 960")
+              && TeachBriefs.diagram.contains("NEVER below 17") && TeachBriefs.diagram.contains("at most 9 text lines")
               && TeachBriefs.diagram.contains("ONE idea") && TeachBriefs.diagram.contains("#17181B") && TeachBriefs.diagram.contains("No LaTeX"))
         // The skeleton the brief shows survives the sanitizer whole (so the brief never asks for something it strips).
         let skeleton = TeachVisuals.extractSVG("```svg\n" + (TeachVisuals.fencedBlock(TeachBriefs.diagram, language: "svg") ?? "") + "\n```") ?? ""
         let skeletonSizes = skeleton.components(separatedBy: "font-size=\"").dropFirst().compactMap { Int($0.prefix(while: { $0.isNumber })) }
         check("visual brief (diagram): its skeleton survives the cleaner and follows its own size rules",
               skeleton.contains("marker-end=\"url(#arrow-blue)\"") && skeleton.contains("<marker") && skeleton.contains("<title")
-              && skeleton.contains("viewBox=\"0 0 640 360\"") && abs(TeachVisuals.svgAspect(skeleton) - 16.0 / 9.0) < 0.001
-              && !skeletonSizes.isEmpty && skeletonSizes.allSatisfy { $0 >= 16 })
+              && skeleton.contains("viewBox=\"0 0 480 270\"") && abs(TeachVisuals.svgAspect(skeleton) - 16.0 / 9.0) < 0.001
+              && !skeletonSizes.isEmpty && skeletonSizes.allSatisfy { $0 >= Int(SVGLayout.minFontSize(viewBoxWidth: 480)) })
         let started = Date()
         _ = TeachVisuals.latexAvailable()
         check("visual latex check: answers fast (it probes kpsewhich, true only for a working LaTeX)", Date().timeIntervalSince(started) < 5)
@@ -524,6 +524,8 @@ extension FeatureTests {
                       "The discriminant b² − 4ac decides. If it is positive there are two real roots, so the parabola crosses the x-axis twice. If it is zero there is one repeated root and the vertex touches the axis. If it is negative there are no real roots and the curve stays above or below the axis. For y = x² − 4x + 3 the discriminant is 4, so the roots are x = 1 and x = 3."),
         "parabola": ("y = a(x − h)² + k", "What do h and k do to a parabola?",
                      "In y = a(x − h)² + k the vertex is at (h, k). Changing h slides the parabola left or right and changing k moves it up or down. The number a stretches it and flips it upside down when it is negative. For y = 2(x − 1)² − 3 the vertex is at (1, −3)."),
+        "timeline": ("the fall of the Roman Empire", "What were the key events in the fall of the Roman Empire?",
+                     "The Roman Empire fell over about 240 years, in this order. In 235 the crisis of the third century began, with civil war between emperors. In 284 Diocletian split the empire in two to rule it. In 330 Constantine founded Constantinople as a new capital. In 410 the Visigoths sacked Rome. In 476 Odoacer deposed the last western emperor, which many historians treat as the end of the western empire. The eastern half survived until 1453."),
         "algebra": ("3x + 5 = 20", "How do I solve 3x + 5 = 20?",
                     "Step 1: subtract 5 from both sides to get 3x = 15. Step 2: divide both sides by 3 to get x = 5. Always do the same thing to both sides, so the equation stays balanced. Check by putting x = 5 back in: 3 × 5 + 5 = 20."),
     ]

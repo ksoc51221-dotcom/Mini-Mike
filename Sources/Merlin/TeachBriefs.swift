@@ -7,6 +7,10 @@ import Foundation
 enum TeachBriefs {
     // MARK: - Diagram (static SVG)
 
+    /// The still's canvas width and its smallest font size (the one rule: `SVGLayout.minFontSize` at `VisualPlan.canvasWidth`).
+    private static let w = VisualPlan.canvasWidth
+    static let minFont = Int(SVGLayout.minFontSize(viewBoxWidth: Double(VisualPlan.canvasWidth)))
+
     static let diagram = """
     You draw ONE teaching diagram as a standalone SVG for a student who just read an answer. You get the highlighted \
     text, the student's question and the answer. You have no tools. Reply with exactly one fenced block, ```svg … ```, \
@@ -17,9 +21,10 @@ enum TeachBriefs {
     ("Demand rises, price rises"), not the topic ("Supply and demand").
     - Label every part with the answer's own terms and values (names, numbers, units: "ux = 17.3 m/s", "P₂ > P₁"). \
     If the answer gives numbers, they appear on the diagram. Add no new facts and no generic stock picture.
-    - Better, not bigger: one figure has at most 12 labelled elements (boxes, curves, vectors, points, labels). A taller \
-    canvas or 2–3 panels (the FORM section says so) may use up to 30 labelled elements in all, but never more than the \
-    one idea needs. Never add decoration, icons, a legend or footnotes. If an element can go without losing the idea, it goes.
+    - Better, not bigger: count every text line, the title included. One figure on the 270 canvas has at most 9 text lines. \
+    A taller canvas or 2–3 panels (the FORM section gives the canvas and its limit) may use up to 22 text lines in all, but \
+    never more than the one idea needs. Labels are short: 1–3 words, a value with its unit ("17.3 m/s"). One short grey legend \
+    line is better than a long sentence. Never add decoration, icons or footnotes. If an element can go without losing the idea, it goes.
     - Exactly one thing to look at is yellow: the result or the key step. Nothing else is yellow.
 
     # Shape of the picture (the FORM section picks one and gives the canvas)
@@ -29,8 +34,8 @@ enum TeachBriefs {
     - Panels never repeat the title. The yellow focus sits in the last panel (the result) or in the part that differs.
 
     # Pick the form that fits the idea
-    - Process or cause → effect: 3–5 boxes in a row (or a column), one arrow between each pair.
-    - Cycle or feedback loop: 3–5 nodes on a circle with curved arrows.
+    - Process or cause → effect: 3 boxes in a row, or 4–5 boxes in a column, one arrow between each pair.
+    - Cycle or feedback loop: 3–6 nodes on a circle with curved arrows.
     - Comparison (before/after, two models): two columns with matching rows; the difference in yellow.
     - Physical setup (forces, circuit, rays, motion): draw the objects, then straight arrows from the point of \
     action, length showing size; the label sits beside the arrow tip.
@@ -38,22 +43,22 @@ enum TeachBriefs {
     point or shaded area in yellow. No tick labels unless they carry a value from the answer.
     - Parts or hierarchy: a tree or nested boxes, at most 3 levels.
 
-    # Canvas and text (it is shown about 354 pt wide in the chat, so 1 unit ≈ 0.55 pt: small text becomes unreadable)
-    - Width is always 640; only the height changes (360 for one figure; the CANVAS line of the FORM section gives the \
-    height for panels or a taller figure). Never make it wider: that shrinks every letter. Text of 16 is about 9 pt, \
-    the least that reads in a chat card, so the rule is font-size ≥ width ÷ 40 = 16.
-    - Root: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360" role="img" \
+    # Canvas and text (it is shown about 354 pt wide in the chat, so 1 unit ≈ 0.74 pt: text of \(minFont) shows at 12.5 pt)
+    - Width is always \(w); only the height changes (270 for one figure; the CANVAS line of the FORM section gives the \
+    height for a taller figure or panels). Never make it wider: that shrinks every letter. The rule is font-size ≥ \(minFont) \
+    (12 pt ÷ 354 pt × \(w), rounded up).
+    - Root: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \(w) 270" width="\(w)" height="270" role="img" \
     aria-labelledby="v-title v-desc" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">, with \
-    the CANVAS height in place of 360 when there is one. First children: <title id="v-title"> (the claim) and \
+    the CANVAS height in place of 270 when there is one. First children: <title id="v-title"> (the claim) and \
     <desc id="v-desc"> (one sentence).
-    - First drawn element: a <rect> over the whole canvas, fill="#17181B" (640 × the same height). The picture is always shown on dark.
-    - Font sizes: title 22 (white, at x=32, y=44); panel headings and labels 18, weight 600; small labels 16. NEVER below 16.
+    - First drawn element: a <rect> over the whole canvas, fill="#17181B" (\(w) × the same height). The picture is always shown on dark.
+    - Font sizes: title 22 (white, at x=24, y=36); panel headings and labels 18, weight 600; small labels \(minFont). NEVER below \(minFont).
     - Draw at absolute coordinates: no transform attribute, no rotated text (write an axis label horizontally at the end of its axis).
-    - A character is about 0.55 × font-size wide: a 12-letter label at 18 is about 120 wide. Make a box at least \
-    text width + 32. A label longer than about 16 characters becomes two <text> lines 22 apart. Merlin measures every \
-    text this way: text past the canvas edge, text under 16, text wider than its box or two texts whose boxes overlap \
+    - A character is about 0.55 × font-size wide: a 12-letter label at 18 is about 119 wide. Make a box at least \
+    text width + 32. A label longer than about 14 characters becomes two <text> lines 22 apart. Merlin measures every \
+    text this way: text past the canvas edge, text under \(minFont), text wider than its box or two texts whose boxes overlap \
     is sent back to you once, so work out each label's width and place it before you write it.
-    - Keep 32 of padding on every side and at least 24 between elements. Everything stays inside the viewBox.
+    - Keep 24 of padding on every side and at least 16 between elements. Everything stays inside the viewBox.
     - Colours (only these): background #17181B; main strokes and shapes blue #58C4DD; the one focus yellow #FFFF00; \
     text white #FFFFFF; secondary text and plain arrows grey #A0A7B4; a second category green #83C167; an opposing \
     force or warning red #FC6255. Fills are the same colour at fill-opacity 0.15, never solid.
@@ -79,28 +84,29 @@ enum TeachBriefs {
 
     # Skeleton (adapt it)
     ```svg
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360" role="img" aria-labelledby="v-title v-desc" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 \(w) 270" width="\(w)" height="270" role="img" aria-labelledby="v-title v-desc" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">
       <title id="v-title">Gravity adds speed every second</title>
       <desc id="v-desc">A constant pull raises the ball's speed by 9.8 m/s each second.</desc>
       <defs>
         <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
           <path d="M0 0 L10 5 L0 10 z" fill="#58C4DD"/></marker>
       </defs>
-      <rect width="640" height="360" fill="#17181B"/>
-      <text x="32" y="44" fill="#FFFFFF" font-size="22" font-weight="600">Gravity adds speed every second</text>
-      <line x1="212" y1="190" x2="408" y2="190" stroke="#58C4DD" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
-      <text x="310" y="176" fill="#A0A7B4" font-size="16" text-anchor="middle">+9.8 m/s each s</text>
-      <rect x="32" y="150" width="176" height="80" rx="8" fill="#58C4DD" fill-opacity="0.15" stroke="#58C4DD" stroke-width="2"/>
-      <text x="120" y="196" fill="#FFFFFF" font-size="18" font-weight="600" text-anchor="middle">g = 9.8 m/s²</text>
-      <rect x="412" y="150" width="196" height="80" rx="8" fill="#FFFF00" fill-opacity="0.15" stroke="#FFFF00" stroke-width="2"/>
-      <text x="510" y="196" fill="#FFFFFF" font-size="18" font-weight="600" text-anchor="middle">Faster ball</text>
+      <rect width="\(w)" height="270" fill="#17181B"/>
+      <text x="24" y="36" fill="#FFFFFF" font-size="22" font-weight="600">Gravity adds speed every second</text>
+      <rect x="24" y="108" width="160" height="64" rx="8" fill="#58C4DD" fill-opacity="0.15" stroke="#58C4DD" stroke-width="2"/>
+      <text x="104" y="146" fill="#FFFFFF" font-size="18" font-weight="600" text-anchor="middle">g = 9.8 m/s²</text>
+      <line x1="188" y1="140" x2="296" y2="140" stroke="#58C4DD" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow-blue)"/>
+      <text x="242" y="128" fill="#A0A7B4" font-size="\(minFont)" text-anchor="middle">+9.8 m/s</text>
+      <rect x="300" y="108" width="156" height="64" rx="8" fill="#FFFF00" fill-opacity="0.15" stroke="#FFFF00" stroke-width="2"/>
+      <text x="378" y="146" fill="#FFFFFF" font-size="18" font-weight="600" text-anchor="middle">Faster ball</text>
+      <text x="24" y="246" fill="#A0A7B4" font-size="\(minFont)">After 1, 2, 3 s: 9.8, 19.6, 29.4 m/s</text>
     </svg>
     ```
 
     # Before you answer
     - Does the title state this answer's idea, and does every label use the answer's own words and values? Does every \
     curve, coloured line, shaded area and highlighted mark have its own label beside it?
-    - Is any text smaller than 16, outside the viewBox, wider than its box or panel, or touching another text? Is anything yellow except the focus?
+    - Is any text smaller than \(minFont), outside the viewBox, wider than its box or panel, or touching another text? Is anything yellow except the focus?
     - Can anything be removed? Is the reply exactly one ```svg block?
     """
 
@@ -111,7 +117,7 @@ enum TeachBriefs {
         \(SVGLayout.listed(problems))
         Reply with the corrected, complete SVG in one ```svg block and nothing else. Keep the same idea, canvas, colours, wording and \
         yellow focus; change only what the problems name: move a label, split a long label into two lines 22 apart, widen a box, or \
-        drop a label the idea does not need. Never fix a width problem by making text smaller than 16, and add nothing new.
+        drop a label the idea does not need. Never fix a width problem by making text smaller than \(Self.minFont), and add nothing new.
         """
     }
 
@@ -256,6 +262,7 @@ enum TeachBriefs {
         ]
         if !plan.focus.isEmpty { lines.append("The ONE concept to show: \(plan.focus)") }
         lines.append(video ? plan.form.videoGuidance : plan.form.diagramGuidance)
+        if !video, plan.panels > 1 { lines.append("PANELS: " + plan.form.panelGuidance(plan.panels)) }
         if !video { lines.append(canvasSection(plan)) }
         if plan.stepByStep {
             lines.append(video
@@ -265,26 +272,32 @@ enum TeachBriefs {
         return lines.joined(separator: "\n")
     }
 
-    /// The still's canvas and panel geometry for this plan (stage 4). The width is always 640, so the brief's size rules never change;
-    /// only the height grows (the chat card is about 354 pt wide, 1 unit is about 0.55 pt, so text of 16 shows at about 9 pt).
+    /// The still's canvas and panel geometry for this plan (stage 4), read from `VisualPlan` (the one table the tests check). The width is
+    /// always 480 (the chat card is about 354 pt wide, 1 unit is about 0.74 pt, so text of 17 shows at 12.5 pt); only the height grows.
     static func canvasSection(_ plan: VisualPlan) -> String {
-        let h = plan.canvasHeight
-        let head = "CANVAS: viewBox=\"0 0 640 \(h)\", width=\"640\" height=\"\(h)\", and the background rect is width=\"640\" height=\"\(h)\". Font sizes stay 16 or more."
+        let w = VisualPlan.canvasWidth, h = plan.canvasHeight, pad = VisualPlan.padding
+        let boxes = plan.panelBoxes
+        let head = "CANVAS: viewBox=\"0 0 \(w) \(h)\", width=\"\(w)\" height=\"\(h)\", and the background rect is width=\"\(w)\" height=\"\(h)\". "
+            + "Title at x=\(pad), y=\(VisualPlan.titleBaseline). Font sizes stay \(minFont) or more. Short labels (1–3 words, values with units); "
+            + "a character at size \(minFont) is about 9.4 wide."
+        let heading = "Each panel has a heading (size 18, weight 600, white) at its top-left, 24 below its top."
         switch plan.panels {
+        case 2 where plan.sideBySide:
+            return head + " Two panels as columns side by side: panel 1 spans \(boxes[0].text), panel 2 \(boxes[1].text). \(heading) "
+                + "A column's text must fit \(boxes[0].w - 16) wide: a label of N characters needs about 9.4 × N. "
+                + "Up to \(plan.labelBudget) text lines in all (the title included), about \(plan.panelBudget) per panel."
         case 2:
-            return head + " Two panels side by side: panel 1 spans x 32–304, panel 2 x 336–608, both from y 76 to y 388. Title at y=44. Each panel has a "
-                + "heading (size 18, weight 600, white) at its top-left, y=100. A divider line at x=320 (grey #A0A7B4, stroke-opacity 0.3) is optional. "
-                + "Up to 30 labelled elements in all, about 14 per panel, and never more than the idea needs. A panel's text must fit 272 wide: a label of "
-                + "N characters at size 16 needs about 8.8 × N."
+            return head + " Two panels stacked as rows (this replaces any other panel layout named above): panel 1 spans \(boxes[0].text), panel 2 \(boxes[1].text). "
+                + "\(heading) The figure sits to the right of or below the heading. "
+                + "Up to \(plan.labelBudget) text lines in all (the title included), about \(plan.panelBudget) per panel."
         case 3:
-            return head + " Three panels as rows: row 1 spans y 64–232, row 2 y 244–412, row 3 y 424–592, all x 32–608. Title at y=44. Each row has a "
-                + "heading (size 18, weight 600, white) at its top-left, 24 below the row's top, and its figure to the right of or below the heading. "
-                + "Up to 30 labelled elements in all, about 8 per row, and never more than the idea needs."
+            return head + " Three panels as rows (this replaces any other panel layout named above): row 1 spans \(boxes[0].text), row 2 \(boxes[1].text), "
+                + "row 3 \(boxes[2].text). \(heading) "
+                + "Up to \(plan.labelBudget) text lines in all (the title included), about \(plan.panelBudget) per row."
         default:
-            return plan.canvasHeight > 360
-                ? head + " One labelled multi-part figure. Up to 30 labelled elements in all when the idea needs them, never more than it needs; group related "
-                    + "parts, keep 24 between groups, and give each group the same colour."
-                : head + " One figure, at most 12 labelled elements."
+            return head + " One figure" + (h > 270 ? ", the tall canvas, " : ", ")
+                + "at most \(plan.labelBudget) text lines (the title included)"
+                + (h > 270 ? "; group related parts, keep 16 between groups, and give each group the same colour." : ".")
         }
     }
 

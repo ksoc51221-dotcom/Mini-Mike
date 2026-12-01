@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// STAGE 4 of the teaching visuals, part 1: a cheap, pure layout checker for the model's SVG (no model, no files).
-/// A picture with 2 or 3 panels or up to 30 labels can have text on top of text, labels past the edge or text under the
+/// A picture with 2 or 3 panels or up to 22 text lines can have text on top of text, labels past the edge or text under the
 /// size rule. The checker finds those before the picture is shown, so `TeachVisuals` can ask for ONE repair.
 /// It estimates each text's box as 0.55 × font-size × characters wide and one font-size tall (the brief teaches the
 /// same estimate, so the model plans with the numbers the checker uses).
@@ -38,17 +38,36 @@ enum SVGLayout {
     /// The cap on the problem lines sent to the model.
     static let maxListed = 8
 
-    /// The smallest font size for a picture of this width: width ÷ 40 (16 at 640). This rule was set for a card about 520 pt wide
-    /// (13 pt); the card is really about 354 pt wide in the chat panel (measured, stage 4), so 16 shows at about 9 pt. Keeping the
-    /// rule is a decision for the user (13 pt at 354 pt needs 24 or more at width 640, which holds fewer labels).
-    static func minFontSize(viewBoxWidth: Double) -> Double { viewBoxWidth / 40 }
-
     /// The card's width in the chat panel, in points (measured from the offscreen chat snapshots: the 380 pt panel minus its padding).
     static let chatCardWidth = 354.0
+
+    /// The least size text may show at in the chat card, in points (decided 2026-12: a picture is drawn on a 480-wide canvas, not widened).
+    static let minDisplayedPoints = 12.0
+
+    /// The smallest font size for a picture of this width: the size that shows at `minDisplayedPoints` in the chat card, rounded up
+    /// (12 × width ÷ 354: 17 at 480, which shows at 12.5 pt). A wider picture needs a bigger font, so it never shows smaller text.
+    static func minFontSize(viewBoxWidth: Double) -> Double { (minDisplayedPoints * viewBoxWidth / chatCardWidth).rounded(.up) }
+
+    /// The tallest a still's card may be in the chat, in points (a tall picture stays whole and shrinks no more than this; the large view shows it bigger).
+    /// The tallest planner canvas (480 × 588) is 434 pt at card width, so the cap never shrinks a planned picture.
+    static let maxCardHeight = 440.0
+
+    /// The size a picture of `aspect` (width ÷ height) takes in the chat card: the full card width, or less when it would pass `maxCardHeight`.
+    static func cardSize(aspect: Double, width: Double = chatCardWidth) -> CGSize {
+        let a = max(aspect, 0.05)
+        let w = min(width, maxCardHeight * a)
+        return CGSize(width: w, height: w / a)
+    }
 
     /// The points a picture of `width` units is shown at when the chat card is `chatWidth` points wide.
     static func displayedSize(fontSize: Double, viewBoxWidth: Double, chatWidth: Double = chatCardWidth) -> Double {
         fontSize * chatWidth / max(viewBoxWidth, 1)
+    }
+
+    /// The points a font size shows at in the chat card for a whole canvas (width AND the height cap: a tall canvas can shrink to fit it).
+    static func displayedSize(fontSize: Double, canvasWidth: Double, canvasHeight: Double) -> Double {
+        let card = cardSize(aspect: canvasWidth / max(canvasHeight, 1))
+        return fontSize * Double(card.width) / max(canvasWidth, 1)
     }
 
     // MARK: - Reading the SVG
@@ -91,7 +110,7 @@ enum SVGLayout {
 
         var found: [String] = []
         let canvas = report.viewBox
-        let minFont = canvas.map { minFontSize(viewBoxWidth: Double($0.width)) } ?? 16
+        let minFont = canvas.map { minFontSize(viewBoxWidth: Double($0.width)) } ?? minFontSize(viewBoxWidth: Double(VisualPlan.canvasWidth))
         // Font size under the rule.
         for t in scan.texts where t.fontSize < minFont - 0.01 {
             found.append("text '\(shortened(t.text))' at (\(n(t.x)), \(n(t.y))) is font-size \(n(t.fontSize)); the smallest allowed is \(n(minFont))")
@@ -371,13 +390,13 @@ enum TeachGraph {
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         }
-        let t = esc(String(title.prefix(44)))
-        let c = caption.map { "<text x=\"32\" y=\"96\" fill=\"#A0A7B4\" font-size=\"16\">\(esc(String($0.prefix(56))))</text>" } ?? ""
+        let t = esc(String(title.prefix(34))) // 22 units × 0.55 per character: 34 characters are 411 of the 432 free
+        let c = caption.map { "<text x=\"24\" y=\"88\" fill=\"#A0A7B4\" font-size=\"17\">\(esc(String($0.prefix(44))))</text>" } ?? ""
         return """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" role="img" aria-labelledby="v-title" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">\
-        <title id="v-title">\(t)</title><rect width="640" height="360" fill="#17181B"/>\
-        <text x="32" y="60" fill="#FFFFFF" font-size="22" font-weight="600">\(t)</text>\(c)\
-        <text x="32" y="330" fill="#A0A7B4" font-size="16">Interactive graph: open it in Merlin to drag the slider.</text></svg>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270" role="img" aria-labelledby="v-title" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">\
+        <title id="v-title">\(t)</title><rect width="480" height="270" fill="#17181B"/>\
+        <text x="24" y="52" fill="#FFFFFF" font-size="22" font-weight="600">\(t)</text>\(c)\
+        <text x="24" y="246" fill="#A0A7B4" font-size="17">Open it in Merlin to drag the slider.</text></svg>
         """
     }
 }

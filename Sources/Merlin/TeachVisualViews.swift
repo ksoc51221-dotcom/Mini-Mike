@@ -46,6 +46,8 @@ struct TeachVisualView: View {
 private struct DiagramCard: View {
     let url: URL
     let folder: URL
+    @Environment(\.merlinActivity) private var activity
+    @State private var hovering = false
 
     /// An interactive graph (stage 4): "<n>.graph.json" beside "<n>.svg". It is drawn by the app's own graph card (sliders and
     /// hover, no web view); the still beside it is only the fallback and what Save as PNG would use.
@@ -56,24 +58,40 @@ private struct DiagramCard: View {
 
     var body: some View {
         if let source = graphSource {
-            GraphView(source: source)
+            // Sliders and hover are the card's own: no click on the card, only the "Expand" button opens the large view.
+            VStack(alignment: .leading, spacing: 6) {
+                GraphView(source: source)
+                HStack(spacing: 14) {
+                    Button("Expand") { TeachZoom.show(.graph(source: source, still: url), activity: activity) }
+                }
+                .buttonStyle(.plain)
+                .font(.geist(12, .semibold))
+                .foregroundStyle(Theme.inkSecondary.color)
+            }
         } else {
             still
         }
     }
 
+    private func expand() { TeachZoom.show(.still(url: url, folder: folder), activity: activity) }
+
     private var still: some View {
         VStack(alignment: .leading, spacing: 6) {
+            // Never taller than `SVGLayout.maxCardHeight`: a tall picture narrows (dark bars at the sides); the large view shows it whole and bigger.
             SVGWebView(url: url, readAccess: folder)
                 .aspectRatio(TeachVisuals.svgAspect(at: url), contentMode: .fit)
+                .frame(maxHeight: SVGLayout.maxCardHeight)
                 .frame(maxWidth: .infinity)
                 .background(teachVisualBackground)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
-                // The web view takes clicks; this plain button on top opens the larger window.
-                .overlay(Button { DiagramWindow.open(url: url, folder: folder) } label: {
+                // The web view takes clicks; this plain button on top (the whole card) opens the large view.
+                .overlay(Button(action: expand) {
                     Color.clear.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Open larger"))
+                }.buttonStyle(.plain).help("Open large"))
+                .overlay(alignment: .topTrailing) { ZoomExpandGlyph(shown: hovering, action: expand) }
+                .onHover { hovering = $0 }
             HStack(spacing: 14) {
+                Button("Expand", action: expand)
                 Button("Save as PNG") { TeachVisualActions.savePNG(svg: url) }
                 Button("Open in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
@@ -125,45 +143,37 @@ struct SVGWebView: NSViewRepresentable {
     }
 }
 
-/// The larger diagram window (one per click; closing it frees it).
-@MainActor
-enum DiagramWindow {
-    private static var open: [NSWindow] = []
-
-    static func open(url: URL, folder: URL) {
-        let aspect = TeachVisuals.svgAspect(at: url)
-        let width: CGFloat = min(1280, (NSScreen.main?.visibleFrame.width ?? 1440) * 0.8)
-        let size = NSSize(width: width, height: width / max(aspect, 0.2))
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Diagram"
-        window.isReleasedWhenClosed = false
-        window.backgroundColor = Theme.canvas.dark
-        window.contentView = NSHostingView(rootView: SVGWebView(url: url, readAccess: folder).background(teachVisualBackground))
-        window.center()
-        open.append(window)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { note in
-            MainActor.assumeIsolated { open.removeAll { $0 === note.object as? NSWindow } }
-        }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-}
-
 // MARK: - Video
 
 private struct VideoCard: View {
     let url: URL
     @State private var player: AVPlayer?
+    @State private var hovering = false
+    @Environment(\.merlinActivity) private var activity
+
+    /// Opens the large view from the card's time; while it is open the card is paused, and on close it goes on from where the large one got to.
+    private func expand() {
+        guard let player else { return }
+        let seconds = player.currentTime().seconds, playing = player.timeControlStatus != .paused
+        player.pause()
+        TeachZoom.show(.video(url: url, seconds: seconds.isFinite ? seconds : 0, playing: playing), activity: activity) { seconds, playing in
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            if playing { player.play() }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            // The player's own controls take the clicks, so only the glyph (shown on hover) and the "Expand" button open the large view.
             PlayerView(player: player)
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .frame(maxWidth: .infinity)
                 .background(teachVisualBackground)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                .overlay(alignment: .topTrailing) { ZoomExpandGlyph(shown: hovering, action: expand) }
+                .onHover { hovering = $0 }
             HStack(spacing: 14) {
+                Button("Expand", action: expand)
                 Button("Replay") {
                     player?.seek(to: .zero)
                     player?.play()
