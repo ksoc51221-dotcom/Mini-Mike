@@ -376,7 +376,7 @@ def flow(labels, direction="right", colors=None):
     _fit_box(VGroup(*boxes))
     arrows = [_arrow(*_edge(boxes[i], boxes[i + 1]), K_DIM) for i in range(n - 1)]
     f = _Part(*boxes, *arrows)
-    f.boxes, f.arrows = boxes, arrows
+    f.boxes, f.arrows = VGroup(*boxes), VGroup(*arrows)  # mobjects, so self.add(f.arrows) works
     return f
 
 def reveal_flow(f):
@@ -402,7 +402,7 @@ def cycle(labels, center=None, colors=None):
         p, q = _edge(nodes[i], nodes[(i + 1) % n], 0.1)
         arrows.append(CurvedArrow(p, q, angle=-0.45, color=K_DIM, stroke_width=4, tip_length=0.22))
     c = _Part(*nodes, *arrows)
-    c.nodes, c.arrows, c.centre = nodes, arrows, None
+    c.nodes, c.arrows, c.centre = VGroup(*nodes), VGroup(*arrows), None
     if center:
         c.centre = _txt(center, 28, K_DIM, 3.4, True).move_to([0, -0.15, 0])
         c.add(c.centre)
@@ -449,7 +449,7 @@ def force_diagram(body_label="Block", forces=(), size=(2.0, 1.2)):
         arrows.append(_arrow(p, q, col, 7))
         labels.append(_label_at(q, d, _txt(name, 26, col, 3.6), 0.1))
     g = _Part(body, *arrows, *labels)
-    g.body, g.arrows, g.labels, g.forces, g.unit = body, arrows, labels, fs, unit
+    g.body, g.arrows, g.labels, g.forces, g.unit = body, VGroup(*arrows), VGroup(*labels), fs, unit
     return g
 
 def resultant(fd, unit="N", color=K_PURPLE):

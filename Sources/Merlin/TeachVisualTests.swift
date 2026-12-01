@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import SwiftUI
@@ -586,20 +587,66 @@ extension FeatureTests {
             exit(0)
         }
 
+        // Stage 3 (scenes): a trace of each scene's render, repair and the join, with seconds since the start.
+        let t0 = Date()
+        var firstSceneAt: String?
+        TeachScenes.trace = { line in DispatchQueue.main.async { print("     [\(elapsed(t0)) s] \(line)") } }
+        var lastStageText = ""
+        func showStage(_ st: TeachVisuals.Stage) {
+            if case .scenes(let p) = st, !p.clips.isEmpty, firstSceneAt == nil {
+                firstSceneAt = elapsed(t0)
+                print("     [\(firstSceneAt!) s] FIRST SCENE READY: scene \(p.clips[0].scene) \"\(p.clips[0].caption)\"")
+            }
+            guard st.text != lastStageText else { return }
+            lastStageText = st.text
+            print("     stage: \(st.text) (at \(elapsed(t0)) s)")
+        }
+        func report(_ file: String) {
+            let url = TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file)
+            var secs: Double?
+            Task { secs = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? -1 }
+            wait { secs != nil }
+            print("     final: \(url.path), \(String(format: "%.1f", secs!)) s of video; first scene at \(firstSceneAt ?? "-") s")
+        }
+
+        // No model: VISUAL_SCENES_FILE=<reply.txt> feeds a written reply (### SCENE n blocks) through parse, parallel render and join.
+        if let canned = env["VISUAL_SCENES_FILE"] {
+            guard let text = try? String(contentsOfFile: canned, encoding: .utf8) else { print("FAIL can't read \(canned)"); exit(2) }
+            let count = TeachScenes.parse(text).count
+            TeachVisuals.claudeRun = { prompt, _, _, done in
+                calls += 1
+                // The lesson call gets the file; a fix call gets the scene it was sent back (so a repair is exercised, not solved).
+                let scene = prompt.contains("LESSON:") ? text : "```python\n" + (prompt.components(separatedBy: "Your scene:\n```python\n").last?
+                    .components(separatedBy: "\n```").first ?? "") + "\n```"
+                DispatchQueue.main.async { done(.success(ClaudeOneShot.Reply(text: scene, usage: ClaudeSession.Usage()))) }
+            }
+            var result: Result<String, TeachVisuals.Failure>?
+            print("     dry run: \(count) scene(s) from \(canned), no model")
+            TeachVisuals.make(.init(kind: .video, chat: chat, library: dir, selection: sample.selection, question: sample.question, answer: sample.answer,
+                                    plan: VisualPlan(form: .economics, medium: .video, focus: "", scenes: max(count, 2))),
+                              stage: showStage, done: { result = $0 })
+            wait { result != nil }
+            switch result! {
+            case .success(let file): report(file); print("ok   dry run in \(elapsed(t0)) s, \(calls) fake call(s)"); exit(0)
+            case .failure(let f): print("FAIL dry run: \(f.message) (\(elapsed(t0)) s)"); exit(1)
+            }
+        }
+
         if let requestName = env["VISUAL_REQUEST"] {
             guard let request = TeachPlanner.Request(rawValue: requestName) else { print("FAIL unknown VISUAL_REQUEST \(requestName)"); exit(2) }
             var result: Result<String, TeachVisuals.Failure>?
             let start = Date()
             var plan: VisualPlan?
             TeachVisuals.makePlanned(.init(request: request, chat: chat, library: dir, selection: sample.selection, question: sample.question, answer: sample.answer),
-                                     stage: { print("     stage: \($0.text) (at \(elapsed(start)) s)") },
+                                     stage: showStage,
                                      planned: { chosen, source in
                                          plan = chosen
-                                         print("     chosen: form \(chosen.form.rawValue), medium \(chosen.medium.rawValue), focus \"\(chosen.focus)\", source \(source.rawValue) (at \(elapsed(start)) s)")
+                                         print("     chosen: form \(chosen.form.rawValue), medium \(chosen.medium.rawValue), scenes \(chosen.scenes), focus \"\(chosen.focus)\", source \(source.rawValue) (at \(elapsed(start)) s)")
                                      }, done: { result = $0 })
             wait { result != nil }
             switch result! {
             case .success(let file):
+                if file.hasSuffix(".mp4") { report(file) }
                 print("ok   live \(request.rawValue) → \(plan?.form.rawValue ?? "?") \(plan?.medium.rawValue ?? "?"): \(TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file).path) "
                       + "in \(elapsed(start)) s, \(calls) model call(s), cost \(String(format: "$%.4f", totalCost))")
             case .failure(let f): failed = true; print("FAIL live \(request.rawValue): \(f.message) (\(elapsed(start)) s, \(calls) call(s), cost \(String(format: "$%.4f", totalCost)))")

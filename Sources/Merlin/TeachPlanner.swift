@@ -211,6 +211,8 @@ struct VisualPlan: Equatable {
     var focus: String
     /// "Steps" button: show it one step at a time (a numbered still when there is no Manim).
     var stepByStep = false
+    /// A video's scenes (1 to 4, see `TeachPlanner.sceneCount`): one for a single idea, more for a change or a chain.
+    var scenes = 1
 }
 
 // MARK: - The planner
@@ -471,6 +473,34 @@ enum TeachPlanner {
         return form.prefersVideo ? .video : .diagram
     }
 
+    // MARK: Scenes (a video only)
+
+    /// Forms that are one picture: more scenes would only repeat it.
+    static let onePictureForms: Set<VisualForm> = [.dataChart, .comparison, .hierarchy, .timeline, .threeD, .geometryProof]
+
+    private static let chainRegex = try? NSRegularExpression(
+        pattern: #"\b(then|next|after(wards)?|finally|as a result|therefore|so the|leads? to|causes?|shifts?|ris(e|es|ing)|fall(s|ing)?|increases?|decreases?|changes?|becomes?|reaches|until|step \d|first(ly)?|second(ly)?)\b"#,
+        options: [.caseInsensitive])
+
+    /// How many scenes a video gets. A still, "Steps", a one-picture form or a short single idea: 1 (fast, as before).
+    /// A change or a chain of ideas: 2 (set-up, change), 3 (set-up, change, result) or 4 (with a recap) by how many
+    /// change words and sentences the answer has.
+    static func sceneCount(form: VisualForm, medium: VisualPlan.Medium, stepByStep: Bool, answer: String) -> Int {
+        guard medium == .video, !stepByStep, !onePictureForms.contains(form) else { return 1 }
+        let text = Answer.plainText(answer)
+        let words = text.split(whereSeparator: { $0.isWhitespace }).count
+        let sentences = text.components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+            .filter { $0.split(whereSeparator: { $0.isWhitespace }).count >= 3 }.count
+        // A cycle, a process or a cause-and-effect chain is a sequence by nature: two change words' worth of credit.
+        let chainForm: Set<VisualForm> = [.cycle, .processFlow, .causeEffect]
+        let markers = (chainRegex?.numberOfMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) ?? 0)
+            + (chainForm.contains(form) ? 2 : 0)
+        guard words >= 40, sentences >= 2, markers >= 2 else { return 1 }
+        if markers >= 7, sentences >= 5, words >= 60 { return 4 }
+        if markers >= 4, sentences >= 3 { return 3 }
+        return 2
+    }
+
     // MARK: The model call (only for an unclear answer)
 
     /// How the one-word classifier is reached (tests replace it, so they never call a model). Haiku, low effort, about 20 s.
@@ -538,8 +568,9 @@ enum TeachPlanner {
         func finish(_ form: VisualForm, _ focus: String, _ source: Source) {
             let medium = request.fixedMedium(manimAvailable: manimAvailable)
                 ?? autoMedium(form: form, question: question, answer: answer, manimAvailable: manimAvailable)
-            completion(VisualPlan(form: form, medium: medium, focus: focus.isEmpty ? rule.focus : focus,
-                                  stepByStep: request == .steps), source)
+            let steps = request == .steps
+            completion(VisualPlan(form: form, medium: medium, focus: focus.isEmpty ? rule.focus : focus, stepByStep: steps,
+                                  scenes: sceneCount(form: form, medium: medium, stepByStep: steps, answer: answer)), source)
         }
 
         // Sure enough, or too few choices to be worth a call: the rules decide.

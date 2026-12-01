@@ -242,7 +242,11 @@ extension FeatureTests {
         prompts = []
         let (r3, s3, plan3) = job(.auto, econ)
         check("planned job: Auto with Manim turns an economics shift into a video built from the form's video guidance",
-              r3 == .success("1.mp4") && s3 == [.choosingForm, .writingScene, .rendering] && plan3?.medium == .video
+              r3 == .success("1.mp4") && plan3?.medium == .video
+              // Stage 3: a shift is a change, so it is planned as scenes (one lesson call); a single idea keeps one scene.
+              && ((plan3?.scenes ?? 1) > 1
+                  ? (s3.first == .choosingForm && s3.dropFirst().first?.text == "Writing \(plan3!.scenes) scenes…" && prompts[0].contains("LESSON:"))
+                  : s3 == [.choosingForm, .writingScene, .rendering])
               && prompts.count == 1 && prompts[0].contains(VisualForm.economics.videoGuidance) && !prompts[0].contains(VisualForm.economics.diagramGuidance))
         prompts = []
         let (r4, _, plan4) = job(.diagram, history)

@@ -12,7 +12,7 @@ extension FeatureTests {
         let imports = source.components(separatedBy: .newlines).filter { $0.hasPrefix("import ") || $0.hasPrefix("from ") }
 
         check("kit: embedded source is the pinned file (SHA-256), has __all__ and imports only manim, numpy and math",
-              source.count > 40_000 && TeachKit.sha256 == "9cfcd898b0c727086d7420941b100cbdd430d36ac1b1b7efabb3063a4963e82e" && source.contains("__all__ = [")
+              source.count > 40_000 && TeachKit.sha256 == "321a392c8e0f3b31bcdac6d005c9636c74852249314fe07a2baedc4f92ecdb91" && source.contains("__all__ = [")
               && imports == ["from manim import *", "import numpy as np", "import math"])
         check("kit: __all__ exports only public names the kit defines (no np, math, os, sys, private helpers)",
               !exported.isEmpty && exported.allSatisfy { !$0.hasPrefix("_") && !["np", "math", "os", "sys", "subprocess", "config"].contains($0) }

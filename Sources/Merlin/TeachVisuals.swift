@@ -26,9 +26,12 @@ enum TeachVisuals {
 
     enum Stage: Equatable {
         case choosingForm, writingDiagram, writingScene, rendering, fixingScene
+        /// A video of 2 to 4 scenes (see `TeachScenes`): its progress and the scenes ready to play so far.
+        case scenes(TeachScenes.Progress)
 
         var text: String {
             switch self {
+            case .scenes(let p): return p.text
             case .choosingForm: return "Choosing a form…"
             case .writingDiagram: return "Writing diagram…"
             case .writingScene: return "Writing scene…"
@@ -358,24 +361,36 @@ enum TeachVisuals {
     final class CancelHandle: @unchecked Sendable {
         private let lock = NSLock()
         private var _cancelled = false
-        private var process: Process?
+        /// Every running render of this job (a video of several scenes renders up to 3 at once).
+        private var processes: [ObjectIdentifier: Process] = [:]
 
         var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
 
+        /// Stops every running render of this job.
         func cancel() {
             lock.lock()
             _cancelled = true
-            let p = process
+            let all = Array(processes.values)
             lock.unlock()
-            if let p, p.isRunning { p.terminate() }
+            for p in all where p.isRunning { p.terminate() }
         }
 
-        /// Registers the running process; false if Cancel came first (the caller must not start it).
-        func attach(_ p: Process?) -> Bool {
+        /// Registers a running process; false if Cancel came first (the caller must not start it).
+        func attach(_ p: Process) -> Bool {
             lock.lock(); defer { lock.unlock() }
-            process = p
-            return !_cancelled
+            guard !_cancelled else { return false }
+            processes[ObjectIdentifier(p)] = p
+            return true
         }
+
+        /// The process ended.
+        func detach(_ p: Process) {
+            lock.lock(); defer { lock.unlock() }
+            processes[ObjectIdentifier(p)] = nil
+        }
+
+        /// How many renders are running (tests).
+        var running: Int { lock.lock(); defer { lock.unlock() }; return processes.count }
     }
 
     /// The sandbox profile. Manim runs with no network, writes only to the job folder (JOB) and the temp folders, reads
@@ -473,7 +488,7 @@ enum TeachVisuals {
         let timedOut = done.wait(timeout: .now() + timeout) == .timedOut
         if timedOut { p.terminate(); _ = done.wait(timeout: .now() + 5) }
         _ = readers.wait(timeout: .now() + 5)
-        _ = handle.attach(nil)
+        handle.detach(p)
         defer { try? fm.removeItem(atPath: "\(job)/media"); try? fm.removeItem(atPath: cache) }
         if handle.isCancelled { return .cancelled }
         if timedOut { return .timedOut }
@@ -590,6 +605,10 @@ enum TeachVisuals {
                 let system = TeachBriefs.manim(latex: latexAvailable())
                 DispatchQueue.main.async {
                     guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
+                    if let plan = input.plan, plan.scenes > 1 {
+                        return TeachScenes.makeLesson(input: input, plan: plan, prompt: prompt, system: system, manim: manim,
+                                                      folder: folder, handle: handle, stage: stage, finish: finish)
+                    }
                     stage(.writingScene)
                     sceneAttempt(prompt: prompt, system: system, manim: manim, folder: folder, fixesLeft: 1,
                                  handle: handle, stage: stage, finish: finish)

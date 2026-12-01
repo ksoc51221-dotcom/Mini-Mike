@@ -159,8 +159,120 @@ private struct VideoCard: View {
             .font(.geist(12, .semibold))
             .foregroundStyle(Theme.inkSecondary.color)
         }
-        .onAppear { if player == nil { player = AVPlayer(url: url) } }
+        .onAppear {
+            guard player == nil else { return }
+            let p = AVPlayer(url: url)
+            player = p
+            // Made of scenes that were just playing: go on from the same moment.
+            if let from = TeachScenes.Handoff.take(url) {
+                p.seek(to: CMTime(seconds: from.seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                if from.playing { p.play() }
+            }
+        }
         .onDisappear { player?.pause() }
+    }
+}
+
+/// While a video of several scenes renders: plays the ready scenes in order with each one's caption below. When the
+/// next scene isn't ready yet it holds the last frame ("Next scene…"); after the last one it stops.
+private struct ScenePlaylistCard: View {
+    let progress: TeachScenes.Progress
+    @StateObject private var model = ScenePlaylistModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            PlayerView(player: model.player)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(teachVisualBackground)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                .overlay(alignment: .bottomTrailing) {
+                    if model.state.waiting {
+                        Text("Next scene…")
+                            .font(.geist(11, .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.black.opacity(0.45), in: Capsule())
+                            .padding(10)
+                            .transition(.opacity)
+                    }
+                }
+            if let caption = model.caption, !caption.isEmpty {
+                Text("Scene \(model.scene) · \(caption)")
+                    .font(.geist(12))
+                    .foregroundStyle(Theme.inkSecondary.color)
+                    .lineLimit(2)
+            }
+        }
+        .onAppear { model.feed(progress) }
+        .onChange(of: progress) { _, p in model.feed(p) }
+        .onDisappear { model.stop() }
+    }
+}
+
+@MainActor
+private final class ScenePlaylistModel: ObservableObject {
+    let player = AVPlayer()
+    @Published private(set) var state = TeachScenes.PlaylistState()
+    @Published private(set) var caption: String?
+    @Published private(set) var scene = 1
+    private var clips: [TeachScenes.Clip] = []
+    private var finalURL: URL?
+    private var before = 0.0          // seconds of the scenes already played
+    private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
+
+    init() {
+        player.actionAtItemEnd = .pause
+        player.isMuted = true
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 4), queue: .main) { [weak self] t in
+            MainActor.assumeIsolated { self?.recordPosition(t) }
+        }
+    }
+
+    func feed(_ p: TeachScenes.Progress) {
+        clips = p.clips
+        finalURL = p.finalURL
+        apply(state.update(count: p.clips.count, expected: p.expected))
+    }
+
+    private func apply(_ action: TeachScenes.PlaylistState.Action) {
+        switch action {
+        case .play(let i):
+            guard clips.indices.contains(i) else { return }
+            let item = AVPlayerItem(url: clips[i].url)
+            if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+            endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.ended() }
+            }
+            player.replaceCurrentItem(with: item)
+            player.play()
+            caption = clips[i].caption
+            scene = clips[i].scene
+        case .hold, .stop, .none:
+            break
+        }
+    }
+
+    private func ended() {
+        if let d = player.currentItem?.duration, d.isNumeric { before += d.seconds }
+        apply(state.itemEnded())
+    }
+
+    private func recordPosition(_ t: CMTime) {
+        guard let finalURL, state.current != nil else { return }
+        let here = (state.waiting || state.finished) ? 0 : (t.isNumeric ? t.seconds : 0)
+        TeachScenes.Handoff.record(finalURL, seconds: before + here, playing: !state.finished)
+    }
+
+    func stop() {
+        player.pause()
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = nil
+    }
+
+    deinit {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
     }
 }
 
@@ -191,12 +303,17 @@ struct TeachVisualStatus: View {
 
     var body: some View {
         if let stage {
-            HStack(spacing: 12) {
-                ShimmerText(text: stage.text)
-                Button("Cancel", action: cancel)
-                    .buttonStyle(.plain)
-                    .font(.geist(12, .semibold))
-                    .foregroundStyle(Theme.inkSecondary.color)
+            VStack(alignment: .leading, spacing: 8) {
+                if case .scenes(let progress) = stage, !progress.clips.isEmpty {
+                    ScenePlaylistCard(progress: progress)
+                }
+                HStack(spacing: 12) {
+                    ShimmerText(text: stage.text)
+                    Button("Cancel", action: cancel)
+                        .buttonStyle(.plain)
+                        .font(.geist(12, .semibold))
+                        .foregroundStyle(Theme.inkSecondary.color)
+                }
             }
         } else if let error, error != .cancelled {
             HStack(alignment: .firstTextBaseline, spacing: 8) {

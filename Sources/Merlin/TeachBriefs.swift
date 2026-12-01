@@ -213,6 +213,38 @@ enum TeachBriefs {
         return lines.joined(separator: "\n")
     }
 
+    // MARK: - A video of several scenes (stage 3: TeachScenes)
+
+    /// Appended to the user prompt after the FORM section when the plan asks for 2 to 4 scenes. It overrides the
+    /// single-scene brief's reply format and length; every other rule (kit, contract, checks) still holds for each scene.
+    static func lessonSection(scenes: Int) -> String {
+        let roles = scenes <= 2 ? "1 set-up (the starting picture), 2 the change and its result"
+            : scenes == 3 ? "1 set-up (the starting picture), 2 the change, 3 the result"
+            : "1 set-up (the starting picture), 2 the change, 3 the result, 4 a short recap that names the insight"
+        var blocks: [String] = []
+        for n in 1...scenes {
+            blocks.append("### SCENE \(n): <caption>\n```python\nfrom manim import *\nfrom merlin_kit import *\n…\n```")
+        }
+        return """
+        LESSON: make this a mini lesson of exactly \(scenes) short scenes instead of one scene. This section replaces the \
+        brief's "exactly one fenced block" and its "10–18 seconds"; every other rule still applies to each scene.
+        - Scenes in order: \(roles). Each shows something new; never repeat the previous scene's animation.
+        - Each scene: 7–12 seconds, at most 6 self.play calls, about 25–45 lines thanks to the kit. Each is a complete \
+        script of its own: its imports, one class TeachScene(Scene), kit_setup(self) first. Scenes share no objects or \
+        variables: each rebuilds what it needs with the kit.
+        - One look for the whole lesson: scene N starts exactly where scene N−1 ended (the same axes ranges, labels, names, \
+        colours and positions), built with self.add and no animation, then it animates only what is new.
+        - Each caption: at most 10 words, says what that scene shows.
+        - Reply with exactly this and nothing else (no prose before, between or after):
+        \(blocks.joined(separator: "\n"))
+        """
+    }
+
+    /// Put before the fix request when one scene of a lesson failed (the fix call uses the single-scene brief).
+    static func sceneFixContext(scene: Int, of total: Int, caption: String) -> String {
+        "This is scene \(scene) of \(total) in a short lesson: \(caption). It must last 7–12 seconds and show only that."
+    }
+
     /// Sent with the error when a render fails: the model gets one chance to fix its scene.
     static let fixRequest = """
     The scene failed to render. Here is the end of Manim's error output. Fix the scene so it renders. \
