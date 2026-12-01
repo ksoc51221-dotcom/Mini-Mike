@@ -222,7 +222,8 @@ enum TeachVisuals {
 
     /// Checks a scene before it runs. nil = fine; otherwise the reason it was rejected (sent back to the model once).
     static func checkScene(_ code: String) -> String? {
-        let allowedImports: Set<String> = ["from manim import *", "import numpy", "import numpy as np", "import math", "import random"]
+        let allowedImports: Set<String> = ["from manim import *", "import numpy", "import numpy as np", "import math", "import random",
+                                      "from merlin_kit import *"]
         // Every `import` word (outside string literals) must sit in one of the allowed whole statements. That also
         // catches `if x: import y`, `try: import y` and `a; import y`.
         for line in code.components(separatedBy: .newlines) {
@@ -240,7 +241,11 @@ enum TeachVisuals {
         }
         // Calls and modules that could reach files, processes or the network. Words inside plain string literals
         // (labels such as "open the door") and comments don't count; a string with { } (an f-string) is checked as code.
+        // The helper kit (`TeachKit`) is the one local module a scene may use, and only as that exact star import (checked above).
+        // Anywhere else the name is refused (`merlin_kit.os`, `merlin_kit.__dict__` ...). Dunder attributes are refused too
+        // (`kitFunction.__globals__`, `x.__class__.__subclasses__()` reach modules without naming them); `__init__` stays.
         let bare = codeWithoutLiterals(code)
+            .replacingOccurrences(of: #"\bfrom[ \t]+merlin_kit[ \t]+import[ \t]+\*"#, with: "", options: .regularExpression)
         let denied: [(String, String)] = [
             (#"\bopen\s*\("#, "open("), (#"\bexec\b"#, "exec"), (#"\beval\b"#, "eval"), (#"\bcompile\b"#, "compile"),
             (#"__import__"#, "__import__"), (#"\bsubprocess\b"#, "subprocess"), (#"\bos\s*\."#, "os."), (#"\bsys\s*\."#, "sys."),
@@ -249,6 +254,8 @@ enum TeachVisuals {
             (#"\bbuiltins\b"#, "builtins"), (#"\bctypes"#, "ctypes"), (#"\bglobals\b"#, "globals"), (#"\bgetattr\b"#, "getattr"),
             (#"\bsetattr\b"#, "setattr"), (#"\bvars\s*\("#, "vars("), (#"\blocals\s*\("#, "locals("),
             (#"\binput\s*\("#, "input("), (#"\bbreakpoint\s*\("#, "breakpoint("),
+            (#"\bmerlin_kit\b"#, "merlin_kit (only `from merlin_kit import *` is allowed)"),
+            (#"__(?!init__)[A-Za-z]\w*__"#, "double-underscore names"),
         ]
         for (pattern, name) in denied where bare.range(of: pattern, options: .regularExpression) != nil {
             return "Not allowed in a scene: \(name)"
@@ -419,6 +426,11 @@ enum TeachVisuals {
          "-ql", "--disable_caching", "--media_dir", "\(jobPath)/media", "-o", "\(r.number).mp4", "\(r.number).py", "TeachScene"]
     }
 
+    /// `renderRun` with `merlin_kit.py` in the folder for the duration of the render (see `TeachKit.withKit`).
+    static func renderWithKit(_ r: RenderRequest, handle: CancelHandle, timeout: TimeInterval = 120) -> RenderOutcome {
+        TeachKit.withKit(in: r.folder) { renderRun(r, handle, timeout) }
+    }
+
     /// Renders `<n>.py` in the folder (blocking; run it off the main thread). Moves the result to `<n>.mp4`.
     nonisolated(unsafe) static var renderRun: (_ request: RenderRequest, _ handle: CancelHandle, _ timeout: TimeInterval) -> RenderOutcome = { r, handle, timeout in
         render(r, handle: handle, timeout: timeout)
@@ -437,6 +449,7 @@ enum TeachVisuals {
         env["PATH"] = (searchFolders() + ["/Library/TeX/texbin", env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
         env["XDG_CACHE_HOME"] = cache
         env["MPLCONFIGDIR"] = "\(cache)/mpl"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"   // no __pycache__ for merlin_kit.py in the job folder
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
         env["COLUMNS"] = "160"
@@ -623,7 +636,7 @@ enum TeachVisuals {
             }
             stage(.rendering)
             DispatchQueue.global(qos: .userInitiated).async {
-                let outcome = renderRun(RenderRequest(manim: manim, folder: folder, number: n), handle, 120)
+                let outcome = renderWithKit(RenderRequest(manim: manim, folder: folder, number: n), handle: handle)
                 DispatchQueue.main.async {
                     switch outcome {
                     case .video(let url): finish(.success(url.lastPathComponent))

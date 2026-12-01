@@ -187,7 +187,7 @@ extension FeatureTests {
               VisualForm.comparison.diagramGuidance.contains("TWO panels") && VisualForm.comparison.diagramGuidance.contains("16 labelled elements")
               && VisualForm.timeline.diagramGuidance.contains("8 marks") && VisualForm.timeline.videoGuidance.contains("up to 8"))
         check("prompts: the system briefs are untouched by the plan (same constants, so the existing brief checks still hold)",
-              TeachBriefs.diagram.contains("at most 12 labelled elements") && TeachBriefs.manim(latex: false).contains("At most 6 self.play calls")
+              TeachBriefs.diagram.contains("at most 12 labelled elements") && TeachBriefs.manim(latex: false).contains("at most 10 self.play calls")
               && !TeachBriefs.diagram.contains("FORM:") && !TeachBriefs.manim(latex: true).contains("FORM:"))
         check("prompts: the 3D scene the guidance allows (TeachScene on ThreeDScene) passes the scene checker",
               TeachVisuals.checkScene("from manim import *\n\nclass TeachScene(ThreeDScene):\n    def construct(self):\n        self.set_camera_orientation(phi=70 * DEGREES)\n        self.play(Create(Cube()))\n") == nil

@@ -86,97 +86,109 @@ enum TeachBriefs {
     - Can anything be removed? Is the reply exactly one ```svg block?
     """
 
-    // MARK: - Animation (Manim Community scene)
+    // MARK: - Animation (Manim Community scene, built from the helper kit)
+
+    /// The kit's functions, one compact line per group. The unit tests parse every `name(` here and check that the kit
+    /// (`TeachKit.source`) defines it, so this text cannot drift from the code.
+    static let kitAPI = """
+    Colours: K_INK K_DIM K_BLUE K_GREEN K_YELLOW K_RED K_PURPLE K_ORANGE. Frame: x ±6.6, y ±3.6. Unicode in Text: x² √ π Δ → ≈ ≤ ≥ × λ θ v₁ CO₂.
+    Basics: kit_setup(scene); title(text) top, one line; caption(text) bottom, 2 lines; fit(m); highlight(m, color=K_YELLOW) -> Animation; \
+    label_arrow(target, text, side="up"|"down"|"left"|"right", color=K_YELLOW); reveal_items(part) -> Animation (for compare, timeline, tree, superpose, vector_sum).
+    Graphs: ax = axes(x_range=(0,10,2), y_range=(0,10,2), x_label=None, y_label=None, ticks=True, size=(8.8,4.0)); \
+    ax.plot(fn, color=K_BLUE, label=None, x_range=None) -> curve (.line .label); ax.point(x, y, label=None, color=K_YELLOW, side="up"|"down"|"left"|"right"); \
+    ax.area_under(curve, x0=None, x1=None, color=K_BLUE, base=0); ax.vline(x, y=None, label=None); ax.hline(y, x=None, label=None); ax.c2p(x, y); \
+    move_along(curve, x_from, x_to, label_fn=None, color=K_YELLOW, run_time=3) -> Animation, a dot with a live label (label_fn takes x and y, returns a string); \
+    shift_curve(ax, curve, dx=0, dy=0, color=K_ORANGE, label=None) -> (new_curve, Animation); equilibrium(ax, a, b, p_label="P*", q_label="Q*", color=K_YELLOW) -> .x .y .dot.
+    Maths: vector_arrow(ax_or_point, components, label=None, color=K_BLUE, start=(0,0)); vector_sum(ax, [(components, label, color)], sum_label="Sum"); \
+    number_line(x_min=-5, x_max=5, step=1, marks=[(value, label, color)]); interval(nl, a, b, closed_a=True, closed_b=True, color=K_YELLOW) (None = infinity); \
+    equation_steps(lines, notes=None) (max 7 lines) and reveal_steps(st) -> LIST of Animations; bar_chart(labels, values, colors=None, y_label=None, value_labels=True) \
+    (max 8 bars) and grow_bars(chart, run_time=1.5); triangle_points(a, b, c); triangle(points, vertex_labels=("A","B","C"), side_labels=None, angle_labels=None, right_at=None); \
+    surface_plot(fn, x_range=(-2,2), y_range=(-2,2), z_scale=1) for a ThreeDScene (set_camera_orientation first).
+    Diagrams: flow(labels, direction="right"|"down", colors=None) (max 6) and reveal_flow(f) -> LIST; cycle(labels, center=None, colors=None) (3-8 nodes), \
+    reveal_cycle(c) -> LIST, highlight_step(c, i) -> Animation; tree(root, children) (children = {"A": ["a1","a2"], "B": {}}); \
+    timeline(events=[(when, text), ...]) (max 8); compare(left_title, left_items, right_title, right_items).
+    Science: force_diagram(body_label="Block", forces=[(name, degrees, magnitude, colour)]) (0 = right, 90 = up; .body .arrows .labels), resultant(fd, unit="N"); \
+    circuit(components=["cell","resistor","bulb","switch","open_switch","ammeter"], voltmeter=None), current_flow(c, run_time=3); \
+    ray_diagram(kind="convex"|"concave"|"mirror", focal_length=2, object_distance=5, object_height=1), reveal_rays(r) -> LIST; \
+    wave(amplitude=1, wavelength=2, n_cycles=2, label_parts=True, color=K_BLUE), travel(w, run_time=3, cycles=1); superpose(wavelengths=(2,3), amplitudes=(1,1)); \
+    particles(n=30, kind="gas"|"liquid"|"solid", box=(6,3.4), color=K_BLUE, color2=None), agitate(p, run_time=3).
+    """
 
     /// The Manim brief. `latex` says whether LaTeX really works on this Mac (see `TeachVisuals.latexAvailable`).
-    /// The scene is kept short on purpose: render time and model output grow with length (about 0.4 s per second of
-    /// video at -ql, plus about 3 s of start-up, and a failed scene costs a whole second model call and render).
+    /// The scene is composed from the kit (`TeachKit`): parts are tested, so the limits are looser than for raw Manim.
     static func manim(latex: Bool) -> String {
         let text = latex
             ? """
-            - LaTeX works but is slow (a formula takes a second or more). Use MathTex(r"...") only for a real formula \
-            the answer is about: at most 2, short, never inside always_redraw or an updater. Text(...) for words, numbers and units.
+            - LaTeX works but is slow: MathTex(r"...") only for a real formula the answer is about, at most 2, outside the kit parts. \
+            Everything else is Text.
             """
             : """
-            - LaTeX is NOT installed. Never use MathTex, Tex, SingleStringMathTex, Title, DecimalNumber, Integer, \
-            Variable, BulletedList, Matrix, brace.get_tex or brace.get_text, or axes.get_axis_labels / add_coordinates \
-            (they all need LaTeX and the render fails). Use Text(...) everywhere, with Unicode maths (x², Δv, θ, √, ≈, →, ½).
+            - LaTeX is NOT installed. Never use MathTex, Tex, Title, DecimalNumber, Integer, Variable, BulletedList, Matrix, \
+            brace.get_tex or get_text, axes.get_axis_labels, add_coordinates or include_numbers: the render fails. Every label is Text with Unicode maths.
             """
         return """
-        You write ONE short teaching animation in Manim Community Edition (v0.18+), in the style of 3Blue1Brown, \
-        for a student who just read an explanation. You get the highlighted text, the student's last question and \
-        the answer they got. Animate the single idea in this answer that is hardest to see in words, using its own \
-        terms and numbers. You have no tools and you never run the code: Merlin renders it. Reply with exactly one \
-        fenced block, ```python … ```, and nothing else.
+        You write ONE short teaching animation in Manim Community Edition, in the style of 3Blue1Brown, for a student who \
+        just read an explanation. You get the highlighted text, the student's last question and the answer. Animate the \
+        single idea in this answer that is hardest to see in words, using its own terms and numbers. You have no tools and \
+        you never run the code: Merlin renders it. Reply with exactly one fenced block, ```python … ```, and nothing else.
 
-        # Short and simple (it must be ready fast: render time and your writing time grow with length)
-        - Total length 8–12 seconds (sum of run_time and wait). At most 6 self.play calls and about 50 lines of code.
-        - One idea in 3 beats: show the objects, make the change, land the insight in yellow (Indicate or Circumscribe), \
-        then self.wait(1). Waits are 0.5–1 s; run_time is 0.8–2 s for most animations.
-        - No more than 8 objects on screen at a time; FadeOut what you no longer need. Never show everything at once: \
-        Create, Write, FadeIn, GrowArrow.
-        - Prefer .animate and rate_func (e.g. rate_func=lambda t: t**2 for acceleration) over updaters. At most 2 \
-        always_redraw or add_updater in total, and an always_redraw lambda must ALWAYS return a mobject with points \
-        (never VGroup(), None or a conditional empty result: hide with set_opacity(0) instead). \
-        Never move an object with an updater and .animate at once (clear_updaters() first).
+        # Compose kit parts first
+        merlin_kit is a tested library. Build the scene from its parts; write raw Manim only for what the kit lacks, \
+        inside the frame, with Text only.
+        - First lines: from manim import *, then from merlin_kit import *. Add import math or import numpy as np only if you use them.
+        - One class TeachScene(Scene) (ThreeDScene only with surface_plot); all work in construct(self), whose first line is kit_setup(self).
+        - Call kit functions with exactly the signatures below: most failures are wrong arguments. Never name a variable \
+        like a kit function (title = title("x") crashes): use t, cap, ax, fd, c.
+        - A function marked LIST returns Animations: for a in reveal_flow(f): self.play(a).
+        - Raw Text(...) outside the kit needs font="Helvetica Neue" (the default is serif) and a light colour; kit parts do it already.
+
+        \(kitAPI)
+
+        # Time and shape
+        - 10–18 seconds in all (run_time plus waits), at most 10 self.play calls (each Animation of a reveal loop counts as one). \
+        One idea. If the answer needs two linked views (a force diagram, then its velocity–time graph), show two kit parts \
+        one after the other: FadeOut the first picture and its title, then add the next.
+        - Beats: show the parts, make the change, land the insight in yellow (highlight(...) or a yellow label), caption it, self.wait(1).
+        - At most 8 items on screen, labels of 1–4 words with the answer's own numbers and units. Never everything at once.
+        - Add static parts with self.add or Create and animate only the change. Swap a caption: self.play(Transform(cap, caption("new"))). \
+        Move or scale axes and number_line BEFORE plotting or marking on them, or group them first, then fit(part).
+        - Motion only through move_along, travel, agitate, current_flow or .animate. No add_updater, no always_redraw.
+        \(text)
 
         # Fixed contract (the code is checked before it runs; a breach is rejected)
-        - First line: from manim import *
-        - The only other allowed imports: import numpy as np, import numpy, import math, import random.
-        - Exactly one scene class, named TeachScene, subclassing Scene (or MovingCameraScene). Everything happens in construct(self).
-        - Never read or write files, never use open, exec, eval, compile, __import__, getattr tricks, os, sys, \
-        subprocess, pathlib, shutil, socket, importlib, input, or any network. No SVGMobject, ImageMobject or sound files.
-        - No config changes, no manim.cfg, no command-line assumptions. 16:9 frame, default size (about 14.2 × 8 units, \
-        origin at the centre, x from -7.1 to 7.1, y from -4 to 4).
+        - The only imports: from manim import *, from merlin_kit import *, import numpy as np, import numpy, import math, import random.
+        - Exactly one scene class named TeachScene.
+        - Never read or write files, never use open, exec, eval, compile, __import__, getattr, os, sys, subprocess, pathlib, shutil, \
+        socket, importlib, input, names with double underscores, or any network. No SVGMobject, ImageMobject or sound. No config changes.
+        - Only names that exist in Manim Community (no ShowCreation, TexText, InteractiveScene).
 
-        # Look (3Blue1Brown)
-        - Background: self.camera.background_color = "#17181B".
-        - Colours: "#58C4DD" (BLUE_C) for the main objects; YELLOW for the one thing to watch; WHITE text; GREY_B for \
-        secondary parts; GREEN_C and RED_C only for a second category or an opposing quantity.
-        - Text: Text("...", font_size=36, font="Helvetica Neue") for labels (28–44), font_size 44 for a title. Always pass \
-        font="Helvetica Neue" to every Text (the default is a serif font).
-        \(text)
-        - Strokes about 4; fills at fill_opacity 0.15–0.3. No gradients, no glow.
-
-        # Layout
-        - Keep everything inside the frame with 0.5 unit margins. Use .to_edge(UP), .next_to(obj, DOWN, buff=0.3), \
-        .arrange(RIGHT, buff=0.5), VGroup for groups. Long Text lines: scale them down or split into two Text objects.
-        - Labels never overlap shapes or each other. One title at the top, one caption at the bottom (to_edge(DOWN)) \
-        for the key sentence, nothing else in those bands; at most 2 side labels per side, stacked with \
-        .next_to(previous, DOWN, buff=0.25). Never use to_corner for Text and never add footnotes such as "not to scale".
-        - Graphs: Axes(x_range=[...], y_range=[...], x_length=9, y_length=5, axis_config={"include_numbers": False}), \
-        axes.plot(lambda x: ..., color=BLUE_C); label axes with Text placed via next_to. Never call get_axis_labels.
-
-        # Safe API to prefer
-        Circle, Dot, Square, Rectangle, RoundedRectangle, Line, DashedLine, Arrow, Vector, DoubleArrow, Arc, Polygon, \
-        Triangle, NumberLine, Axes, NumberPlane, VGroup, Text, SurroundingRectangle, Brace (without get_text/get_tex), \
-        ValueTracker, Create, Write, FadeIn, FadeOut, Transform, ReplacementTransform, GrowArrow, GrowFromCenter, Indicate, \
-        Circumscribe, Flash, MoveAlongPath, Rotate, LaggedStart, AnimationGroup, Succession, \
-        obj.animate.shift(...)/.move_to(...)/.scale(...)/.set_color(...). Only names that exist in Manim Community \
-        (not ManimGL: no ShowCreation, no TexText, no InteractiveScene).
-
-        # Example of the expected shape (about 9 seconds)
+        # Example (about 12 seconds)
         ```python
         from manim import *
+        from merlin_kit import *
 
         class TeachScene(Scene):
             def construct(self):
-                self.camera.background_color = "#17181B"
-                title = Text("Gravity adds speed every second", font_size=44, font="Helvetica Neue").to_edge(UP)
-                ground = Line(LEFT * 6, RIGHT * 6, color=GREY_B).shift(DOWN * 2.5)
-                ball = Dot(LEFT * 5 + DOWN * 2.2, radius=0.25, color="#58C4DD")
-                self.play(Write(title), Create(ground), FadeIn(ball, scale=0.5), run_time=1.5)
-                self.play(ball.animate.move_to(RIGHT * 5 + DOWN * 2.2), run_time=3, rate_func=lambda t: t ** 2)
-                key = Text("Same pull every second → more speed", font_size=32, color=YELLOW, font="Helvetica Neue")
-                self.play(Write(key.next_to(ground, DOWN, buff=0.4)), run_time=1.5)
-                self.play(Indicate(ball, color=YELLOW), run_time=1)
+                kit_setup(self)
+                self.add(title("A rise in income shifts demand right"))
+                ax = axes((0, 10, 2), (0, 12, 2), "Quantity", "Price", ticks=False)
+                d1 = ax.plot(lambda q: 9 - 0.8 * q, K_BLUE, "D₁")
+                s = ax.plot(lambda q: 1 + 0.8 * q, K_ORANGE, "S")
+                self.play(Create(ax), run_time=0.8)
+                self.play(Create(d1.line), Create(s.line), FadeIn(d1.label), FadeIn(s.label), run_time=1)
+                e1 = equilibrium(ax, d1, s, "P₁", "Q₁")
+                cap = caption("Start: demand D₁ meets supply S")
+                self.play(FadeIn(e1), FadeIn(cap), run_time=0.8)
+                d2, anim = shift_curve(ax, d1, dx=2, color=K_GREEN, label="D₂")
+                self.play(anim, Transform(cap, caption("Higher income: demand shifts right to D₂")))
+                e2 = equilibrium(ax, d2, s, "P₂", "Q₂", K_RED)
+                self.play(FadeIn(e2), Transform(cap, caption("New equilibrium: price and quantity both rise")))
                 self.wait(1)
         ```
 
         # Before you answer, check
-        - 8–12 seconds, at most 6 self.play calls, one class TeachScene, only allowed imports, no forbidden calls.
-        - Nothing off screen, no overlapping labels, every always_redraw returns a real mobject.
-        - The reply is exactly one ```python block and nothing outside it.
+        - 10–18 seconds, at most 10 self.play calls, kit_setup first, every kit call matches its signature, no variable named like a kit function.
+        - Nothing off screen, no overlapping labels. The reply is exactly one ```python block and nothing outside it.
         """
     }
 
@@ -204,7 +216,8 @@ enum TeachBriefs {
     /// Sent with the error when a render fails: the model gets one chance to fix its scene.
     static let fixRequest = """
     The scene failed to render. Here is the end of Manim's error output. Fix the scene so it renders. \
-    Keep the same idea and all the rules above, and make it simpler if the error came from a complex part \
-    (fewer updaters, shorter). Reply with exactly one ```python block and nothing else.
+    Keep the same idea and all the rules above. Most failures are merlin_kit functions called with wrong arguments: \
+    compare each call with its signature in the brief (names, order, types), and do not give a variable the name of a \
+    kit function. Make the scene simpler if the error came from a complex part. Reply with exactly one ```python block and nothing else.
     """
 }

@@ -203,15 +203,16 @@ extension FeatureTests {
               && (4_500...9_000).contains(manimTeX.count) && manimTeX.count < manimNoTeX.count + 600
               && manimNoTeX.contains("LaTeX is NOT installed") && manimTeX.contains("LaTeX works but is slow")
               && !manimTeX.contains("LaTeX is NOT installed") && manimNoTeX.contains("TeachScene"))
-        check("visual brief (video): 8–12 s, at most 6 plays, safe updaters, still the fixed contract",
-              manimNoTeX.contains("8–12 seconds") && manimNoTeX.contains("At most 6 self.play calls")
-              && manimNoTeX.contains("must ALWAYS return a mobject") && !manimNoTeX.contains("15–40")
-              && manimNoTeX.contains("from manim import *") && manimNoTeX.contains("Exactly one scene class, named TeachScene")
-              && manimNoTeX.contains("Never read or write files"))
+        check("visual brief (video): 10–18 s, at most 10 plays, kit first, no updaters, still the fixed contract",
+              manimNoTeX.contains("10–18 seconds") && manimNoTeX.contains("at most 10 self.play calls")
+              && manimNoTeX.contains("No add_updater, no always_redraw") && !manimNoTeX.contains("15–40")
+              && manimNoTeX.contains("from manim import *") && manimNoTeX.contains("from merlin_kit import *")
+              && manimNoTeX.contains("kit_setup(self)") && manimNoTeX.contains("Compose kit parts first")
+              && manimNoTeX.contains("Exactly one scene class named TeachScene") && manimNoTeX.contains("Never read or write files"))
         // The brief's own example scene is exactly the shape the checker accepts.
         let example = TeachVisuals.fencedBlock(manimNoTeX, language: "python") ?? ""
         check("visual brief (video): its example passes checkScene and is a short scene",
-              TeachVisuals.checkScene(example) == nil && example.components(separatedBy: "self.play").count - 1 <= 6)
+              TeachVisuals.checkScene(example) == nil && example.components(separatedBy: "self.play").count - 1 <= 10)
         check("visual brief (diagram): one idea, 640×360 canvas, text never below 16, at most 12 elements, no LaTeX",
               TeachBriefs.diagram.contains("viewBox=\"0 0 640 360\"") && !TeachBriefs.diagram.contains("960") && !TeachBriefs.diagram.contains("0 0 960")
               && TeachBriefs.diagram.contains("NEVER below 16") && TeachBriefs.diagram.contains("at most 12 labelled elements")
@@ -227,7 +228,8 @@ extension FeatureTests {
         _ = TeachVisuals.latexAvailable()
         check("visual latex check: answers fast (it probes kpsewhich, true only for a working LaTeX)", Date().timeIntervalSince(started) < 5)
         check("visual fix request: asks for a simpler scene, one python block",
-              TeachBriefs.fixRequest.contains("simpler") && TeachBriefs.fixRequest.contains("```python"))
+              TeachBriefs.fixRequest.contains("simpler") && TeachBriefs.fixRequest.contains("```python")
+              && TeachBriefs.fixRequest.contains("wrong arguments") && TeachBriefs.fixRequest.contains("signature"))
 
         // MARK: Render command
         let rArgs = TeachVisuals.renderArguments(.init(manim: "/x/manim", folder: folder, number: 3), jobPath: "/job", home: "/Users/x")
@@ -500,7 +502,7 @@ extension FeatureTests {
         print("ok   real sandboxed render: \(url.lastPathComponent), \(size) bytes, \(secs) s; folder now \(leftovers)")
         end(0)
     }
-    /// The fixed questions for `Merlin --visuallive`: `VISUAL_SAMPLE=projectile|economics|biology|algebra` (VISUAL_TOPIC=econ still works).
+    /// The fixed questions for `Merlin --visuallive`: `VISUAL_SAMPLE=projectile|economics|biology|algebra|forces|databar` (VISUAL_TOPIC=econ still works).
     static let visualLiveSamples: [String: (selection: String, question: String, answer: String)] = [
         "projectile": ("projectile motion", "Explain why the horizontal and vertical motion of a projectile are independent.",
                        "Gravity acts only downwards, so the horizontal velocity stays constant while the vertical velocity changes by 9.8 m/s every second. A ball thrown at 20 m/s at 30 degrees has ux = 17.3 m/s and uy = 10 m/s; it reaches its top after about 1.0 s and lands after about 2.0 s, about 35 m away."),
@@ -508,6 +510,10 @@ extension FeatureTests {
                       "When demand rises, the demand curve shifts right. At the old price there is now excess demand, so the price rises until a new equilibrium is reached: both the equilibrium price and the equilibrium quantity are higher. Suppliers respond by moving along the supply curve, not by shifting it."),
         "biology": ("the cell cycle", "What happens in the cell cycle?",
                     "The cell cycle repeats in a loop of four stages: G1, S, G2 and mitosis. In G1 the cell grows, in S the DNA is copied, in G2 the cell checks the copy and prepares to divide, and in mitosis the chromosomes are pulled apart. Each daughter cell then starts the cycle again at G1."),
+        "forces": ("pushed along a table", "Why does a pushed block speed up, and how does its speed change?",
+                   "A 4 kg block is pushed to the right with 30 N while friction pulls back with 10 N. The resultant force is 20 N to the right, so a = F/m = 5 m/s². Its speed rises by 5 m/s every second: after 1 s it moves at 5 m/s and after 2 s at 10 m/s, so the velocity-time graph is a straight line."),
+        "databar": ("average test scores by class", "What does this survey data on class test scores show?",
+                    "Class A averaged 62 marks, class B 71, class C 78 and class D 55. Class C scored highest, 23 marks above class D, which scored lowest. The mean of the four classes is 66.5 marks, so two classes are above the mean and two below."),
         "algebra": ("3x + 5 = 20", "How do I solve 3x + 5 = 20?",
                     "Step 1: subtract 5 from both sides to get 3x = 15. Step 2: divide both sides by 3 to get x = 5. Always do the same thing to both sides, so the equation stays balanced. Check by putting x = 5 back in: 3 × 5 + 5 = 20."),
     ]
@@ -520,6 +526,13 @@ extension FeatureTests {
     /// - VISUAL_MAX_CALLS=4: a hard cap on real model calls; further calls are refused (so a fix retry cannot overspend).
     static func visualLiveTest(directory: String) -> Never {
         let env = ProcessInfo.processInfo.environment
+        // No model: VISUAL_KITDUMP=<folder> writes merlin_kit.py there; VISUAL_KITRENDER renders the kit examples (see kitRenderTest).
+        if let dump = env["VISUAL_KITDUMP"] {
+            try? FileManager.default.createDirectory(atPath: dump, withIntermediateDirectories: true)
+            do { try TeachKit.fileData.write(to: URL(fileURLWithPath: dump).appendingPathComponent(TeachKit.fileName)); print("ok   wrote \(dump)/\(TeachKit.fileName)"); exit(0) }
+            catch { print("FAIL \(error)"); exit(1) }
+        }
+        if let kitRender = env["VISUAL_KITRENDER"] { kitRenderTest(directory: directory, source: kitRender) }
         let dir = URL(fileURLWithPath: directory, isDirectory: true)
         let chat = UUID()
         let name = env["VISUAL_SAMPLE"] ?? (env["VISUAL_TOPIC"] == "econ" ? "economics" : "projectile")

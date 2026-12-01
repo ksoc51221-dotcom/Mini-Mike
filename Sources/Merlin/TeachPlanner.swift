@@ -4,8 +4,8 @@ import Foundation
 /// (a function graph, a cycle, a force diagram, a supply-and-demand shift …) and whether it moves (video) or stays still
 /// (diagram). The choice is made by plain rules first (zero tokens); only an unclear answer costs one cheap Haiku call.
 /// The chosen form's guidance goes into the user prompt of the existing diagram/video pipeline (`TeachBriefs.formSection`),
-/// so the system briefs, the sanitizer, the sandbox and `checkScene` stay exactly as they were.
-/// Later stages plug in here: a Python helper kit (a form's `videoGuidance` can name its helpers), multi-scene videos
+/// so the sandbox stays as it was; the video brief and `checkScene` gained the helper kit (`TeachKit`).
+/// The Python helper kit (`TeachKit`) is plugged in: a form's `videoGuidance` names its parts (`kitParts`). Later: multi-scene videos
 /// (`VisualPlan` can grow a scene list) and multi-panel diagrams (`VisualPlan.panels`).
 
 // MARK: - The forms
@@ -123,53 +123,73 @@ enum VisualForm: String, CaseIterable, Equatable {
         }
     }
 
-    /// What moves in the animation, and in what order.
+    /// The merlin_kit parts that fit this form (see `TeachKit`; a method of the axes is written `ax.plot`). Every name
+    /// here is in `videoGuidance` and defined by the kit: the unit tests check both, so prose and kit cannot drift apart.
+    var kitParts: [String] {
+        switch self {
+        case .functionGraph: return ["axes", "ax.plot", "move_along", "ax.point", "ax.vline", "ax.hline", "ax.area_under"]
+        case .dataChart: return ["bar_chart", "grow_bars", "highlight", "label_arrow"]
+        case .processFlow: return ["flow", "reveal_flow", "highlight"]
+        case .cycle: return ["cycle", "reveal_cycle", "highlight_step"]
+        case .causeEffect: return ["flow", "reveal_flow", "label_arrow"]
+        case .comparison: return ["compare", "reveal_items", "highlight"]
+        case .timeline: return ["timeline", "reveal_items", "highlight"]
+        case .hierarchy: return ["tree", "reveal_items", "highlight"]
+        case .physicsSetup: return ["force_diagram", "resultant", "circuit", "current_flow", "ray_diagram", "reveal_rays", "wave", "travel",
+                                    "particles", "agitate", "axes", "move_along"]
+        case .geometryProof: return ["triangle_points", "triangle", "label_arrow", "highlight"]
+        case .vectors: return ["axes", "vector_arrow", "vector_sum", "reveal_items"]
+        case .algebraSteps: return ["equation_steps", "reveal_steps", "highlight"]
+        case .economics: return ["axes", "ax.plot", "shift_curve", "equilibrium", "ax.area_under"]
+        case .threeD: return ["surface_plot"]
+        }
+    }
+
+    /// What moves in the animation, and in what order: built from the merlin_kit parts that fit (names in `kitParts`).
     var videoGuidance: String {
         switch self {
         case .functionGraph:
-            return "Draw the axes, then trace the curve with Create; then change one thing (a ValueTracker moving a coefficient, or a "
-                + "dot sliding along the curve) and land on the key point in yellow with a label."
+            return "Kit: axes, then ax.plot the curve (Create its .line); then change one thing: move_along slides a dot along it with a live "
+                + "reading, or ax.point, ax.vline and ax.hline mark the key point; ax.area_under shades an area if the answer is about one. "
+                + "Land on the key point in yellow with a label."
         case .dataChart:
-            return "Grow the bars one by one with GrowFromEdge, then draw the mean or the key bar in yellow with its value."
+            return "Kit: bar_chart, then grow_bars; then highlight the key bar (or the mean) and name its value with label_arrow."
         case .processFlow:
-            return "Reveal the boxes left to right, each arrow after its box, with a yellow dot (or Indicate) travelling along the "
-                + "chain; finish on the last box in yellow."
+            return "Kit: flow with 3-6 boxes, then reveal_flow one play per box; finish with highlight on the last box."
         case .cycle:
-            return "Place the stages one at a time round the circle, drawing each arrow after its stage; then send a yellow dot "
-                + "round the whole loop once (MoveAlongPath) and finish with the restart point highlighted."
+            return "Kit: cycle with 3-8 stages, then reveal_cycle one play per stage; then highlight_step round the loop (at least the key "
+                + "stage and the restart point) with a caption that says what happens there."
         case .causeEffect:
-            return "Reveal the cause, then each arrow and its next box, in order; end with the effect in yellow and, if the answer "
-                + "says so, a red arrow showing the feedback."
+            return "Kit: flow (direction down or right) and reveal_flow for the chain; end with label_arrow on the effect in yellow and, "
+                + "if the answer says so, a red label_arrow for the feedback."
         case .comparison:
-            return "Show two panels side by side (left and right half of the frame) with their headings, then fill matching rows in "
-                + "alternate order, and end by circling the row that differs most in yellow."
+            return "Kit: compare with two titles and 3-5 matching items each, then reveal_items; end by highlighting the item that differs most."
         case .timeline:
-            return "Draw the line, then drop the marks left to right (up to 8), each with its date and event, and end by "
-                + "highlighting the turning-point event in yellow."
+            return "Kit: timeline with up to 8 events (a date and 1-4 words each), then reveal_items; end by highlighting the turning-point event."
         case .hierarchy:
-            return "Show the top box, then grow each level downwards with the connectors drawn after their boxes, one level per "
-                + "play; end by highlighting the focus branch in yellow."
+            return "Kit: tree (at most about 12 nodes), then reveal_items level by level; end by highlighting the focus branch."
         case .physicsSetup:
-            return "Place the objects, then grow the force or ray arrows one at a time, then MOVE the object (rate_func shows "
-                + "acceleration) or run the wave, so the motion itself shows the idea; label the resultant or the final reading in yellow."
+            return "Kit, by what the answer is about: forces: force_diagram, then resultant; circuit: circuit, then current_flow; light: "
+                + "ray_diagram, then reveal_rays; waves: wave, then travel; particles: particles, then agitate; motion: axes with "
+                + "a graph and move_along. If it needs both (the forces, then the velocity-time graph that follows), show the first "
+                + "kit part, FadeOut it and its title, then the second. Label the resultant or the final reading in yellow."
         case .geometryProof:
-            return "Draw the figure, then add the construction (a line, an angle arc) one step at a time, writing each reason as it "
-                + "appears; the angle or length being proved ends in yellow."
+            return "Kit: triangle_points and triangle (with side_labels, angle_labels, right_at); then label_arrow or highlight, one step at "
+                + "a time, with a caption for each reason; the angle or length being proved ends in yellow."
         case .vectors:
-            return "Draw the axes, grow the first vector, then the second from its head (tip to tail), then the resultant in yellow "
-                + "from the origin; if the answer splits into components, slide them in as dashed lines."
+            return "Kit: axes, then vector_arrow for the first vector, then vector_sum for the tip-to-tail chain and the resultant, with "
+                + "reveal_items; the resultant ends in yellow."
         case .algebraSteps:
-            return "Write the first equation, then ReplacementTransform it line by line into the next, each step with a short grey "
-                + "note of the operation appearing beside it; the final answer ends boxed in yellow."
+            return "Kit: equation_steps with a short note for each line, then reveal_steps one play per line (the current line turns "
+                + "yellow); end with highlight on the answer."
         case .economics:
-            return "Draw the axes with the demand and supply curves and the first equilibrium dot; then SHIFT one curve with "
-                + ".animate (grey ghost of the old curve stays), slide the equilibrium dot to the new point, and label the new price "
-                + "and quantity in yellow."
+            return "Kit: axes with ax.plot for demand and supply, then equilibrium; shift_curve moves one curve (the old one stays "
+                + "as a ghost); a second equilibrium shows the new price and quantity in yellow; ax.area_under shades a surplus if asked."
         case .threeD:
             return "For this form only, TeachScene may subclass ThreeDScene instead of Scene (everything else in the contract stays). "
-                + "Show the solid (set_camera_orientation), put the title and every label in with self.add_fixed_in_frame_mobjects so "
-                + "they do not tilt, then slowly rotate the camera (about 90 degrees) with begin_ambient_camera_rotation, and highlight "
-                + "the face or plane the answer is about in yellow."
+                + "For a function z = f(x, y) use the kit's surface_plot after set_camera_orientation; for a solid use raw Manim. Put the title and "
+                + "every label in with self.add_fixed_in_frame_mobjects so they do not tilt, then slowly rotate the camera (about 90 degrees) "
+                + "with begin_ambient_camera_rotation, and highlight the face or plane the answer is about in yellow."
         }
     }
 }
