@@ -238,7 +238,7 @@ struct AgentsView: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .padding(.horizontal, 14).padding(.top, 8)
-            .help("Off: agents only read pages. On: they can click and type; Merlin asks you before anything that sends, buys, deletes or saves.")
+            .help("Off: agents only read pages. On: they can click and type. Merlin asks you before a step that looks like it sends, buys, deletes or saves. It reads this from the page, so it can miss one: turn it on only for tasks you watch.")
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled").font(.system(size: 10)).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 1) {
