@@ -55,6 +55,11 @@ final class AgentTools {
     var request = ""
     /// Called with a short status line when a tool starts ("Searching…", "Adding Notion to the dock").
     var onStep: ((String) -> Void)?
+    /// Result cards of this run (at most `maxCards`), made from tool results only, never from the model's words.
+    private(set) var cards: [AgentCard] = []
+    /// Called with each new card, on the tool's thread (the pool moves it to the main queue).
+    var onCard: ((AgentCard) -> Void)?
+    static let maxCards = 6
 
     private(set) var steps = 0
     private(set) var capped = false
@@ -177,6 +182,12 @@ final class AgentTools {
 
     /// Call it off the main thread (the tool server does); tests call it on the main thread.
     func call(_ name: String, _ args: [String: Any]) -> AgentToolResult {
+        let r = callTool(name, args)
+        if !r.isError { makeCards(name, args, r.text) }
+        return r
+    }
+
+    private func callTool(_ name: String, _ args: [String: Any]) -> AgentToolResult {
         steps += 1
         guard !cancelled else { return AgentToolResult(text: "This request was stopped.", isError: true) }
         guard steps <= maxSteps else {
@@ -368,8 +379,92 @@ final class AgentTools {
                               no: "The user said no to this web call.") { AgentToolResult(text: "", isError: false) }
             if r.isError { return (false, r.text) }
         }
+        if tool == "WebFetch", !usedPersonal, let s = input["url"] as? String, let u = URL(string: s),
+           ["http", "https"].contains(u.scheme?.lowercased() ?? ""), let host = u.host, !host.isEmpty {
+            addCard(AgentCard(kind: "link", title: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host, subtitle: "Web page", detail: s, url: s))
+        }
         usedWeb = true
         return (true, "")
+    }
+
+    // MARK: Result cards
+
+    /// The one way in for a card: the cap of `maxCards` and the short detail hold here.
+    private func addCard(_ card: AgentCard) {
+        guard cards.count < Self.maxCards else { return }
+        var c = card
+        c.title = String(c.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        c.subtitle = String(c.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        c.detail = String(c.detail.trimmingCharacters(in: .whitespacesAndNewlines).prefix(AgentCard.maxDetail))
+        guard !c.title.isEmpty else { return }
+        cards.append(c)
+        onCard?(c)
+    }
+
+    /// Cards from a tool's successful result (`text`), by the tool's own data format. A "nothing found" line makes none.
+    private func makeCards(_ name: String, _ args: [String: Any], _ text: String) {
+        func str(_ k: String) -> String { (args[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        func body(_ t: String) -> String { t.hasPrefix("EMAILS") || t.hasPrefix("EVENTS") || t.hasPrefix("CONTACTS") ? String(t.drop { $0 != "\n" }.dropFirst()) : t }
+        switch name {
+        case "mail_read":
+            for e in Self.emails(body(text)).prefix(3) {
+                addCard(AgentCard(kind: "email", title: e.subject.isEmpty ? "(no subject)" : e.subject,
+                                  subtitle: [e.from, e.date].filter { !$0.isEmpty }.joined(separator: " · "), detail: e.text))
+            }
+        case "calendar_list":
+            let lines = body(text).split(separator: "\n").map(String.init).filter { !$0.hasPrefix("No events") }
+            for line in lines.prefix(3) {
+                guard let r = line.range(of: ": ") else { continue }
+                addCard(AgentCard(kind: "event", title: String(line[r.upperBound...]), subtitle: String(line[..<r.lowerBound]), detail: ""))
+            }
+        case "calendar_add":
+            addCard(AgentCard(kind: "event", title: str("title"), subtitle: MacTools.date(str("start")).map(MacTools.say) ?? "", detail: text))
+        case "reminders_add":
+            let due = str("due").isEmpty ? nil : MacTools.date(str("due"))
+            addCard(AgentCard(kind: "reminder", title: str("title"), subtitle: due.map { "Due " + MacTools.say($0) } ?? "Reminder", detail: text))
+        case "note_save":
+            // The save reports trouble as a plain line ("Notes aren't ready"): a card only for a real save.
+            guard text.hasPrefix("Saved in the note") || text.hasPrefix("Added to the note") else { return }
+            let note = str("note")
+            addCard(AgentCard(kind: "note", title: note, subtitle: text, detail: (args["text"] as? String) ?? "", note: note))
+        case "message_send":
+            addCard(AgentCard(kind: "message", title: str("to"), subtitle: "Messages", detail: (args["text"] as? String) ?? ""))
+        case "whatsapp_send":
+            addCard(AgentCard(kind: "message", title: str("to"), subtitle: "WhatsApp, ready to send", detail: (args["text"] as? String) ?? ""))
+        case "files_find":
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            for line in text.split(separator: "\n").map(String.init).filter({ $0.hasPrefix("/") || $0.hasPrefix("~/") }).prefix(3) {
+                let path = line.hasPrefix("~/") ? home + line.dropFirst() : line
+                let u = URL(fileURLWithPath: path)
+                addCard(AgentCard(kind: "file", title: u.lastPathComponent, subtitle: (line as NSString).deletingLastPathComponent, detail: "", url: path))
+            }
+        case "contacts_find":
+            for line in body(text).split(separator: "\n").map(String.init).filter({ $0.contains(" | ") }).prefix(3) {
+                // The name only: no number or address goes on a card.
+                let person = line.components(separatedBy: " | ")[0]
+                addCard(AgentCard(kind: "contact", title: person, subtitle: "Contact", detail: ""))
+            }
+        default: break
+        }
+    }
+
+    /// The "FROM: / DATE: / SUBJECT: / TEXT:" blocks of `mail_read` (blocks end at "---" or at the next "FROM:").
+    static func emails(_ text: String) -> [(from: String, date: String, subject: String, text: String)] {
+        var out: [(from: String, date: String, subject: String, text: String)] = []
+        var cur: (from: String, date: String, subject: String, text: String)?
+        func close() { if let c = cur, !(c.from.isEmpty && c.subject.isEmpty) { out.append(c) }; cur = nil }
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            if line.hasPrefix("---") { close(); continue }
+            if line.hasPrefix("FROM: ") { close(); cur = (String(line.dropFirst(6)), "", "", "") ; continue }
+            if cur == nil { continue }
+            if line.hasPrefix("DATE: ") { cur!.date = String(line.dropFirst(6)) }
+            else if line.hasPrefix("SUBJECT: ") { cur!.subject = String(line.dropFirst(9)) }
+            else if line.hasPrefix("TEXT: ") { cur!.text = String(line.dropFirst(6)) }
+            else if !cur!.text.isEmpty { cur!.text += " " + line }
+        }
+        close()
+        return out
     }
 
     /// The one pattern for "ask first": the dialog (the row shows "waiting"), then nothing after a stop, then the work.

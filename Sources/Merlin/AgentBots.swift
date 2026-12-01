@@ -30,6 +30,9 @@ struct AgentMessage: Identifiable, Codable, Equatable {
     var state: AgentJobView.State?
     var costUSD: Double?
     var jobID: UUID?
+    /// For an agent's answer: its result cards and its step lines. Optional: older chat files lack them.
+    var cards: [AgentCard]? = nil
+    var steps: [String]? = nil
 }
 
 final class AgentBots: ObservableObject {
@@ -139,7 +142,7 @@ final class AgentBots: ObservableObject {
             flag.ended = true
             let text = job.result ?? job.step
             self?.append(AgentMessage(id: UUID(), role: .agent, text: text, date: Date(), state: job.state,
-                                      costUSD: job.costUSD, jobID: job.id), to: id)
+                                      costUSD: job.costUSD, jobID: job.id, cards: job.cards, steps: job.steps), to: id)
         }
         let line = pool.start(task, name: b.name, botID: id, options: opts)
         if runningJob(id) == nil, !flag.ended {
@@ -186,8 +189,9 @@ final class AgentBots: ObservableObject {
     }
 
     /// Pictures only (`--agentsshot`): a message in a chat without a job.
-    func debugAppend(_ role: AgentMessage.Role, _ text: String, cost: Double? = nil, to id: UUID) {
-        append(AgentMessage(id: UUID(), role: role, text: text, date: Date(), state: role == .agent ? .done : nil, costUSD: cost), to: id)
+    func debugAppend(_ role: AgentMessage.Role, _ text: String, cost: Double? = nil, cards: [AgentCard]? = nil, steps: [String]? = nil, to id: UUID) {
+        append(AgentMessage(id: UUID(), role: role, text: text, date: Date(), state: role == .agent ? .done : nil, costUSD: cost,
+                            cards: cards, steps: steps), to: id)
     }
 
     // MARK: Disk

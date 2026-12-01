@@ -546,6 +546,81 @@ extension FeatureTests {
         check("agent: the caps are 8 tool calls, 50k tokens and 120 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 120)
         agentDialogChecks(check)
         whatsAppChecks(check, runner: runner, mail: fakeMail, messages: fakeMsg, mac: fakeMac)
+        agentCardChecks(check, runner: runner, mac: fakeMac)
+    }
+
+    /// Steps and result cards (2026-12-01): old files still load, cards come from tool results only, at most 6 a run,
+    /// none for a web page after private data, and the step list drops repeats and keeps 12. Fakes only.
+    static func agentCardChecks(_ check: (String, Bool) -> Void, runner: ActionRunner, mac: MacBackend) {
+        let oldChat = #"[{"id":"6F1C2B1E-1111-4C33-9A0B-0123456789AB","role":"user","text":"hi","date":700000000},"#
+            + #"{"id":"6F1C2B1E-2222-4C33-9A0B-0123456789AB","role":"agent","text":"Done.","date":700000010,"state":"done","costUSD":0.02,"jobID":"6F1C2B1E-3333-4C33-9A0B-0123456789AB"}]"#
+        let chat = try? JSONDecoder().decode([AgentMessage].self, from: Data(oldChat.utf8))
+        check("cards: an old chat file (no cards, no steps) still loads", chat?.count == 2 && chat?[1].cards == nil && chat?[1].steps == nil && chat?[1].costUSD == 0.02)
+        let oldJob = #"{"id":"6F1C2B1E-4444-4C33-9A0B-0123456789AB","name":"Job","task":"job","state":"done","step":"Wrote it","#
+            + #""started":700000000,"ended":700000060,"tokens":1200,"costUSD":0.1}"#
+        let job = try? JSONDecoder().decode(AgentJobView.self, from: Data(oldJob.utf8))
+        check("cards: an old job (no cards, no steps) still loads", job?.step == "Wrote it" && job?.steps == nil && job?.cards == nil && job?.botID == nil)
+        var j = AgentPool.fixtures[0]
+        for line in ["Searching", "Searching", "Reading: a.org", "Reading: a.org", "Writing"] { j.addStep(line) }
+        check("steps: a repeat of the last line is dropped", j.steps == ["Searching", "Reading: a.org", "Writing"])
+        for i in 0..<20 { j.addStep("Step \(i)") }
+        check("steps: at most 12, the newest kept", j.steps?.count == 12 && j.steps?.last == "Step 19" && j.steps?.first == "Step 8")
+        let round = (try? JSONEncoder().encode(j)).flatMap { try? JSONDecoder().decode(AgentJobView.self, from: $0) }
+        check("steps: a job with steps goes to disk and back", round?.steps == j.steps)
+
+        let mailText = (1...4).map { "FROM: p\($0)@school.test\nDATE: Monday 1 December\nSUBJECT: Homework \($0)\nTEXT: Read chapter \($0).\n---" }.joined(separator: "\n")
+        let mail = MailBackend(read: { _, _ in AgentToolResult(text: mailText, isError: false) }, compose: { _, _ in AgentToolResult(text: "x", isError: false) },
+                               confirmSend: { _, _ in false })
+        let cal = MacBackend(contacts: mac.contacts,
+                             calendarList: { _ in AgentToolResult(text: (1...4).map { "Tuesday 2 December, 1\($0):00: Class \($0)" }.joined(separator: "\n"), isError: false) },
+                             calendarAdd: mac.calendarAdd, confirmEvent: mac.confirmEvent, remindersAdd: mac.remindersAdd, confirmReminder: mac.confirmReminder,
+                             remindersList: mac.remindersList, files: mac.files, shortcutNames: mac.shortcutNames, runShortcut: mac.runShortcut,
+                             confirmShortcut: mac.confirmShortcut)
+        let wa = WhatsAppBackend(open: { _ in AgentToolResult(text: "Opened.", isError: false) }, confirm: { _, _, _, _ in true })
+        func tools() -> AgentTools {
+            let t = AgentTools(runner: runner, confirmScript: { _, _ in false }, trackTitle: { _ in nil }, mail: mail, mac: cal, whatsapp: wa)
+            t.confirmData = { _, _ in true }
+            t.saveNote = { note, _ in "Saved in the note \(note)" }
+            return t
+        }
+        let t = tools()
+        var heard: [AgentCard] = []
+        t.onCard = { heard.append($0) }
+        _ = t.call("mail_read", ["count": 4])
+        let emails = t.cards
+        check("cards: mail_read makes 3 email cards from the FROM/DATE/SUBJECT blocks", emails.count == 3 && emails.allSatisfy { $0.kind == "email" }
+              && emails[0].title == "Homework 1" && emails[0].subtitle == "p1@school.test · Monday 1 December" && emails[0].detail == "Read chapter 1.")
+        _ = t.call("calendar_list", ["days": 2])
+        check("cards: calendar_list makes 3 event cards (title, then when)", t.cards.count == 6 && t.cards[3].kind == "event"
+              && t.cards[3].title == "Class 1" && t.cards[3].subtitle == "Tuesday 2 December, 11:00")
+        _ = t.call("note_save", ["note": "Physics", "text": "F = ma"])
+        check("cards: at most 6 a run (a 7th is dropped), each told once", t.cards.count == 6 && heard == t.cards)
+        let n = tools()
+        _ = n.call("note_save", ["note": "Physics", "text": String(repeating: "x", count: 500)])
+        check("cards: note_save makes a note card that opens the note; the detail is cut to 200",
+              n.cards.count == 1 && n.cards[0].kind == "note" && n.cards[0].note == "Physics" && n.cards[0].detail.count == 200)
+        let bad = tools()
+        bad.saveNote = { _, _ in "Notes aren't ready" }
+        _ = bad.call("note_save", ["note": "Physics", "text": "F = ma"])
+        check("cards: no note card when the save failed", bad.cards.isEmpty)
+        let w = tools()
+        w.request = "whatsapp +44 7700 900123 hi"
+        _ = w.call("whatsapp_send", ["to": "+44 7700 900123", "text": "hi"])
+        check("cards: whatsapp_send after the yes makes a message card (who and text)",
+              w.cards.count == 1 && w.cards[0].kind == "message" && w.cards[0].title == "+44 7700 900123" && w.cards[0].detail == "hi")
+        let web = tools()
+        _ = web.webGate("WebFetch", ["url": "https://www.econlib.org/price-ceilings"])
+        _ = web.webGate("WebSearch", ["query": "price ceilings"])
+        check("cards: a WebFetch makes one link card (host, full address); a search makes none",
+              web.cards.count == 1 && web.cards[0].kind == "link" && web.cards[0].title == "econlib.org" && web.cards[0].url == "https://www.econlib.org/price-ceilings")
+        let priv = tools()
+        _ = priv.call("calendar_list", ["days": 1])
+        let before = priv.cards.count
+        _ = priv.webGate("WebFetch", ["url": "https://example.com/?q=dentist"])
+        check("cards: no link card after a private read", priv.usedPersonal && priv.cards.count == before)
+        let none = tools()
+        _ = none.call("unknown_tool", [:])
+        check("cards: an error makes no card", none.cards.isEmpty)
     }
 
     /// The agents' dialog (2026-11-27, the dialog that locked Merlin's screen): above the dock, never modal, Return and

@@ -19,14 +19,31 @@ enum AgentsWindow {
     static func open(select: UUID? = nil) {
         guard let store = AgentBots.shared else { return }
         if panel == nil {
-            let p = LibraryWindow.makePanel(ThemedRoot { AgentsView(store: store, pool: store.pool) })
+            let p = LibraryWindow.makePanel(ThemedRoot { AgentsView(store: store, pool: store.pool) }, size: size)
             p.title = "Merlin Agents"
+            // A smaller floor than the Library's (the panel's own delegate only holds that floor).
+            p.delegate = floorKeeper
+            p.setContentSize(size)
+            p.contentMinSize = size
             p.center()
             panel = p
         }
         if let select { NotificationCenter.default.post(name: .agentsSelect, object: select) }
         NSApp.activate(ignoringOtherApps: true)
         panel?.makeKeyAndOrderFront(nil)
+    }
+
+    /// The compact window: 900 x 620, also its smallest size.
+    static let size = CGSize(width: 900, height: 620)
+    static let sidebarWidth: CGFloat = 200
+    private static let floorKeeper = Floor()
+
+    /// Keeps your resizing at or above `size` (the Library's floor is wider than this window).
+    private final class Floor: NSObject, NSWindowDelegate {
+        func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+            let min = sender.frameRect(forContentRect: NSRect(origin: .zero, size: AgentsWindow.size)).size
+            return NSSize(width: max(frameSize.width, min.width), height: max(frameSize.height, min.height))
+        }
     }
 
     static func close() { panel?.orderOut(nil) }
@@ -102,7 +119,7 @@ private struct AgentMark: View {
             RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
                 .fill(look.color.opacity(job == nil ? 0.16 : 0.10))
             if let job {
-                ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78)
+                ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78, speed: job.state == .waiting ? 0.4 : 1.0)
                     .transition(.opacity)
             } else {
                 Image(systemName: look.symbol)
@@ -136,6 +153,7 @@ struct AgentsView: View {
     @State private var renaming: AgentBot?
     @State private var deleting: AgentBot?
     @State private var hovered: UUID?
+    @Namespace private var rows
 
     init(store: AgentBots, pool: AgentPool, selected: UUID? = nil) {
         self.store = store
@@ -146,7 +164,7 @@ struct AgentsView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-                .frame(width: 256)
+                .frame(width: AgentsWindow.sidebarWidth)
                 .background(Ink.low)
             Rectangle().fill(Ink.outline.opacity(0.25)).frame(width: 1)
             if let bot = store.bots.first(where: { $0.id == (selected ?? store.defaultBot?.id) }) {
@@ -181,15 +199,16 @@ struct AgentsView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Agents").font(Font.geist(17, .semibold)).tracking(-0.2).foregroundStyle(Ink.onSurface)
+                Text("Agents").font(Font.geist(15, .semibold)).tracking(-0.2).foregroundStyle(Ink.onSurface)
                 if working > 0 {
                     Text("\(working) working").font(Font.geist(11, .medium)).foregroundStyle(Ink.accent)
+                        .contentTransition(.numericText())
                 }
                 Spacer()
                 Button { creating = true } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 26, height: 26)
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
                         .background(Ink.high, in: Circle())
                 }
                 .buttonStyle(PressStyle())
@@ -197,23 +216,28 @@ struct AgentsView: View {
                 .help("New agent")
                 .disabled(store.bots.count >= AgentBots.maxBots)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 40) // under the window's three buttons
-            .padding(.bottom, 12)
+            .padding(.horizontal, 14)
+            .padding(.top, 38) // under the window's three buttons
+            .padding(.bottom, 10)
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(store.bots) { b in row(b) }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
             }
+            .scrollIndicators(.never)
             Spacer(minLength: 0)
-            HStack(spacing: 6) {
-                Image(systemName: "shield.lefthalf.filled").font(.system(size: 10))
-                Text(String(format: "$%.2f a task · $%.2f a day · %d at once", pool.profile.budgetUSD ?? 0, AgentPool.dailyCapUSD, AgentPool.size))
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "shield.lefthalf.filled").font(.system(size: 10)).padding(.top, 1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(String(format: "$%.2f a task · $%.2f a day", pool.profile.budgetUSD ?? 0, AgentPool.dailyCapUSD))
+                    Text("\(AgentPool.size) at once · asks before it acts")
+                }
             }
-            .font(Font.geist(11).monospacedDigit())
+            .font(Font.geist(10.5).monospacedDigit())
             .foregroundStyle(Ink.onVariant)
-            .padding(16)
+            .lineLimit(1)
+            .padding(.horizontal, 14).padding(.vertical, 12)
             .help("Each agent asks you before it sends, adds, buys or deletes anything.")
         }
     }
@@ -222,9 +246,11 @@ struct AgentsView: View {
         let isSel = b.id == (selected ?? store.defaultBot?.id)
         let job = store.runningJob(b.id)
         let subtitle = job.map { $0.state == .waiting ? "Waiting for your yes" : $0.step } ?? (b.role.isEmpty ? b.model.capitalized : b.role)
-        return Button { selected = b.id } label: {
-            HStack(spacing: 10) {
-                AgentMark(bot: b, job: job, size: 30)
+        return Button {
+            withAnimation(AgentMotion.arriveOrFade) { selected = b.id }
+        } label: {
+            HStack(spacing: 9) {
+                AgentMark(bot: b, job: job, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(b.name).font(Font.geist(13, .medium)).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Text(subtitle).font(Font.geist(11))
@@ -233,9 +259,20 @@ struct AgentsView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8).padding(.vertical, 7)
-            .background((isSel ? Ink.high : (hovered == b.id ? Ink.high.opacity(0.5) : Color.clear)),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background {
+                // Entry 9: one highlight glides between rows (house spring); under Reduce Motion it fades in place.
+                if isSel {
+                    if Motion.reduceMotion {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high).transition(.opacity)
+                    } else {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high)
+                            .matchedGeometryEffect(id: "selected", in: rows)
+                    }
+                } else if hovered == b.id {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high.opacity(0.5))
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
@@ -254,128 +291,178 @@ private struct AgentChatView: View {
     let bot: AgentBot
     @State private var draft = ""
     @FocusState private var focused: Bool
+    /// Messages on screen at the first look never play their arrival; a new one plays once.
+    @State private var ledger = AgentMotion.Ledger()
+    /// Answers whose finished step list is open.
+    @State private var openSteps: Set<UUID> = []
+    /// Send clicks (each fires the burst on the send button).
+    @State private var sendBursts = 0
+    /// The answer of a long task that just ended well: its mark gets the small celebration.
+    @State private var celebrate: UUID?
 
-    /// motion.dev's spring with no bounce, as Apple's critically damped default.
-    private static let arrive = Animation.spring(response: 0.32, dampingFraction: 1)
-    private var arrival: AnyTransition {
-        Motion.reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6))
-    }
+    /// Exactly these four, for every agent (a click fills the field; it doesn't send).
+    static let quickStarts = ["Plan my study tonight", "Reply to my newest message", "Find sources for my essay", "What is on my calendar tomorrow"]
+    /// A task longer than this that ends well gets the small celebration.
+    static let celebrateAfter: TimeInterval = 20
 
     var body: some View {
         let job = store.runningJob(bot.id)
         let messages = store.messages(bot.id)
-        VStack(spacing: 0) {
+        ledger.seed(messages.map(\.id))
+        if !AgentsWindow.isOpen { messages.forEach { ledger.record($0.id) } }
+        return VStack(spacing: 0) {
             header(job)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         if messages.isEmpty && job == nil { empty }
-                        ForEach(messages) { m in bubble(m).id(m.id).transition(arrival) }
-                        if let job { thinking(job).id("thinking").transition(arrival) }
+                        ForEach(messages) { m in
+                            let play = AgentsWindow.isOpen && !ledger.played(m.id)
+                            message(m, play: play).id(m.id)
+                                .merlinArrival(play: play)
+                                .onAppear { ledger.record(m.id) }
+                        }
+                        if let job { thinking(job).id("thinking").merlinArrival() }
                         Color.clear.frame(height: 1).id("end")
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
                 }
                 .scrollIndicators(.never)
                 .onChange(of: messages.count) { _, _ in
-                    withAnimation(Motion.reduceMotion ? nil : Self.arrive) { proxy.scrollTo("end") }
+                    withAnimation(Motion.reduceMotion ? nil : AgentMotion.arrive) { proxy.scrollTo("end") }
                 }
                 .onChange(of: job == nil) { _, _ in proxy.scrollTo("end") }
+                .onChange(of: job?.steps?.count ?? 0) { _, _ in proxy.scrollTo("end") }
                 .onAppear { proxy.scrollTo("end") }
             }
-            .animation(Motion.reduceMotion ? .easeOut(duration: 0.15) : Self.arrive, value: messages.count)
-            .animation(Motion.reduceMotion ? .easeOut(duration: 0.15) : Self.arrive, value: job == nil)
+            .animation(AgentMotion.arriveOrFade, value: messages.count)
+            .animation(AgentMotion.arriveOrFade, value: job == nil)
             composer(job)
         }
         .onAppear { focused = true }
+        .onChange(of: messages.last?.id) { _, id in celebrateIfLong(messages.last, id: id) }
+    }
+
+    /// The small celebration: once, for an answer of a task that ran over 20 s and ended well, while the window is open.
+    private func celebrateIfLong(_ m: AgentMessage?, id: UUID?) {
+        guard let m, m.id == id, m.role == .agent, m.state == .done, AgentsWindow.isOpen, let jobID = m.jobID,
+              let j = pool.history.first(where: { $0.id == jobID }), let start = j.started,
+              (j.ended ?? Date()).timeIntervalSince(start) > Self.celebrateAfter else { return }
+        celebrate = m.id
+        // Cleared after the burst, so a row scrolled away and back doesn't fire it again.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Burst.duration + 0.1) { if celebrate == m.id { celebrate = nil } }
     }
 
     private func header(_ job: AgentJobView?) -> some View {
-        HStack(spacing: 12) {
-            AgentMark(bot: bot, job: job, size: 36)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(bot.name).font(Font.geist(17, .semibold)).tracking(-0.2).foregroundStyle(Ink.onSurface)
-                Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
-            }
-            Spacer()
+        HStack(spacing: 10) {
+            AgentMark(bot: bot, job: job, size: 28)
+            Text(bot.name).font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
+                .layoutPriority(1)
+            Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
+            Spacer(minLength: 8)
             Text(bot.model.capitalized).font(Font.geist(11, .medium)).foregroundStyle(Ink.onVariant)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Ink.container, in: Capsule())
                 .help(bot.model == "haiku" ? "Haiku: fast and cheap" : "Sonnet: careful, for most tasks")
         }
-        .padding(.horizontal, 24).padding(.top, 36).padding(.bottom, 14)
-        .overlay(alignment: .bottom) {
-            LinearGradient(colors: [Ink.outline.opacity(0.10), .clear], startPoint: .top, endPoint: .bottom).frame(height: 6).offset(y: 6)
-        }
+        .padding(.horizontal, 20)
+        .frame(height: 52)
+        .padding(.top, 4)
+        .overlay(alignment: .bottom) { Rectangle().fill(Ink.outline.opacity(0.14)).frame(height: 1) }
     }
 
-    /// The first look at an agent: its mark, what it can do, and three tasks to start from (a click fills the field).
+    /// The first look at an agent: a live orb, one line about the yes, and four tasks to start from (a click fills the field).
     private var empty: some View {
-        let look = AgentLook.of(bot)
-        let ideas = Self.ideas(for: bot)
-        return VStack(spacing: 14) {
-            AgentMark(bot: bot, job: nil, size: 56)
+        VStack(spacing: 12) {
+            ThinkingOrb(state: .breathing, size: 72, speed: 0.6)
+                .frame(width: 84, height: 84)
+                .merlinArrival()
             VStack(spacing: 4) {
-                Text("Give \(bot.name) a task").font(Font.geist(16, .semibold)).foregroundStyle(Ink.onSurface)
-                Text("It can search the web, write notes, read your mail and calendar, and send messages. It asks you before it sends, adds, buys or deletes anything.")
-                    .font(Font.geist(13)).foregroundStyle(Ink.onVariant).multilineTextAlignment(.center).frame(maxWidth: 420)
+                Text("Give \(bot.name) a task").font(Font.geist(17, .semibold)).tracking(-0.2).foregroundStyle(Ink.onSurface)
+                Text("It asks you before it sends, adds, buys or deletes anything.")
+                    .font(Font.geist(12)).foregroundStyle(Ink.onVariant)
             }
-            VStack(spacing: 6) {
-                ForEach(ideas, id: \.self) { idea in
+            .merlinArrival(index: 1)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
+                ForEach(Array(Self.quickStarts.enumerated()), id: \.offset) { i, idea in
                     Button { draft = idea; focused = true } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(look.color)
-                            Text(idea).font(Font.geist(13)).foregroundStyle(Ink.onSurface)
+                            Image(systemName: Self.quickSymbols[i]).font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AgentLook.of(bot).color)
+                                .frame(width: 22, height: 22)
+                                .background(AgentLook.of(bot).color.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            Text(idea).font(Font.geist(12.5)).foregroundStyle(Ink.onSurface).lineLimit(1)
+                            Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Ink.container, in: Capsule())
-                        .contentShape(Capsule())
+                        .padding(.horizontal, 9).padding(.vertical, 8)
+                        .background(Ink.container, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Ink.outline.opacity(0.14), lineWidth: 1))
+                        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
-                    .buttonStyle(PressStyle())
+                    .buttonStyle(LiftTiltButtonStyle(cornerRadius: 11))
+                    .merlinArrival(index: i + 2)
                 }
             }
+            .frame(maxWidth: 540)
+            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 70)
+        .padding(.top, 96)
     }
 
-    static func ideas(for bot: AgentBot) -> [String] {
-        let r = (bot.role + " " + bot.name).lowercased()
-        if r.contains("physics") || r.contains("tutor") || r.contains("science") {
-            return ["Explain inertia with one everyday example", "Make a note of the SUVAT equations", "Quiz me on Newton's laws"]
-        }
-        if r.contains("mail") || r.contains("email") {
-            return ["Read my newest email and sum it up", "Draft an email to my teacher that I'll be late", "What emails did I get today?"]
-        }
-        return ["Find two sources on price ceilings for my economics note", "Remind me in 20 minutes to stretch", "What's on my calendar tomorrow?"]
-    }
+    static let quickSymbols = ["book.closed.fill", "arrowshape.turn.up.left.fill", "magnifyingglass", "calendar"]
 
-    /// The agent at work: its orb, the step, the time and the cost, and Stop.
+    /// The agent at work: each step so far (done ones ticked), the current one with the orb and the sweep, the time and
+    /// the cost, Stop, and the cards it made so far.
     private func thinking(_ job: AgentJobView) -> some View {
         let waiting = job.state == .waiting
-        return HStack(spacing: 10) {
-            ThinkingOrb(state: AgentLook.orbState(job), size: 22)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(waiting ? "Waiting for your yes in the dialog" : job.step)
-                    .font(Font.geist(13, .medium)).foregroundStyle(waiting ? Color.orange : Ink.onSurface).lineLimit(1)
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(job.elapsedText(now: ctx.date) + " · " + job.costText).font(Font.geist(11).monospacedDigit()).foregroundStyle(Ink.onVariant)
+        let look = AgentLook.of(bot)
+        let lines = (job.steps?.isEmpty == false ? job.steps! : [job.step])
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                        if i < lines.count - 1 {
+                            HStack(spacing: 8) {
+                                DrawnTick(color: look.color, size: 11).frame(width: 18)
+                                Text(line).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
+                            }
+                            .merlinArrival(play: false)
+                        } else {
+                            HStack(spacing: 8) {
+                                ThinkingOrb(state: AgentLook.orbState(job), size: 18, speed: waiting ? 0.4 : 1.0).frame(width: 18)
+                                Text(waiting ? "Waiting for your yes in the dialog" : line)
+                                    .font(Font.geist(13, .medium)).foregroundStyle(waiting ? Color.orange : Ink.onSurface).lineLimit(1)
+                                    .stepSweep(active: !waiting)
+                            }
+                            .merlinArrival()
+                        }
+                    }
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        Text(job.elapsedText(now: ctx.date) + " · " + job.costText)
+                            .font(Font.geist(11).monospacedDigit()).foregroundStyle(Ink.onVariant)
+                            .contentTransition(.numericText())
+                            .animation(Motion.reduceMotion ? nil : .easeOut(duration: 0.3), value: job.elapsedText(now: ctx.date))
+                    }
+                    .padding(.leading, 26)
                 }
+                Spacer(minLength: 12)
+                Button { store.stop(bot.id) } label: {
+                    Label("Stop", systemImage: "stop.fill").font(Font.geist(12, .medium)).labelStyle(.titleAndIcon)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Ink.high, in: Capsule())
+                }
+                .buttonStyle(PressStyle())
+                .foregroundStyle(Ink.onSurface)
+                .help("Stop this task")
             }
-            Spacer(minLength: 16)
-            Button { store.stop(bot.id) } label: {
-                Label("Stop", systemImage: "stop.fill").font(Font.geist(12, .medium)).labelStyle(.titleAndIcon)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Ink.high, in: Capsule())
-            }
-            .buttonStyle(PressStyle())
-            .foregroundStyle(Ink.onSurface)
-            .help("Stop this task")
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            if let cards = job.cards, !cards.isEmpty { cardGrid(cards, play: true) }
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .frame(maxWidth: 520, alignment: .leading)
+        .frame(maxWidth: 540, alignment: .leading)
+        .padding(.leading, 34)
     }
 
     private func composer(_ job: AgentJobView?) -> some View {
@@ -387,9 +474,11 @@ private struct AgentChatView: View {
                 .font(Font.geist(14))
                 .lineLimit(1...5)
                 .focused($focused)
-                .onSubmit(send)
+                .onSubmit { send() }
                 .padding(.vertical, 3)
-            Button(action: send) {
+            Button {
+                if send() { sendBursts += 1 }
+            } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(canSend ? Ink.onAccent : Ink.onVariant)
@@ -397,41 +486,115 @@ private struct AgentChatView: View {
                     .background(canSend ? Ink.accent : Ink.high, in: Circle())
             }
             .buttonStyle(PressStyle())
+            .overlay { Burst(trigger: sendBursts, color: Ink.accent) }
             .disabled(!canSend)
             .help("Send (Return)")
         }
         .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
         .background(Ink.container, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(focused ? Ink.accent.opacity(0.55) : Ink.outline.opacity(0.22), lineWidth: 1))
-        .padding(.horizontal, 20).padding(.bottom, 18).padding(.top, 6)
+        .edgeLamp(cornerRadius: 18, focused: focused, lit: focused && !empty)
+        .padding(.horizontal, 18).padding(.bottom, 16).padding(.top, 6)
     }
 
-    private func send() {
+    /// Sends the draft; true when it went (a click then fires the burst; Return doesn't).
+    @discardableResult private func send() -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, store.runningJob(bot.id) == nil else { return }
+        guard !text.isEmpty, store.runningJob(bot.id) == nil else { return false }
         draft = ""
         store.send(text, to: bot.id)
+        return true
     }
 
-    @ViewBuilder private func bubble(_ m: AgentMessage) -> some View {
-        let mine = m.role == .user
-        HStack(alignment: .top, spacing: 10) {
-            if mine { Spacer(minLength: 120) } else { AgentMark(bot: bot, job: nil, size: 24).padding(.top, 2) }
-            VStack(alignment: .leading, spacing: 5) {
-                Text(mine ? AttributedString(m.text) : Self.markdown(m.text)).font(Font.geist(14)).lineSpacing(2)
-                    .foregroundStyle(mine ? Ink.onAccent : Ink.onSurface).textSelection(.enabled)
-                if !mine, let footer = footer(m) {
-                    Text(footer).font(Font.geist(11).monospacedDigit())
-                        .foregroundStyle(m.state == .failed ? Ink.error : Ink.onVariant)
-                }
+    @ViewBuilder private func message(_ m: AgentMessage, play: Bool) -> some View {
+        if m.role == .user {
+            HStack {
+                Spacer(minLength: 120)
+                Text(AttributedString(m.text)).font(Font.geist(14)).lineSpacing(2)
+                    .foregroundStyle(Ink.onAccent).textSelection(.enabled)
+                    .padding(.horizontal, 13).padding(.vertical, 9)
+                    .background(Ink.accent, in: UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16,
+                                                                     bottomTrailingRadius: 4, topTrailingRadius: 16, style: .continuous))
             }
-            .padding(.horizontal, 13).padding(.vertical, 9)
-            .background(mine ? Ink.accent : Ink.container,
-                        in: UnevenRoundedRectangle(topLeadingRadius: mine ? 16 : 4, bottomLeadingRadius: 16,
-                                                   bottomTrailingRadius: mine ? 4 : 16, topTrailingRadius: 16, style: .continuous))
-            if !mine { Spacer(minLength: 120) }
+        } else {
+            HStack(alignment: .top, spacing: 10) {
+                AgentMark(bot: bot, job: nil, size: 24).padding(.top, 2)
+                    .overlay { Burst(trigger: celebrate == m.id ? 1 : 0, color: AgentLook.of(bot).color) }
+                VStack(alignment: .leading, spacing: 8) {
+                    if let steps = m.steps, steps.count >= 2 { stepsDisclosure(m.id, steps) }
+                    VStack(alignment: .leading, spacing: 5) {
+                        WordReveal(text: Self.markdown(m.text), play: play)
+                            .font(Font.geist(14)).lineSpacing(2)
+                            .foregroundStyle(Ink.onSurface).textSelection(.enabled)
+                        if let footer = footer(m) {
+                            Text(footer).font(Font.geist(11).monospacedDigit())
+                                .foregroundStyle(m.state == .failed ? Ink.error : Ink.onVariant)
+                        }
+                    }
+                    .padding(.horizontal, 13).padding(.vertical, 9)
+                    .background(Ink.container, in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 16,
+                                                                          bottomTrailingRadius: 16, topTrailingRadius: 16, style: .continuous))
+                    if let cards = m.cards, !cards.isEmpty { cardGrid(cards, play: play) }
+                }
+                .frame(maxWidth: 540, alignment: .leading)
+                Spacer(minLength: 40)
+            }
         }
+    }
+
+    /// "3 steps": closed at first; a click shows the finished step list with ticks.
+    private func stepsDisclosure(_ id: UUID, _ steps: [String]) -> some View {
+        let open = openSteps.contains(id)
+        let look = AgentLook.of(bot)
+        return VStack(alignment: .leading, spacing: 5) {
+            Button {
+                withAnimation(AgentMotion.arriveOrFade) { if open { openSteps.remove(id) } else { openSteps.insert(id) } }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                    Text("\(steps.count) steps").font(Font.geist(11.5, .medium))
+                }
+                .foregroundStyle(Ink.onVariant)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Ink.container.opacity(0.7), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(PressStyle())
+            .help(open ? "Hide the steps" : "Show the steps")
+            if open {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { i, line in
+                        HStack(spacing: 8) {
+                            DrawnTick(color: look.color, size: 10).frame(width: 16)
+                            Text(line).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1).textSelection(.enabled)
+                        }
+                        .merlinArrival(index: i)
+                    }
+                }
+                .padding(.leading, 6)
+            }
+        }
+    }
+
+    /// The result cards: two columns, each a kind icon on a tinted tile, the title, the subtitle and two lines of detail.
+    private func cardGrid(_ cards: [AgentCard], play: Bool) -> some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8, alignment: .top), GridItem(.flexible(), alignment: .top)], alignment: .leading, spacing: 8) {
+            ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in
+                AgentCardView(card: c, open: action(for: c)).merlinArrival(index: i, play: play)
+            }
+        }
+    }
+
+    /// What a click on a card does: a note opens in Merlin; a web page (http or https) or a file that exists opens. Else nothing.
+    private func action(for c: AgentCard) -> (() -> Void)? {
+        if c.kind == "note", let note = c.note, !note.isEmpty { return { pool.open(note: note) } }
+        guard let s = c.url, !s.isEmpty else { return nil }
+        if let u = URL(string: s), ["http", "https"].contains(u.scheme?.lowercased() ?? ""), u.host != nil {
+            return { NSWorkspace.shared.open(u) }
+        }
+        let path = (s as NSString).expandingTildeInPath
+        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else { return nil }
+        return { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
     }
 
     /// An agent's answer: bold, italics, code and links read as such; line breaks stay.
@@ -444,6 +607,63 @@ private struct AgentChatView: View {
         if let s = m.state, s != .done { parts.append(s.rawValue.capitalized) }
         if let c = m.costUSD { parts.append(String(format: "$%.2f", c)) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// One result card. With `open` it's a button (lift and tilt); without, a plain card.
+private struct AgentCardView: View {
+    let card: AgentCard
+    let open: (() -> Void)?
+
+    static func style(_ kind: String) -> (symbol: String, color: Color) {
+        let p = AgentLook.palette
+        switch kind {
+        case "email": return ("envelope.fill", p[0])
+        case "event": return ("calendar", p[4])
+        case "note": return ("note.text", p[2])
+        case "message": return ("bubble.left.fill", p[5])
+        case "file": return ("doc.fill", p[3])
+        case "link": return ("link", p[1])
+        case "contact": return ("person.crop.circle.fill", p[3])
+        case "reminder": return ("checklist", p[2])
+        default: return ("square.fill", p[0])
+        }
+    }
+
+    var body: some View {
+        if let open {
+            Button(action: open) { face }
+                .buttonStyle(LiftTiltButtonStyle(cornerRadius: 12))
+                .help(card.kind == "note" ? "Open the note" : "Open")
+        } else {
+            face
+        }
+    }
+
+    private var face: some View {
+        let s = Self.style(card.kind)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: s.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(s.color)
+                .frame(width: 28, height: 28)
+                .background(s.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(card.title).font(Font.geist(12.5, .semibold)).foregroundStyle(Ink.onSurface).lineLimit(1)
+                if !card.subtitle.isEmpty {
+                    Text(card.subtitle).font(Font.geist(11)).foregroundStyle(Ink.onVariant).lineLimit(1)
+                }
+                if !card.detail.isEmpty {
+                    Text(card.detail).font(Font.geist(11.5)).foregroundStyle(Ink.onSurface.opacity(0.78)).lineLimit(2)
+                        .padding(.top, 2)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(Ink.container, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Ink.outline.opacity(0.16), lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -499,23 +719,33 @@ extension AgentsWindow {
         d.removePersistentDomain(forName: "merlin.agents.shot")
         let pool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
         let store = AgentBots(pool: pool, folder: dir)
+        Motion.still = true // every effect at its final frame: the picture never waits for a clock
         let tutor = store.create(name: "Physics tutor", role: "explains physics step by step", model: "sonnet")
         _ = store.create(name: "Email helper", role: "drafts my emails", model: "haiku")
         let essay = store.create(name: "Essay coach", role: "reads my essay drafts", model: "sonnet")
         if let m = store.defaultBot {
-            store.debugAppend(.user, "what is the boiling point of water on Everest?", to: m.id)
-            store.debugAppend(.agent, "About **71 °C**. The air pressure at the top is about a third of sea level, so water boils sooner.", cost: 0.02, to: m.id)
+            store.debugAppend(.user, "what do I have this week for physics?", to: m.id)
+            store.debugAppend(.agent, "Your teacher wants **chapter 4** read by Monday, and the physics test is on **Thursday at 10:00**. I put both in your Physics note.",
+                              cost: 0.04,
+                              cards: [AgentCard(kind: "email", title: "Homework for Monday", subtitle: "Ms Patel · Monday 1 December",
+                                                detail: "Please read chapter 4 (forces) and do questions 1 to 6 before the lesson."),
+                                      AgentCard(kind: "event", title: "Physics test", subtitle: "Thursday 4 December, 10:00", detail: "Room 12")],
+                              steps: ["Reading your inbox", "Reading your calendar", "Writing in Physics"], to: m.id)
             store.debugAppend(.user, "find two sources on price ceilings and put them in my economics note", to: m.id)
             var work = AgentPool.fixtures[0]
             work.botID = m.id
+            work.steps = ["Searching “price ceilings examples”", "Reading: econlib.org", "Reading: britannica.com"]
+            work.step = "Reading: britannica.com"
+            work.cards = [AgentCard(kind: "link", title: "econlib.org", subtitle: "Web page", detail: "https://www.econlib.org/library/Enc/PriceControls.html",
+                                    url: "https://www.econlib.org/library/Enc/PriceControls.html")]
             var wait = AgentPool.fixtures[1]
             wait.botID = essay?.id
             pool.debugShow([work, wait])
         }
         func draw(_ select: UUID?, dark: Bool, to out: URL) {
-            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select) }.frame(width: 1120, height: 700)
+            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select) }.frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: view)
-            host.frame = NSRect(x: 0, y: 0, width: 1120, height: 700)
+            host.frame = NSRect(origin: .zero, size: size)
             host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.appearance = host.appearance

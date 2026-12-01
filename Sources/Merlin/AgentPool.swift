@@ -40,6 +40,22 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     var result: String?
     /// The chat agent that asked (nil: a job from the quick loop or the dock).
     var botID: UUID?
+    /// The step lines so far, oldest first (at most `maxSteps`); the last one is the current step. Optional: older files lack it.
+    var steps: [String]? = nil
+    /// Result cards made from the tools' results (an email read, an event added, a note saved). Optional: older files lack it.
+    var cards: [AgentCard]? = nil
+
+    static let maxSteps = 12
+
+    /// Adds a step line, unless it repeats the last one; keeps the newest `maxSteps`.
+    mutating func addStep(_ line: String) {
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, steps?.last != t else { return }
+        var list = steps ?? []
+        list.append(t)
+        if list.count > Self.maxSteps { list.removeFirst(list.count - Self.maxSteps) }
+        steps = list
+    }
 
     var isActive: Bool { state == .queued || state == .working || state == .waiting }
 
@@ -51,6 +67,24 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     }
 
     var costText: String { costUSD.map { String(format: "$%.2f", $0) } ?? "\(tokens / 1000)k tokens" }
+}
+
+/// One result of an agent's work, shown as a card under its answer: made from a tool's result only (never from the
+/// model's own words). Stored with the job and the chat message, so every field a later round adds must be optional.
+struct AgentCard: Codable, Equatable, Identifiable {
+    var id = UUID()
+    /// "email", "event", "note", "message", "file", "link", "contact" or "reminder".
+    var kind: String
+    var title: String
+    var subtitle: String
+    /// Short (at most `maxDetail` characters).
+    var detail: String
+    /// A Merlin note to open on a click.
+    var note: String? = nil
+    /// A web address or a file path to open on a click.
+    var url: String? = nil
+
+    static let maxDetail = 200
 }
 
 final class AgentPool: ObservableObject {
@@ -161,6 +195,9 @@ final class AgentPool: ObservableObject {
         return min(task, left)
     }
 
+    /// Opens a Merlin note by name (a note card's click).
+    func open(note: String) { openNote(note) }
+
     /// Opens the note with the result of an ended job.
     func openResult(_ id: UUID) {
         guard let note = (history + jobs).first(where: { $0.id == id })?.resultNote else { return }
@@ -188,7 +225,10 @@ final class AgentPool: ObservableObject {
             return line
         }
         tools.startAgent = nil // an agent doesn't start agents
-        tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line } } }
+        tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line; $0.addStep(line) } } }
+        tools.onCard = { [weak self] card in
+            DispatchQueue.main.async { self?.update(id) { $0.cards = ($0.cards ?? []) + [card] } }
+        }
         tools.onAsk = { [weak self] asking in
             DispatchQueue.main.async { self?.update(id) { $0.state = asking ? .waiting : .working } }
         }
@@ -196,7 +236,7 @@ final class AgentPool: ObservableObject {
         loops[id] = loop
         loop.onProgress = { [weak self] now, tokens in
             self?.update(id) {
-                if let now { $0.step = now }
+                if let now { $0.step = now; $0.addStep(now) }
                 $0.tokens = tokens
             }
         }
