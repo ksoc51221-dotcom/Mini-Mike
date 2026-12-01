@@ -153,6 +153,8 @@ struct AgentsView: View {
     @State private var renaming: AgentBot?
     @State private var deleting: AgentBot?
     @State private var hovered: UUID?
+    /// Chrome stage 2: agents may click and type in Chrome (off unless the user turns it on).
+    @AppStorage("agentChromeActs") private var chromeActs = false
     @Namespace private var rows
 
     init(store: AgentBots, pool: AgentPool, selected: UUID? = nil) {
@@ -227,6 +229,16 @@ struct AgentsView: View {
             }
             .scrollIndicators(.never)
             Spacer(minLength: 0)
+            Toggle(isOn: $chromeActs) {
+                Text("Let agents click and type in Chrome")
+                    .font(Font.geist(11))
+                    .foregroundStyle(Ink.onVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .padding(.horizontal, 14).padding(.top, 8)
+            .help("Off: agents only read pages. On: they can click and type; Merlin asks you before anything that sends, buys, deletes or saves.")
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled").font(.system(size: 10)).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 1) {

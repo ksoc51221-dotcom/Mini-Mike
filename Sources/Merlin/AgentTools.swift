@@ -458,12 +458,15 @@ final class AgentTools {
     /// private read, a host this run hasn't opened asks the user with the full address. Each call counts as a step.
     func chromeGate(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
         guard !cancelled else { return (false, "This request was stopped.") }
-        guard Self.chromeTools.contains(tool) else { return (false, "Merlin's agents can only read pages in Chrome.") }
+        // Stage 2: the two acting tools pass to `chromeAct` only while the run's acts switch is on.
+        let acting = chromeActs && AgentChrome.actTools.contains(tool)
+        guard Self.chromeTools.contains(tool) || acting else { return (false, "Merlin's agents can only read pages in Chrome.") }
         steps += 1
         guard steps <= maxSteps else {
             capped = true
             return (false, "Step limit reached (\(maxSteps) tools). Stop now and tell the user what was done.")
         }
+        if acting { return chromeAct(tool, input) }
         if Self.chromeReadTools.contains(tool) {
             // Marked before the read is allowed: whatever the page holds, the run is now tainted both ways.
             usedPersonal = true
@@ -474,10 +477,16 @@ final class AgentTools {
         }
         let raw = (input["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if tool == Self.chromePrefix + "tabs_create_mcp" && raw.isEmpty {
+            // A new blank tab: the old page's refs, focus, host and tab mean nothing for it.
+            chromeForget(host: nil, tab: nil)
             onMain { onStep?("Opening a new tab in Chrome") }
             return (true, "")
         }
-        if tool == Self.chromePrefix + "navigate" && ["back", "forward"].contains(raw.lowercased()) { return (true, "") }
+        if tool == Self.chromePrefix + "navigate" && ["back", "forward"].contains(raw.lowercased()) {
+            // The page (and maybe the host) changes to one Merlin can't name: no clicks until a navigate to an address.
+            chromeForget(host: nil, tab: nil)
+            return (true, "")
+        }
         guard let address = Self.chromeAddress(raw) else {
             return (false, "Merlin's agents can only open full http or https addresses in Chrome (like https://example.com/page).")
         }
@@ -490,11 +499,226 @@ final class AgentTools {
             chromeReadHosts.insert(host) // the user's yes for this host holds for this run
         }
         chromeHosts.insert(host)
-        chromeCurrentHost = host
+        // A tab made with an address gives Merlin no tab id: acting there needs a navigate with the tabId first.
+        chromeForget(host: host, tab: tool == Self.chromePrefix + "navigate" ? AgentChrome.tabKey(input["tabId"]) : nil)
         if !usedPersonal {
             addCard(AgentCard(kind: "link", title: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host, subtitle: "Web page", detail: url, url: url))
         }
         onMain { onStep?("Opening \(host) in Chrome") }
+        return (true, "")
+    }
+
+    // MARK: Chrome (stage 2: clicks and typing, behind the gate)
+
+    /// The run may click and type in Chrome: both switches on, set by `AgentLoop.run` from the same read as the
+    /// arguments. Off: `computer` and `form_input` are denied like every tool outside the six.
+    var chromeActs = false
+    /// The yes/no of a Chrome step, with its own buttons and warning line (tests set a fake).
+    var confirmChrome: (AgentQuestion) -> Bool = { AgentDialog.ask($0) }
+    /// ref → element of the page in the run's own tab, from read_page and find (`chromeSaw`). Empty: every click asks.
+    private(set) var chromeRefs: [String: ChromeElement] = [:]
+    private var chromeRefsHost: String?
+    /// The element of the last allowed click: `type` writes only into it, and only when it is a text field.
+    private(set) var chromeFocus: ChromeElement?
+    /// The tab of the last navigate (its tabId as text; nil when the call had none). Acting calls must name it.
+    private var chromeTab: String?
+    /// Hosts the user allowed this run to click and type on (one yes each), and hosts the user refused.
+    private(set) var chromeActHosts: Set<String> = []
+    private var chromeActRefused: Set<String> = []
+
+    /// A new page: its host (nil: unknown), its tab; refs and focus of the old page are dropped.
+    private func chromeForget(host: String?, tab: String?) {
+        chromeCurrentHost = host
+        chromeTab = tab
+        chromeRefs = [:]
+        chromeRefsHost = nil
+        chromeFocus = nil
+    }
+
+    /// The PostToolUse hook after read_page or find: the refs of the page, for this run. A full read_page replaces the
+    /// map; find (or a read of one part) adds to it. Text from another tab is ignored. It never allows anything itself.
+    func chromeSaw(tool: String, input: [String: Any] = [:], response: Any?) {
+        guard !cancelled, chromeActs, [Self.chromePrefix + "read_page", Self.chromePrefix + "find"].contains(tool),
+              AgentChrome.tabKey(input["tabId"]) == chromeTab, chromeCurrentHost != nil else { return }
+        let found = AgentChrome.parse(AgentChrome.responseText(response))
+        let fullRead = tool == Self.chromePrefix + "read_page" && input["ref_id"] == nil
+        if fullRead || chromeRefsHost != chromeCurrentHost { chromeRefs = [:] }
+        for (ref, e) in found where chromeRefs[ref] != nil || chromeRefs.count < AgentChrome.maxRefs { chromeRefs[ref] = e }
+        chromeRefsHost = chromeCurrentHost
+    }
+
+    /// True when typing private data could carry it away: the run read private data from another place (a private
+    /// tool, or a Chrome page of another host) and the user's own words don't name this host.
+    private func chromePrivateTyping(_ host: String) -> Bool {
+        (usedPersonalTool || chromeReadHosts.contains { $0 != host }) && !AgentChrome.hostNamed(host, in: ownWords)
+    }
+
+    /// One `computer` or `form_input` call (it already counts as a step). The order: hard denies; the host and the
+    /// tab; then the user's one yes for the site; then the yes for this step; then the call's effects and its step line.
+    private func chromeAct(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
+        func s(_ k: String) -> String { (input[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        let action = tool == AgentChrome.formInput ? "form_input" : s("action").lowercased()
+        let tab = AgentChrome.tabKey(input["tabId"])
+        let modifiers = !s("modifiers").isEmpty
+        // Reads and moves that change nothing: no question.
+        switch action {
+        case "screenshot", "zoom":
+            usedPersonal = true // stage 1's read rule: the picture of a signed-in page is private data and web text
+            usedWeb = true
+            if let h = chromeCurrentHost, tab == chromeTab { chromeReadHosts.insert(h) }
+            onMain { onStep?("Looking at the page in Chrome") }
+            return (true, "")
+        case "wait":
+            return (true, "")
+        case "scroll", "scroll_to":
+            onMain { onStep?("Scrolling the page in Chrome") }
+            return (true, "")
+        case "hover":
+            guard !modifiers else { return (false, "Merlin's agents can't use cmd, ctrl, alt or shift with a click or a key in Chrome.") }
+            return (true, "")
+        case "left_click", "double_click", "triple_click", "type", "key", "form_input":
+            break
+        default:
+            return (false, "Merlin's agents can't use \(action.isEmpty ? "this action" : action) in Chrome. Click by ref (use read_page or find first), type, press simple keys or scroll.")
+        }
+        // D1: no modifier keys, no coordinate clicks.
+        guard !modifiers else { return (false, "Merlin's agents can't use cmd, ctrl, alt or shift with a click or a key in Chrome.") }
+        let isClick = ["left_click", "double_click", "triple_click"].contains(action)
+        if isClick {
+            guard !s("ref").isEmpty else { return (false, "Click by ref (use read_page or find first).") }
+            guard input["coordinate"] == nil else { return (false, "Click by ref only, with no coordinate (use read_page or find first).") }
+        }
+        // The host and the tab the call acts in.
+        guard let host = chromeCurrentHost else { return (false, "Open your own tab and address first.") }
+        guard tab == chromeTab else {
+            return (false, "Work only in your own tab: open the address there with navigate and that tab's tabId first.")
+        }
+        guard !chromeActRefused.contains(host) else {
+            return (false, "The user said no to working on \(host). Do not try another way; tell the user it was not done.")
+        }
+        let summary = s("action_summary")
+        let changeDetail = "This step can send, save or change something on \(host)."
+            + (summary.isEmpty ? "" : "\n\nThe agent says: \(AgentChrome.short(summary, 120))")
+        func label(_ e: ChromeElement?) -> String {
+            guard let n = e?.name, !n.trimmingCharacters(in: .whitespaces).isEmpty else { return "an element" }
+            return "“\(AgentChrome.short(n, 60))”"
+        }
+        var question: AgentQuestion?
+        var step = ""
+        var after: () -> Void = {}
+        var navigateTo: (url: String, host: String)?
+        switch action {
+        case "type":
+            guard AgentChrome.isTextField(chromeFocus) else {
+                return (false, chromeFocus?.secret == true ? AgentChrome.blockedReason : "Click the text field by ref first.")
+            }
+            let text = input["text"] as? String ?? ""
+            guard !text.isEmpty else { return (false, "type needs the text.") }
+            guard !text.contains("\n") && !text.contains("\r") else {
+                return (false, "Type the text without a line break; press Return with the key action.")
+            }
+            guard !AgentMemory.holdsSecret(text) else {
+                return (false, "Merlin never types a password, a PIN, a code or a card number. The user must do this step.")
+            }
+            if chromePrivateTyping(host) {
+                question = AgentQuestion(title: "Type this on \(host)?", detail: text,
+                                         warning: "This task read your private data, and \(host) is not in your words.", yes: "Type it", no: "Don't type")
+            }
+            step = "Typing in \(label(chromeFocus)) on \(host)"
+        case "form_input":
+            let ref = s("ref")
+            guard !ref.isEmpty else { return (false, "Set a field by ref (use read_page or find first).") }
+            let e = chromeRefs[ref]
+            if e?.secret == true { return (false, AgentChrome.blockedReason) }
+            guard AgentChrome.isFormField(e) else {
+                return (false, "Merlin can't identify this field. Use read_page or find first, then set a text field, checkbox, radio or list by its ref.")
+            }
+            let value = AgentChrome.valueText(input["value"])
+            guard !AgentMemory.holdsSecret(value) else {
+                return (false, "Merlin never types a password, a PIN, a code or a card number. The user must do this step.")
+            }
+            if AgentChrome.isTextField(e) && chromePrivateTyping(host) {
+                question = AgentQuestion(title: "Type this on \(host)?", detail: value,
+                                         warning: "This task read your private data, and \(host) is not in your words.", yes: "Type it", no: "Don't type")
+            }
+            step = "Filling in \(label(e)) on \(host)"
+        case "key":
+            let keys = input["text"] as? String ?? ""
+            let returns = AgentChrome.pressesReturn(keys)
+            switch AgentChrome.key(keys, focus: chromeFocus) {
+            case .deny:
+                return (false, "Merlin's agents can press only Return, Tab, Escape, the arrows, Backspace, Delete, Home, End, Page Up, Page Down and Space in Chrome (no cmd, ctrl or alt combinations).")
+            case .ask:
+                question = returns
+                    ? AgentQuestion(title: "Press Return on \(host)?", detail: "This can send or submit the form." + (summary.isEmpty ? "" : "\n\nThe agent says: \(AgentChrome.short(summary, 120))"), yes: "Press it", no: "Don't press")
+                    : AgentQuestion(title: "Press Space on \(host)?", detail: changeDetail, yes: "Press it", no: "Don't press")
+            case .free, .freeMovesFocus:
+                break
+            }
+            let focusOK = AgentChrome.key(keys, focus: chromeFocus) == .free && !returns
+            step = returns ? "Pressing Return on \(host)" : "Pressing a key on \(host)"
+            after = { [self] in
+                // Tab, Escape or Return: the focus (and after Return maybe the page) is no longer what Merlin saw.
+                if !focusOK { chromeFocus = nil }
+                if returns { chromeRefs = [:]; chromeRefsHost = nil }
+            }
+        default: // a click
+            let e = chromeRefs[s("ref")]
+            switch AgentChrome.click(e, host: host) {
+            case .blocked: return (false, AgentChrome.blockedReason)
+            case .ask(let title): question = AgentQuestion(title: title, detail: changeDetail, yes: "Click it", no: "Don't click")
+            case .free: break
+            }
+            // A link to another site is a navigation: the host changes, and after a private read it asks as one.
+            if e?.role == "link", let href = e?.href, let a = Self.chromeAddress(href), a.host != host {
+                navigateTo = a
+            }
+            step = "Clicking \(label(e)) on \(host)"
+            after = { [self] in
+                chromeFocus = e
+                // A link, a button or an unknown element may load a new page: its refs would mean something else.
+                if e == nil || e?.role == nil || e?.submit == true || ["link", "button", "menuitem"].contains(e?.role ?? "") {
+                    chromeRefs = [:]
+                    chromeRefsHost = nil
+                }
+            }
+        }
+        // C: one yes for each site, before its first acting call.
+        if !chromeActHosts.contains(host) {
+            let goal = String(ownWords.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))
+            let q = AgentQuestion(title: "Let this task work on \(host) in your Chrome?",
+                                  detail: "Goal: \(goal)\n\nIt can click and type on \(host). It asks again before anything that sends, buys, books, deletes or saves, and it never touches a password, a code or a payment field.",
+                                  yes: "Allow", no: "Don't allow")
+            let r = confirmed({ confirmChrome(q) }, no: "The user said no to working on \(host).") { AgentToolResult(text: "", isError: false) }
+            if r.isError {
+                if !cancelled { chromeActRefused.insert(host) }
+                return (false, r.text)
+            }
+            chromeActHosts.insert(host)
+        }
+        if let q = question {
+            let about = action == "type" ? label(chromeFocus) : action == "key" ? (AgentChrome.pressesReturn(input["text"] as? String ?? "") ? "Return" : "a key")
+                : label(chromeRefs[s("ref")])
+            onMain { onStep?("Asking you about \(about) on \(host)") }
+            let r = confirmed({ confirmChrome(q) }, no: "The user said no to this step.") { AgentToolResult(text: "", isError: false) }
+            if r.isError { return (false, r.text) }
+        }
+        if let to = navigateTo {
+            if usedPersonal && !(chromeReadHosts.contains(to.host) && !usedPersonalTool) {
+                let r = confirmed({ confirmData("Let this task open this address in your Chrome after reading your private data?",
+                                                "This task read your private data. Now it wants to open this address in your Chrome:\n\n\(to.url)\n\nA web address can carry your data out. Allow it only if it looks right.") },
+                                  no: "The user said no to opening this address.") { AgentToolResult(text: "", isError: false) }
+                if r.isError { return (false, r.text) }
+                chromeReadHosts.insert(to.host)
+            }
+        }
+        after()
+        if let to = navigateTo {
+            chromeHosts.insert(to.host)
+            let keepTab = chromeTab
+            chromeForget(host: to.host, tab: keepTab)
+        }
+        onMain { onStep?(step) }
         return (true, "")
     }
 

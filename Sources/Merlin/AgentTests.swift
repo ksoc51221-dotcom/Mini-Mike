@@ -545,10 +545,12 @@ extension FeatureTests {
         check("agent stream: tokens once per message, and the last line", reader.tokens == 3185 && reader.result == "Set a reminder for 30 minutes." && reader.costUSD == 0.004)
         check("agent: the caps are 8 tool calls, 50k tokens and 120 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 120)
         agentDialogChecks(check)
+        chromeKeyChecks(check)
         whatsAppChecks(check, runner: runner, mail: fakeMail, messages: fakeMsg, mac: fakeMac)
         agentCardChecks(check, runner: runner, mac: fakeMac)
         agentMemoryChecks(check, runner: runner, mail: fakeMail, mac: fakeMac)
         agentChromeChecks(check, runner: runner, mail: fakeMail, mac: fakeMac)
+        agentChromeActChecks(check, runner: runner, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -659,7 +661,7 @@ extension FeatureTests {
         var w = AgentLoop.Profile.worker
         w.chrome = true
         func chromeArgs(_ a: [String]) -> [String] { a.filter { $0.hasPrefix(pre) } }
-        let on = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, chromeSwitch: true)
+        let on = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, chromeSwitch: true, chromeActs: false)
         let flagAt = on.firstIndex(of: "--chrome"), lastFixed = on.firstIndex(of: "--no-session-persistence")
         check("chrome args: a worker with the switch on gets --chrome and exactly the six read tools, nothing else",
               Set(chromeArgs(on)) == six && chromeArgs(on).count == 6 && Set(AgentTools.chromeTools) == six
@@ -795,6 +797,318 @@ extension FeatureTests {
               && wp.contains("You can only") && wp.contains("tell the user what to do") && wp.contains("Never type or ask for a password or a code"))
     }
 
+    /// Chrome, stage 2: clicks and typing behind the gate (`AgentTools.chromeAct`, `AgentChrome`). Fakes only: no Chrome.
+    static func agentChromeActChecks(_ check: (String, Bool) -> Void, runner: ActionRunner, mail: MailBackend, mac: MacBackend) {
+        let pre = AgentTools.chromePrefix
+        let acts = [pre + "computer", pre + "form_input"]
+        let never = ["javascript_tool", "file_upload", "upload_image", "browser_batch", "read_network_requests", "read_console_messages",
+                     "gif_creator", "switch_browser", "select_browser", "resize_window"].map { pre + $0 }
+        var w = AgentLoop.Profile.worker
+        w.chrome = true
+        func chromeArgs(_ a: [String]) -> [String] { a.filter { $0.hasPrefix(pre) } }
+        let both = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, chromeSwitch: true, chromeActs: true)
+        let actsOnly = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, chromeSwitch: false, chromeActs: true)
+        let readOnly = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, chromeSwitch: true, chromeActs: false)
+        let quick = AgentLoop.arguments(request: "x", port: 1, token: "t", model: "haiku", profile: .quick, chromeSwitch: true, chromeActs: true)
+        check("chrome acts args: computer and form_input only with both switches on, for a worker; never the dangerous tools",
+              Set(chromeArgs(both)) == Set(AgentTools.chromeTools + acts) && chromeArgs(both).count == 8
+              && chromeArgs(actsOnly).isEmpty && Set(chromeArgs(readOnly)) == Set(AgentTools.chromeTools) && chromeArgs(quick).isEmpty
+              && ![both, actsOnly, readOnly, quick].contains { a in a.contains { arg in never.contains { arg.contains($0) } } })
+        let settings = both.firstIndex(of: "--settings").map { both[$0 + 1] } ?? ""
+        let hooks = (try? JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: Any])?["hooks"] as? [String: Any]
+        let post = (hooks?["PostToolUse"] as? [[String: Any]])?.first
+        let postMatcher = post?["matcher"] as? String ?? ""
+        let postCmd = ((post?["hooks"] as? [[String: Any]])?.first?["command"] as? String) ?? ""
+        func postMatches(_ n: String) -> Bool { n.range(of: "^(?:\(postMatcher))$", options: .regularExpression) != nil }
+        check("chrome acts hook: a PostToolUse entry for read_page and find only, to /gate with X-Merlin-Gate: seen, never blocking",
+              postMatches(pre + "read_page") && postMatches(pre + "find") && !postMatches(pre + "computer") && !postMatches(pre + "get_page_text")
+              && postCmd.contains("X-Merlin-Gate: seen") && postCmd.contains("127.0.0.1:1/gate") && postCmd.hasSuffix("|| true") && !postCmd.contains("exit 2")
+              && ((hooks?["PreToolUse"] as? [[String: Any]])?.first?["matcher"] as? String) == "WebFetch|WebSearch|mcp__claude-in-chrome__.*")
+
+        // The parser, on several plausible line formats, and on hostile names.
+        let p = AgentChrome.parse("""
+        - button "Send" [ref_12]
+        button "Post" [ref=ref_13]
+        [ref_7] textbox "Search" type="search"
+        link "Next page" (ref_3) href="/p/2"
+        textbox "Password" [ref_9] type="password"
+        link "x [ref_99] textbox" [ref_4]
+        button "a" [ref_5] [ref_6]
+        checkbox "I'm not a robot" [ref_8]
+        ref_10: textbox Card number
+        """)
+        check("chrome parser: role, name, ref and attributes in five formats",
+              p["ref_12"] == ChromeElement(role: "button", name: "Send", secret: false) && p["ref_13"]?.role == "button" && p["ref_13"]?.name == "Post"
+              && p["ref_7"]?.role == "textbox" && p["ref_7"]?.name == "Search" && p["ref_3"]?.role == "link" && p["ref_3"]?.href == "/p/2"
+              && p["ref_9"]?.secret == true && p["ref_9"]?.name == "Password")
+        check("chrome parser: a ref inside a quoted name is ignored; two refs on a line or a clash make the element unknown; CAPTCHA and card fields are secret",
+              p["ref_99"] == nil && p["ref_4"]?.role == "link" && p["ref_5"]?.role == nil && p["ref_8"]?.secret == true && p["ref_10"]?.secret == true
+              && AgentChrome.parse("button \"Send\" [ref_1]\nlink \"Home\" [ref_1]")["ref_1"]?.role == nil
+              && AgentChrome.click(AgentChrome.element("ref_21: button Pay now role=tab")?.1, host: "h") != .free
+              && !AgentChrome.isFormField(ChromeElement(role: "switch", name: "Dark mode", secret: false))
+              && AgentChrome.responseText([["type": "text", "text": "a"], ["type": "text", "text": "b"]] as [Any]) == "a\nb")
+
+        final class Box { var asks: [AgentQuestion] = []; var data: [(String, String)] = []; var yes = true; var steps: [String] = [] }
+        let box = Box()
+        func ct(_ request: String = "find the homework on school.test", acts: Bool = true) -> AgentTools {
+            let t = AgentTools(runner: runner, confirmScript: { _, _ in false }, trackTitle: { _ in nil }, mail: mail, mac: mac,
+                               whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "x", isError: true) }, confirm: { _, _, _, _ in false }))
+            t.request = request
+            t.maxSteps = 60
+            t.chromeActs = acts
+            t.confirmData = { title, detail in box.data.append((title, detail)); return box.yes }
+            t.confirmChrome = { q in box.asks.append(q); return box.yes }
+            t.onStep = { box.steps.append($0) }
+            return t
+        }
+        func reset(_ yes: Bool = true) { box.asks.removeAll(); box.data.removeAll(); box.steps.removeAll(); box.yes = yes }
+        let page = """
+        - button "Send" [ref_1]
+        - link "Next page" [ref_2] href="/p/2"
+        - textbox "Search" [ref_3] type="search"
+        - textbox "Password" [ref_4] type="password"
+        - button [ref_5]
+        - checkbox "I am not a robot" [ref_6]
+        - textbox "Message" [ref_7]
+        - button "Show more" [ref_8]
+        - link "Other site" [ref_11] href="https://other.test/x"
+        - textbox "Card number" [ref_12]
+        """
+        func seen(_ t: AgentTools, _ text: String = page, tab: Int = 1) {
+            let body: [String: Any] = ["tool_name": pre + "read_page", "tool_input": ["tabId": tab], "tool_response": [["type": "text", "text": text]]]
+            let out = AgentRPC.seen((try? JSONSerialization.data(withJSONObject: body)) ?? Data(), tools: t)
+            _ = out
+        }
+        func visit(_ t: AgentTools, _ url: String = "https://school.test/home", tab: Int = 1) -> Bool {
+            let r = t.chromeGate(pre + "navigate", ["url": url, "tabId": tab])
+            if r.allow { _ = t.chromeGate(pre + "read_page", ["tabId": tab]); seen(t, tab: tab) }
+            return r.allow
+        }
+        func click(_ t: AgentTools, _ ref: String, _ extra: [String: Any] = [:]) -> (allow: Bool, reason: String) {
+            t.chromeGate(pre + "computer", ["action": "left_click", "ref": ref, "tabId": 1].merging(extra) { $1 })
+        }
+        func act(_ t: AgentTools, _ input: [String: Any]) -> (allow: Bool, reason: String) {
+            t.chromeGate(pre + "computer", input.merging(["tabId": 1]) { a, _ in a })
+        }
+
+        // The switch off: both acting tools are denied as in stage 1; the dangerous tools stay denied with it on.
+        reset()
+        let off = ct(acts: false)
+        _ = visit(off)
+        check("chrome acts: with the acts switch off, computer and form_input are denied as before (no question)",
+              acts.allSatisfy { off.chromeGate($0, ["action": "screenshot", "ref": "ref_1", "value": "x", "tabId": 1]).reason == "Merlin's agents can only read pages in Chrome." }
+              && box.asks.isEmpty && off.chromeRefs.isEmpty)
+        check("chrome acts: javascript_tool, file_upload, browser_batch … stay denied with the acts switch on",
+              never.allSatisfy { !ct().chromeGate($0, ["text": "x", "tabId": 1]).allow })
+
+        // C: one yes per site, before the first acting call; a new host asks again; a no denies and stays.
+        reset()
+        let c = ct()
+        let noHost = click(c, "ref_3")
+        _ = visit(c)
+        let refsAfterRead = c.chromeRefs.count
+        let c1 = click(c, "ref_3"), c2 = click(c, "ref_7")
+        let site = box.asks.first
+        check("chrome acts: no address opened → denied (open your own tab first); the PostToolUse report fills the ref map",
+              !noHost.allow && noHost.reason == "Open your own tab and address first." && refsAfterRead == 10)
+        check("chrome acts: the first acting call on a site asks once, with the goal; the next call doesn't",
+              c1.allow && c2.allow && box.asks.count == 1 && site?.title == "Let this task work on school.test in your Chrome?"
+              && site?.detail.hasPrefix("Goal: find the homework on school.test\n\nIt can click and type on school.test.") == true
+              && site?.yes == "Allow" && site?.no == "Don't allow" && c.chromeActHosts == ["school.test"])
+        _ = visit(c, "https://school.test/other")
+        _ = visit(c, "https://www.forum.test/")
+        box.yes = false
+        let other = click(c, "ref_3")
+        let asksAfterNo = box.asks.count
+        let other2 = click(c, "ref_7")
+        check("chrome acts: a different host asks again; a no denies, says not to try another way, and later calls there ask nothing",
+              box.asks.count == 2 && asksAfterNo == 2 && box.asks[1].title == "Let this task work on www.forum.test in your Chrome?"
+              && !other.allow && other.reason.contains("Do not try another way") && !other2.allow)
+
+        // D1: coordinate clicks, right-click, drag, modifiers, key combinations.
+        reset()
+        let d = ct()
+        _ = visit(d)
+        let d1 = [act(d, ["action": "left_click", "coordinate": [100, 200]]), act(d, ["action": "left_click", "ref": "ref_3", "coordinate": [1, 2]]),
+                  act(d, ["action": "right_click", "ref": "ref_3"]), act(d, ["action": "left_click_drag", "ref": "ref_3"]),
+                  act(d, ["action": "left_click", "ref": "ref_3", "modifiers": "cmd"]), act(d, ["action": "key", "text": "cmd+a"]),
+                  act(d, ["action": "key", "text": "ctrl+Return"]), act(d, ["action": "double_click", "coordinate": [5, 5]])]
+        check("chrome acts D1: a coordinate click, right-click, drag, a click with modifiers and cmd+a are denied, with no question",
+              d1.allSatisfy { !$0.allow } && d1[0].reason == "Click by ref (use read_page or find first)." && box.asks.isEmpty)
+
+        // D2: reads and moves, no question.
+        reset()
+        let r = ct()
+        _ = r.chromeGate(pre + "navigate", ["url": "https://school.test/", "tabId": 1])
+        let shot = act(r, ["action": "screenshot"])
+        let moves = [act(r, ["action": "wait", "duration": 1]), act(r, ["action": "scroll", "coordinate": [1, 1], "scroll_direction": "down"]),
+                     act(r, ["action": "scroll_to", "ref": "ref_3"]), act(r, ["action": "hover", "ref": "ref_3"])]
+        check("chrome acts D2: a screenshot is a read (private data + web, the host is read); wait, scroll, scroll_to, hover pass with no question",
+              shot.allow && r.usedPersonal && r.usedWeb && r.chromeReadHosts.contains("school.test") && moves.allSatisfy { $0.allow } && box.asks.isEmpty
+              && box.steps.contains("Looking at the page in Chrome"))
+
+        // D3: password, CAPTCHA and card fields: always denied, no question.
+        reset()
+        let b = ct()
+        _ = visit(b)
+        let pw = click(b, "ref_4"), cap = click(b, "ref_6"), card = click(b, "ref_12")
+        let pwForm = b.chromeGate(pre + "form_input", ["ref": "ref_4", "value": "hunter", "tabId": 1])
+        let pwType = act(b, ["action": "type", "text": "hunter"])
+        check("chrome acts D3: a password field is denied for a click, form_input and type; a CAPTCHA and a card field too; no question",
+              [pw, cap, card, pwForm].allSatisfy { !$0.allow && $0.reason == AgentChrome.blockedReason } && !pwType.allow && box.asks.isEmpty)
+
+        // D4 + D5: unknown refs, COMMIT, unnamed and SAFE buttons, links.
+        reset()
+        let k = ct()
+        _ = visit(k)
+        _ = click(k, "ref_3") // the site's yes
+        box.asks.removeAll()
+        box.yes = false
+        let unknown = click(k, "ref_77")
+        let send = click(k, "ref_1", ["action_summary": "Sending the reply to the teacher"])
+        let unnamed = click(k, "ref_5")
+        check("chrome acts D4/D5: an unknown ref asks; “Send” asks with its label and the agent's words; an unnamed button asks; a no denies",
+              !unknown.allow && !send.allow && !unnamed.allow && box.asks.count == 3
+              && box.asks[0].title == "Click something on school.test that Merlin can't identify?"
+              && box.asks[1].title == "Click “Send” on school.test?" && box.asks[1].yes == "Click it" && box.asks[1].no == "Don't click"
+              && box.asks[1].detail == "This step can send, save or change something on school.test.\n\nThe agent says: Sending the reply to the teacher"
+              && box.asks[2].title == "Click something on school.test that Merlin can't identify?"
+              && box.steps.contains("Asking you about “Send” on school.test"))
+        reset()
+        let k2 = ct()
+        _ = visit(k2)
+        _ = click(k2, "ref_3")
+        box.asks.removeAll(); box.steps.removeAll()
+        let next = click(k2, "ref_2")
+        let mapAfterLink = k2.chromeRefs.isEmpty
+        seen(k2)
+        let more = click(k2, "ref_8")
+        check("chrome acts D5: a “Next page” link and a “Show more” button pass with no question; a link click drops the old refs",
+              next.allow && more.allow && box.asks.isEmpty && mapAfterLink && box.steps.contains("Clicking “Next page” on school.test"))
+        check("chrome rules: COMMIT words and the SAFE list (every word safe; “Close account” asks; a submit asks)",
+              AgentChrome.click(ChromeElement(role: "button", name: "Close account", secret: false), host: "h") != .free
+              && AgentChrome.click(ChromeElement(role: "button", name: "Load more results", secret: false), host: "h") == .free
+              && AgentChrome.click(ChromeElement(role: "button", name: "Search", secret: false, submit: true), host: "h") != .free
+              && AgentChrome.click(ChromeElement(role: "link", name: "Delete post", secret: false), host: "h") != .free
+              && AgentChrome.click(ChromeElement(role: "button", name: "Add to cart", secret: false), host: "h") != .free
+              && AgentChrome.click(ChromeElement(role: "tab", name: "Grades", secret: false), host: "h") == .free
+              && AgentChrome.click(ChromeElement(role: "checkbox", name: "Remember me", secret: false), host: "h") == .free)
+        // A link to another site moves the host: the next act there asks for that site.
+        reset()
+        let ls = ct()
+        _ = visit(ls)
+        let away = click(ls, "ref_11")
+        seen(ls)
+        _ = click(ls, "ref_3")
+        check("chrome acts: a link to another site changes the host, and the next act there asks for that site",
+              away.allow && box.asks.count == 2 && box.asks[1].title == "Let this task work on other.test in your Chrome?")
+
+        // D6: type needs a focused text field.
+        reset()
+        let f = ct()
+        _ = visit(f)
+        let typeFirst = act(f, ["action": "type", "text": "fractions"])
+        _ = click(f, "ref_1") // Send: asks, yes
+        let typeOnButton = act(f, ["action": "type", "text": "fractions"])
+        seen(f)
+        _ = click(f, "ref_3")
+        let typeSearch = act(f, ["action": "type", "text": "fractions homework"])
+        _ = act(f, ["action": "key", "text": "Tab"])
+        let typeAfterTab = act(f, ["action": "type", "text": "more"])
+        check("chrome acts D6: type is denied with no focused text field (none, a button, after Tab), allowed after a click on a textbox",
+              !typeFirst.allow && typeFirst.reason == "Click the text field by ref first." && !typeOnButton.allow && typeSearch.allow
+              && !typeAfterTab.allow && box.steps.contains("Typing in “Search” on school.test")
+              && !box.steps.contains { $0.contains("fractions") })
+
+        // D7: secret text; private data typed on a host not in the user's words.
+        reset()
+        let sct = ct()
+        _ = visit(sct)
+        _ = click(sct, "ref_7")
+        let secret = act(sct, ["action": "type", "text": "my code is 482913"])
+        let secretForm = sct.chromeGate(pre + "form_input", ["ref": "ref_7", "value": "password: hunter2", "tabId": 1])
+        check("chrome acts D7: text that holds a secret (a code, a password) is denied for type and form_input",
+              !secret.allow && !secretForm.allow && secret.reason.contains("never types a password"))
+        reset()
+        let pv = ct("summarise my grades from school.test")
+        _ = visit(pv) // reads school.test
+        _ = visit(pv, "https://forum.test/") // after a private read: the address question, yes
+        let navAsks = box.data.count
+        _ = click(pv, "ref_7")
+        box.asks.removeAll()
+        box.yes = false
+        let leak = act(pv, ["action": "type", "text": "Grades: maths A, physics B"])
+        let leakQ = box.asks.first
+        let leakForm = pv.chromeGate(pre + "form_input", ["ref": "ref_7", "value": "Grades: maths A", "tabId": 1])
+        check("chrome acts D7: after reading private data elsewhere, typing on a host not in the user's words asks with the full text and the warning",
+              navAsks == 1 && !leak.allow && leakQ?.title == "Type this on forum.test?" && leakQ?.detail == "Grades: maths A, physics B"
+              && leakQ?.warning == "This task read your private data, and forum.test is not in your words." && !leakForm.allow && box.asks.count == 2)
+        reset()
+        let named = ct("copy my grades from school.test into a post on forum.test")
+        _ = visit(named)
+        _ = visit(named, "https://forum.test/")
+        _ = click(named, "ref_7")
+        box.asks.removeAll()
+        let ok = act(named, ["action": "type", "text": "Grades: maths A"])
+        check("chrome acts D7: the same typing is free when the user's words name the host",
+              ok.allow && box.asks.isEmpty && AgentChrome.hostNamed("teams.microsoft.com", in: "post it in teams")
+              && !AgentChrome.hostNamed("evil.test", in: "post it in teams"))
+
+        // D8: keys.
+        reset()
+        let kk = ct()
+        _ = visit(kk)
+        _ = click(kk, "ref_7")
+        box.asks.removeAll()
+        box.yes = false
+        let ret = act(kk, ["action": "key", "text": "Return"])
+        let retQ = box.asks.first
+        let tab = act(kk, ["action": "key", "text": "Tab"]), esc = act(kk, ["action": "key", "text": "Escape"])
+        let arrows = act(kk, ["action": "key", "text": "ArrowDown ArrowUp"])
+        let other1 = act(kk, ["action": "key", "text": "a"])
+        box.yes = true
+        _ = click(kk, "ref_3") // the search field
+        box.asks.removeAll()
+        let retSearch = act(kk, ["action": "key", "text": "Return"])
+        check("chrome acts D8: Return asks (Press Return on …), but not in a search field; Tab, Escape and arrows are free; other keys denied",
+              !ret.allow && retQ?.title == "Press Return on school.test?" && retQ?.detail == "This can send or submit the form."
+              && tab.allow && esc.allow && arrows.allow && !other1.allow && retSearch.allow && box.asks.isEmpty)
+
+        // A navigation clears the ref map; another tab is denied; the step count and stop hold.
+        reset()
+        let n = ct()
+        _ = visit(n)
+        let before = n.chromeRefs.count
+        _ = n.chromeGate(pre + "navigate", ["url": "https://school.test/next", "tabId": 1])
+        let afterNav = n.chromeRefs.count
+        seen(n)
+        let wrongTab = n.chromeGate(pre + "computer", ["action": "left_click", "ref": "ref_3", "tabId": 2])
+        seen(n, "- button \"Delete\" [ref_3]", tab: 2) // another tab's page never enters the map
+        let stillTextbox = n.chromeRefs["ref_3"]?.role == "textbox"
+        _ = n.chromeGate(pre + "navigate", ["url": "back", "tabId": 1])
+        let afterBack = click(n, "ref_3")
+        check("chrome acts: a navigation (and back) clears the refs and the host; another tab's acts and reads are refused",
+              before == 10 && afterNav == 0 && !wrongTab.allow && wrongTab.reason.contains("your own tab") && stillTextbox
+              && !afterBack.allow && afterBack.reason == "Open your own tab and address first.")
+        let capT = ct()
+        capT.maxSteps = 2
+        _ = capT.chromeGate(pre + "navigate", ["url": "https://school.test/", "tabId": 1])
+        let s2 = act(capT, ["action": "screenshot"]), s3 = act(capT, ["action": "screenshot"])
+        let stopped = ct()
+        stopped.cancelled = true
+        check("chrome acts: each acting call is a step (past the cap: denied); a stopped run is denied",
+              s2.allow && !s3.allow && s3.reason.contains("Step limit") && capT.capped
+              && !stopped.chromeGate(pre + "computer", ["action": "screenshot", "tabId": 1]).allow)
+
+        let wpOn = AgentLoop.workerPrompt(chromeActs: true), wpOff = AgentLoop.workerPrompt()
+        check("chrome acts prompt: with the switch on, click by ref after read_page or find, type after a click, a no is final, never a password; off: read only",
+              wpOn.contains("You may click and type on the page") && wpOn.contains("read_page or find first and click by ref")
+              && wpOn.contains("Type only after you clicked the text field") && wpOn.contains("a no is final")
+              && wpOn.contains("Never a password, a code, a CAPTCHA or a payment field") && !wpOn.contains("fill in forms")
+              && !wpOn.contains("You can only read") && wpOff.contains("You can only read") && wpOff.contains("fill in forms")
+              && !wpOff.contains("You may click"))
+    }
+
     /// Steps and result cards (2026-12-01): old files still load, cards come from tool results only, at most 6 a run,
     /// none for a web page after private data, and the step list drops repeats and keeps 12. Fakes only.
     static func agentCardChecks(_ check: (String, Bool) -> Void, runner: ActionRunner, mac: MacBackend) {
@@ -918,6 +1232,14 @@ extension FeatureTests {
         while run.answer == nil, Date() < until { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
         check("dialog: while it waits, Merlin's main queue keeps running (the old one froze it)", run.mainRan && run.mainRanBeforeAnswer)
         check("dialog: a tool's ask says no by itself at its limit", run.answer == false)
+    }
+
+    /// Delete and Backspace are free only in a text field (on a list, a web app can delete the selected item).
+    static func chromeKeyChecks(_ check: (String, Bool) -> Void) {
+        let field = AgentChrome.parse("- textbox \"Message\" [ref_1]").values.first
+        check("chrome act: Delete and Backspace are free in a text field and ask outside one",
+              field != nil && AgentChrome.key("Backspace", focus: field) == .free && AgentChrome.key("Delete", focus: field) == .free
+              && AgentChrome.key("Delete", focus: nil) == .ask && AgentChrome.key("Backspace", focus: nil) == .ask)
     }
 
     /// whatsapp_send with fakes: the number from Contacts, one yes, then WhatsApp's link. Nothing is sent to a person.
