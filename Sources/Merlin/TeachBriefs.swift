@@ -180,6 +180,27 @@ enum TeachBriefs {
         """
     }
 
+    // MARK: - The chosen form (stage 1: TeachPlanner)
+
+    /// Appended to the user prompt (the system briefs above stay as they are, so they stay cached and every check on them holds).
+    /// It names the form, the one concept, and says what the picture or scene must contain. The limits of the brief still
+    /// apply, except the few this form names for itself (a comparison's two panels, a timeline's marks).
+    static func formSection(_ plan: VisualPlan) -> String {
+        let video = plan.medium == .video
+        var lines = [
+            "FORM: \(plan.form.label) (\(plan.form.rawValue)). This is the form to use: it replaces the brief's own list of forms. "
+                + "Every other rule and limit of the brief still applies, except where this section names a limit for this form.",
+        ]
+        if !plan.focus.isEmpty { lines.append("The ONE concept to show: \(plan.focus)") }
+        lines.append(video ? plan.form.videoGuidance : plan.form.diagramGuidance)
+        if plan.stepByStep {
+            lines.append(video
+                ? "Show it one step at a time: each step appears, stays, and the next is built on it."
+                : "Show it as numbered steps (1, 2, 3 …), one short line each, in reading order.")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Sent with the error when a render fails: the model gets one chance to fix its scene.
     static let fixRequest = """
     The scene failed to render. Here is the end of Manim's error output. Fix the scene so it renders. \

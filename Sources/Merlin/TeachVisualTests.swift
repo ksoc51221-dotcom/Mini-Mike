@@ -500,35 +500,107 @@ extension FeatureTests {
         print("ok   real sandboxed render: \(url.lastPathComponent), \(size) bytes, \(secs) s; folder now \(leftovers)")
         end(0)
     }
-    /// `Merlin --visuallive <dir>`: real model calls (costs tokens) for one diagram and one video on a fixed physics
-    /// question, saved under <dir>. Headless: no window.
+    /// The fixed questions for `Merlin --visuallive`: `VISUAL_SAMPLE=projectile|economics|biology|algebra` (VISUAL_TOPIC=econ still works).
+    static let visualLiveSamples: [String: (selection: String, question: String, answer: String)] = [
+        "projectile": ("projectile motion", "Explain why the horizontal and vertical motion of a projectile are independent.",
+                       "Gravity acts only downwards, so the horizontal velocity stays constant while the vertical velocity changes by 9.8 m/s every second. A ball thrown at 20 m/s at 30 degrees has ux = 17.3 m/s and uy = 10 m/s; it reaches its top after about 1.0 s and lands after about 2.0 s, about 35 m away."),
+        "economics": ("the demand curve shifts right", "What happens to price and quantity when demand rises?",
+                      "When demand rises, the demand curve shifts right. At the old price there is now excess demand, so the price rises until a new equilibrium is reached: both the equilibrium price and the equilibrium quantity are higher. Suppliers respond by moving along the supply curve, not by shifting it."),
+        "biology": ("the cell cycle", "What happens in the cell cycle?",
+                    "The cell cycle repeats in a loop of four stages: G1, S, G2 and mitosis. In G1 the cell grows, in S the DNA is copied, in G2 the cell checks the copy and prepares to divide, and in mitosis the chromosomes are pulled apart. Each daughter cell then starts the cycle again at G1."),
+        "algebra": ("3x + 5 = 20", "How do I solve 3x + 5 = 20?",
+                    "Step 1: subtract 5 from both sides to get 3x = 15. Step 2: divide both sides by 3 to get x = 5. Always do the same thing to both sides, so the equation stays balanced. Check by putting x = 5 back in: 3 × 5 + 5 = 20."),
+    ]
+
+    /// `Merlin --visuallive <dir>`: real model calls (costs tokens) saved under <dir>. Headless: no window.
+    /// - VISUAL_SAMPLE=projectile (default) | economics | biology | algebra
+    /// - VISUAL_REQUEST=auto|diagram|graph|video|steps: the planned flow (prints the chosen form and where it came from).
+    ///   Without it: the old direct flow, VISUAL_KIND=diagram|video (both when unset).
+    /// - VISUAL_PLANONLY=1: plan only (the Haiku classifier is forced), no picture.
+    /// - VISUAL_MAX_CALLS=4: a hard cap on real model calls; further calls are refused (so a fix retry cannot overspend).
     static func visualLiveTest(directory: String) -> Never {
+        let env = ProcessInfo.processInfo.environment
         let dir = URL(fileURLWithPath: directory, isDirectory: true)
         let chat = UUID()
-        let econ = ProcessInfo.processInfo.environment["VISUAL_TOPIC"] == "econ"
-        let q = econ ? "What happens to price and quantity when demand rises?" : "Explain why the horizontal and vertical motion of a projectile are independent."
-        let a = econ ? "When demand rises, the demand curve shifts right. At the old price there is now excess demand, so the price rises until a new equilibrium is reached: both the equilibrium price and the equilibrium quantity are higher. Suppliers respond by moving along the supply curve, not by shifting it." : "Gravity acts only downwards, so the horizontal velocity stays constant while the vertical velocity changes by 9.8 m/s every second. A ball thrown at 20 m/s at 30 degrees has ux = 17.3 m/s and uy = 10 m/s; it reaches its top after about 1.0 s and lands after about 2.0 s, about 35 m away."
-        var failed = false
+        let name = env["VISUAL_SAMPLE"] ?? (env["VISUAL_TOPIC"] == "econ" ? "economics" : "projectile")
+        guard let sample = visualLiveSamples[name] else { print("FAIL unknown VISUAL_SAMPLE \(name); use \(visualLiveSamples.keys.sorted())"); exit(2) }
+        let maxCalls = Int(env["VISUAL_MAX_CALLS"] ?? "") ?? 4
+        var calls = 0, totalCost = 0.0, failed = false
+        func money(_ u: ClaudeSession.Usage) -> String { String(format: "$%.4f", u.costUSD) }
+        func logUsage(_ what: String, _ u: ClaudeSession.Usage) {
+            totalCost += u.costUSD
+            print("     usage \(what): input \(u.inputTokens), output \(u.outputTokens), cache read \(u.cacheReadTokens), "
+                  + "cache write \(u.cacheCreationTokens), \(money(u)), \(String(format: "%.1f", u.apiSeconds)) s")
+        }
         // Print what each model call cost. The real runner still logs it to Merlin's usage.jsonl (UsageLog.url is not swapped here).
         let realRun = TeachVisuals.claudeRun
         TeachVisuals.claudeRun = { prompt, system, kind, done in
+            guard calls < maxCalls else { print("     REFUSED: model-call cap (\(maxCalls)) reached"); return done(.failure(.failed("call cap reached"))) }
+            calls += 1
             realRun(prompt, system, kind) { result in
-                if case .success(let r) = result {
-                    let u = r.usage
-                    print("     usage \(kind.why): input \(u.inputTokens), output \(u.outputTokens), cache read \(u.cacheReadTokens), "
-                          + "cache write \(u.cacheCreationTokens), $\(String(format: "%.4f", u.costUSD)), \(String(format: "%.1f", u.apiSeconds)) s")
+                if case .success(let r) = result { logUsage(kind.why, r.usage) }
+                done(result)
+            }
+        }
+        let realClassify = TeachPlanner.classify
+        TeachPlanner.classify = { prompt, system, done in
+            guard calls < maxCalls else { print("     REFUSED: model-call cap (\(maxCalls)) reached"); return done(.failure(.failed("call cap reached"))) }
+            calls += 1
+            realClassify(prompt, system) { result in
+                switch result {
+                case .success(let r): logUsage("plan (haiku)", r.usage); print("     classifier said: \(r.text.replacingOccurrences(of: "\n", with: " | "))")
+                case .failure(let f): print("     classifier failed: \(f.errorDescription ?? "?")")
                 }
                 done(result)
             }
         }
-        print("     usage log: \(UsageLog.url.path)")
-        let only = ProcessInfo.processInfo.environment["VISUAL_KIND"]   // "diagram" or "video": one real call instead of two
+        print("     usage log: \(UsageLog.url.path); sample \(name); model-call cap \(maxCalls)")
+
+        func wait(_ done: () -> Bool) { while !done() { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) } }
+        func elapsed(_ since: Date) -> String { String(format: "%.1f", Date().timeIntervalSince(since)) }
+
+        if env["VISUAL_PLANONLY"] == "1" {
+            let start = Date()
+            var out: (VisualPlan, TeachPlanner.Source)?
+            let request = TeachPlanner.Request(rawValue: env["VISUAL_REQUEST"] ?? "auto") ?? .auto
+            // A vague question forces the unclear path, so the real Haiku call is what is tested.
+            let q = env["VISUAL_VAGUE"] == "0" ? sample.question : "Can you help me see this better?"
+            let a = env["VISUAL_VAGUE"] == "0" ? sample.answer : "It depends on how you look at it, and there are several ways to think about it. Take it slowly."
+            TeachPlanner.plan(request: request, question: q, answer: a, selection: "", manimAvailable: true) { out = ($0, $1) }
+            wait { out != nil }
+            print("ok   live plan (\(request.rawValue)): form \(out!.0.form.rawValue), medium \(out!.0.medium.rawValue), source \(out!.1.rawValue), "
+                  + "focus \"\(out!.0.focus)\" in \(elapsed(start)) s, cost \(String(format: "$%.4f", totalCost))")
+            exit(0)
+        }
+
+        if let requestName = env["VISUAL_REQUEST"] {
+            guard let request = TeachPlanner.Request(rawValue: requestName) else { print("FAIL unknown VISUAL_REQUEST \(requestName)"); exit(2) }
+            var result: Result<String, TeachVisuals.Failure>?
+            let start = Date()
+            var plan: VisualPlan?
+            TeachVisuals.makePlanned(.init(request: request, chat: chat, library: dir, selection: sample.selection, question: sample.question, answer: sample.answer),
+                                     stage: { print("     stage: \($0.text) (at \(elapsed(start)) s)") },
+                                     planned: { chosen, source in
+                                         plan = chosen
+                                         print("     chosen: form \(chosen.form.rawValue), medium \(chosen.medium.rawValue), focus \"\(chosen.focus)\", source \(source.rawValue) (at \(elapsed(start)) s)")
+                                     }, done: { result = $0 })
+            wait { result != nil }
+            switch result! {
+            case .success(let file):
+                print("ok   live \(request.rawValue) → \(plan?.form.rawValue ?? "?") \(plan?.medium.rawValue ?? "?"): \(TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file).path) "
+                      + "in \(elapsed(start)) s, \(calls) model call(s), cost \(String(format: "$%.4f", totalCost))")
+            case .failure(let f): failed = true; print("FAIL live \(request.rawValue): \(f.message) (\(elapsed(start)) s, \(calls) call(s), cost \(String(format: "$%.4f", totalCost)))")
+            }
+            exit(failed ? 1 : 0)
+        }
+
+        let only = env["VISUAL_KIND"]   // "diagram" or "video": one real call instead of two
         for kind in [TeachVisuals.Kind.diagram, .video] where only == nil || only == kind.rawValue {
             var result: Result<String, TeachVisuals.Failure>?
             let start = Date()
-            TeachVisuals.make(.init(kind: kind, chat: chat, library: dir, selection: "projectile motion", question: q, answer: a),
-                              stage: { print("     stage: \($0.text) (at \(String(format: "%.1f", Date().timeIntervalSince(start))) s)") }, done: { result = $0 })
-            while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
+            TeachVisuals.make(.init(kind: kind, chat: chat, library: dir, selection: sample.selection, question: sample.question, answer: sample.answer),
+                              stage: { print("     stage: \($0.text) (at \(elapsed(start)) s)") }, done: { result = $0 })
+            wait { result != nil }
             let secs = Int(Date().timeIntervalSince(start))
             switch result! {
             case .success(let file): print("ok   live \(kind): \(TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file).path) in \(secs) s")

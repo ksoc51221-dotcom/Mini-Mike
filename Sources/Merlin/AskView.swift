@@ -283,7 +283,7 @@ final class AskModel: ObservableObject {
 
     func goDeeper() { ask(display: Self.deeperLabel, prompt: Prompts.deeper) }
 
-    // MARK: Teaching visuals (the Visual menu: Diagram, Animate)
+    // MARK: Teaching visuals (the Visual menu: Auto, Diagram, Graph, Video, Steps)
 
     /// The Library chat this window saves into (set by the panel); its Visuals folder holds the files.
     var chatID: UUID?
@@ -299,16 +299,17 @@ final class AskModel: ObservableObject {
 
     var canMakeVisual: Bool { canKeep && chatID != nil && visualStage == nil }
 
-    /// One extra model call for the newest answer. The tag goes on that turn, even if you ask something else meanwhile.
-    func makeVisual(_ kind: TeachVisuals.Kind) {
+    /// One visual for the newest answer: Merlin first chooses the form (a cycle, a supply-and-demand shift …) and, on Auto, whether
+    /// it moves; one cheap Haiku call only when the answer is unclear, then one picture call. The tag goes on that turn, even if you ask something else meanwhile.
+    func makeVisual(_ request: TeachPlanner.Request = .auto) {
         guard canMakeVisual, let chatID, let turn = turns.last else { return }
         let turnID = turn.id
         visualError = nil
-        let input = TeachVisuals.Input(kind: kind, chat: chatID, library: Library.shared.directory,
-                                       selection: selection.text, question: turn.question, answer: turn.answer)
+        let job = TeachVisuals.Job(request: request, chat: chatID, library: Library.shared.directory,
+                                   selection: selection.text, question: turn.question, answer: turn.answer)
         let token = UUID()
         visualToken = token
-        visualJob = TeachVisuals.make(input, stage: { [weak self] stage in
+        visualJob = TeachVisuals.makePlanned(job, stage: { [weak self] stage in
             guard let self, self.visualToken == token else { return }
             self.visualStage = stage
         }) { [weak self] result in
@@ -319,7 +320,8 @@ final class AskModel: ObservableObject {
             switch result {
             case .success(let file):
                 // Only onto the same, finished answer ("Ask Claude" may have restarted it meanwhile).
-                guard let i = self.turns.firstIndex(where: { $0.id == turnID }), self.turns[i].done, !self.turns[i].isError else { return }
+                guard let i = self.turns.firstIndex(where: { $0.id == turnID }), self.turns[i].done, !self.turns[i].isError,
+                      let kind = TeachVisuals.Kind(fileName: file) else { return }
                 withAnimation(Motion.animation(Motion.functional)) {
                     self.turns[i].answer += "\n\n" + Answer.visualMarkup(kind: kind, file: file)
                 }
@@ -633,17 +635,21 @@ struct AskView: View {
                             if model.canMakeVisual {
                                 Menu {
                                     Button("Diagram") { model.makeVisual(.diagram) }
-                                    Button("Animate") { model.makeVisual(.video) }
+                                    Button("Graph") { model.makeVisual(.graph) }
+                                    Button("Video") { model.makeVisual(.video) }
+                                    Button("Steps") { model.makeVisual(.steps) }
                                 } label: {
                                     Label("Visual", systemImage: "photo.on.rectangle.angled")
                                         .labelStyle(.iconOnly)
+                                } primaryAction: {
+                                    model.makeVisual(.auto)
                                 }
                                 .accessibilityLabel("Visual")
                                 .menuStyle(.button)
                                 .buttonStyle(GhostStyle())
-                                .menuIndicator(.hidden)
+                                .menuIndicator(.visible)
                                 .fixedSize()
-                                .help("Draw a diagram or animate a short video of this answer (one extra Claude call)")
+                                .help("Click: Merlin picks the best picture or short video for this answer. Arrow: Diagram, Graph, Video or Steps (one or two extra Claude calls)")
                             }
                             if model.canKeep {
                                 if let answer = model.turns.last?.answer {
