@@ -248,7 +248,10 @@ enum SheetActions {
     static func saveAnswer(_ answer: String, toNewSheet name: String, library: Library = .shared) -> Note? {
         let md = markup(fromAnswer: answer)
         guard !md.isEmpty else { return nil }
-        return library.createSheet(named: name, markup: md)
+        // No name given ("New note" in the menu): the name comes from the answer's first line, made unique.
+        let given = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let final = given.isEmpty ? NoteTitle.unique(NoteTitle.fromFirstLine(md), among: library.sheets.map(\.name)) : given
+        return library.createSheet(named: final, markup: md)
     }
 
     /// "Add this to microeconomics terms" (R4): the answer goes to the sheet the name means, or nowhere (never a guess).

@@ -1521,13 +1521,8 @@ struct SaveToNoteMenu: View {
             .frame(maxHeight: 240)
             .fixedSize(horizontal: false, vertical: true)
             if !sheets.isEmpty { Rectangle().fill(Theme.hairline.color).frame(height: 1).padding(.vertical, 4) }
-            if naming {
-                NewSheetField(onCreate: onNew).padding(.horizontal, 4).padding(.vertical, 2)
-            } else {
-                SaveToNoteRow(symbol: "plus", title: "New note…") {
-                    withAnimation(Motion.animation(Motion.small)) { naming = true }
-                }
-            }
+            // No name box: the new note takes its name from the answer's first line (you can rename it in the note).
+            SaveToNoteRow(symbol: "plus", title: "New note") { onNew("") }
         }
         .padding(8)
         .frame(width: 280)
