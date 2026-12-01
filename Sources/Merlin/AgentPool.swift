@@ -114,6 +114,8 @@ final class AgentPool: ObservableObject {
         var prompt: String?
         var saveToNote = true
         var onEnd: ((AgentJobView) -> Void)?
+        /// Keeps a fact in the chat agent's memory: (fact) → the line for the model. Nil: no `remember` tool.
+        var remember: ((String) -> String)? = nil
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -249,6 +251,9 @@ final class AgentPool: ObservableObject {
         if profile.budgetUSD != nil { jobProfile.budgetUSD = budget }
         reserves[id] = budget
         let opts = options[id] ?? JobOptions()
+        tools.remember = opts.remember
+        // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here.
+        tools.userWords = job.task
         loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile) { [weak self] outcome in
             guard let self else { return }
             let cost = loop.lastCostUSD

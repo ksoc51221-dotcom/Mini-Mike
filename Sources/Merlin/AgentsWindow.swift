@@ -182,7 +182,7 @@ struct AgentsView: View {
             if let b = store.create(name: name, role: role, model: model) { selected = b.id; return true }
             return false
         } }
-        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b) { name, role, model in
+        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model in
             store.update(b.id, name: name, role: role, model: model)
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -670,6 +670,8 @@ private struct AgentCardView: View {
 private struct AgentEditSheet: View {
     let title: String
     let bot: AgentBot?
+    /// The store of an agent being edited: its memory shows in the sheet. Nil for a new agent.
+    var store: AgentBots? = nil
     /// (name, role, model) → saved? (false: the name is empty or in use).
     let save: (String, String, String) -> Bool
     @Environment(\.dismiss) private var dismiss
@@ -690,6 +692,7 @@ private struct AgentEditSheet: View {
             }
             Text("The role picks the agent's symbol: physics, email, essay, notes, research, code and more.")
                 .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+            if let bot, let store { AgentMemorySection(store: store, bot: bot.id) }
             if problem { Text("That name is empty or another agent has it.").font(Font.geist(12)).foregroundStyle(Ink.error) }
             HStack {
                 Spacer()
@@ -706,6 +709,41 @@ private struct AgentEditSheet: View {
             name = bot?.name ?? ""
             role = bot?.role ?? ""
             model = bot?.model ?? "sonnet"
+        }
+    }
+}
+
+/// The edit sheet's "Memory" part: the facts the user asked this agent to keep, each with a delete button.
+private struct AgentMemorySection: View {
+    @ObservedObject var store: AgentBots
+    let bot: UUID
+
+    var body: some View {
+        let facts = store.facts(bot)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Memory").font(Font.geist(12, .semibold)).foregroundStyle(Ink.onSurface)
+            if facts.isEmpty {
+                Text("Say “remember that …” to add one.").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(facts) { f in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(f.text).font(Font.geist(12)).foregroundStyle(Ink.onSurface)
+                                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                Spacer(minLength: 4)
+                                Button { store.forget(f.id, bot: bot) } label: {
+                                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.onVariant)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Forget this")
+                                .accessibilityLabel("Forget: \(f.text)")
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 140)
+            }
         }
     }
 }
