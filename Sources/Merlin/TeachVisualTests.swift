@@ -29,7 +29,7 @@ extension FeatureTests {
           <image href="https://evil.example/p.png"/>
           <rect style="fill:url(https://evil.example/f)" width="1" height="1"/>
           <line x1="0" y1="0" x2="10" y2="0" stroke="#58C4DD" marker-end="url(#arrow-blue)"/>
-          <text x="40" y="52" fill="#FFFFFF">Weight &amp; normal</text>
+          <text x="40" y="52" fill="#FFFFFF" font-size="24">Weight &amp; normal</text>
         </svg>
         ```
         """
@@ -200,7 +200,7 @@ extension FeatureTests {
                 return p.contains("Why?") && p.contains("Because.") && p.count < 2_500 }())
         let manimNoTeX = TeachBriefs.manim(latex: false), manimTeX = TeachBriefs.manim(latex: true)
         check("visual briefs: short, one fenced block, LaTeX only when it really works",
-              (3_500...7_500).contains(TeachBriefs.diagram.count) && (4_500...9_000).contains(manimNoTeX.count)
+              (3_500...9_000).contains(TeachBriefs.diagram.count) && (4_500...9_000).contains(manimNoTeX.count)
               && (4_500...9_000).contains(manimTeX.count) && manimTeX.count < manimNoTeX.count + 600
               && manimNoTeX.contains("LaTeX is NOT installed") && manimTeX.contains("LaTeX works but is slow")
               && !manimTeX.contains("LaTeX is NOT installed") && manimNoTeX.contains("TeachScene"))
@@ -214,7 +214,7 @@ extension FeatureTests {
         let example = TeachVisuals.fencedBlock(manimNoTeX, language: "python") ?? ""
         check("visual brief (video): its example passes checkScene and is a short scene",
               TeachVisuals.checkScene(example) == nil && example.components(separatedBy: "self.play").count - 1 <= 10)
-        check("visual brief (diagram): one idea, 640×360 canvas, text never below 16, at most 12 elements, no LaTeX",
+        check("visual brief (diagram): one idea, 640-wide canvas (360 for one figure), text never below 16, at most 12 elements for one figure, no LaTeX",
               TeachBriefs.diagram.contains("viewBox=\"0 0 640 360\"") && !TeachBriefs.diagram.contains("960") && !TeachBriefs.diagram.contains("0 0 960")
               && TeachBriefs.diagram.contains("NEVER below 16") && TeachBriefs.diagram.contains("at most 12 labelled elements")
               && TeachBriefs.diagram.contains("ONE idea") && TeachBriefs.diagram.contains("#17181B") && TeachBriefs.diagram.contains("No LaTeX"))
@@ -410,6 +410,9 @@ extension FeatureTests {
         guard (try? fm.copyItem(at: URL(fileURLWithPath: svg), to: folder.appendingPathComponent("1.svg"))) != nil else {
             print("FAIL could not copy \(svg)"); end(1)
         }
+        // An interactive graph's spec sits beside its still ("1.svg" + "1.graph.json"): copy it too, so the chat draws the graph card.
+        let sidecar = TeachGraph.specURL(forSVG: URL(fileURLWithPath: svg))
+        if fm.fileExists(atPath: sidecar.path) { try? fm.copyItem(at: sidecar, to: TeachGraph.specURL(forSVG: folder.appendingPathComponent("1.svg"))) }
         var failed = false
         func save(_ rep: NSBitmapImageRep?, _ name: String) {
             let file = out.appendingPathComponent(name)
@@ -468,7 +471,7 @@ extension FeatureTests {
                 let until = Date().addingTimeInterval(5)
                 while !done, Date() < until { pump(0.05) }
                 save(image.flatMap { $0.tiffRepresentation }.flatMap(NSBitmapImageRep.init(data:)), "webview-snapshot-\(name).png")
-            } else { failed = true; print("FAIL no web view in the chat") }
+            } else if !fm.fileExists(atPath: sidecar.path) { failed = true; print("FAIL no web view in the chat") }   // an interactive graph has none
         }
         end(failed ? 1 : 0)
     }
@@ -515,6 +518,12 @@ extension FeatureTests {
                    "A 4 kg block is pushed to the right with 30 N while friction pulls back with 10 N. The resultant force is 20 N to the right, so a = F/m = 5 m/s². Its speed rises by 5 m/s every second: after 1 s it moves at 5 m/s and after 2 s at 10 m/s, so the velocity-time graph is a straight line."),
         "databar": ("average test scores by class", "What does this survey data on class test scores show?",
                     "Class A averaged 62 marks, class B 71, class C 78 and class D 55. Class C scored highest, 23 marks above class D, which scored lowest. The mean of the four classes is 66.5 marks, so two classes are above the mean and two below."),
+        "photosyn": ("photosynthesis", "How does photosynthesis work, step by step?",
+                     "Step 1: chlorophyll in the chloroplast absorbs light. Step 2: in the light-dependent reactions that energy splits water into oxygen, hydrogen ions and electrons. Step 3: in the Calvin cycle the plant uses the energy to turn carbon dioxide into glucose. Overall: 6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂."),
+        "quadratic": ("roots of a quadratic", "How many roots can a quadratic have?",
+                      "The discriminant b² − 4ac decides. If it is positive there are two real roots, so the parabola crosses the x-axis twice. If it is zero there is one repeated root and the vertex touches the axis. If it is negative there are no real roots and the curve stays above or below the axis. For y = x² − 4x + 3 the discriminant is 4, so the roots are x = 1 and x = 3."),
+        "parabola": ("y = a(x − h)² + k", "What do h and k do to a parabola?",
+                     "In y = a(x − h)² + k the vertex is at (h, k). Changing h slides the parabola left or right and changing k moves it up or down. The number a stretches it and flips it upside down when it is negative. For y = 2(x − 1)² − 3 the vertex is at (1, −3)."),
         "algebra": ("3x + 5 = 20", "How do I solve 3x + 5 = 20?",
                     "Step 1: subtract 5 from both sides to get 3x = 15. Step 2: divide both sides by 3 to get x = 5. Always do the same thing to both sides, so the equation stays balanced. Check by putting x = 5 back in: 3 × 5 + 5 = 20."),
     ]
@@ -569,6 +578,20 @@ extension FeatureTests {
             }
         }
         print("     usage log: \(UsageLog.url.path); sample \(name); model-call cap \(maxCalls)")
+        // Stage 4: VISUAL_NOMANIM=1 plans as if Manim were missing (so Steps gives a numbered still); the still's layout check and
+        // repair are printed; VISUAL_DIAGRAM_FILE=<reply.txt> [VISUAL_DIAGRAM_FILE2=<repair.txt>] replaces the model (no cost).
+        if env["VISUAL_NOMANIM"] == "1" { TeachVisuals.findManim = { nil } }
+        TeachVisuals.diagramTrace = { line in DispatchQueue.main.async { print("     layout: \(line)") } }
+        if let first = env["VISUAL_DIAGRAM_FILE"] {
+            let replies = [first, env["VISUAL_DIAGRAM_FILE2"]].compactMap { $0 }.compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+            var next = 0
+            TeachVisuals.claudeRun = { _, _, _, done in
+                calls += 1
+                let text = replies.isEmpty ? "" : replies[min(next, replies.count - 1)]
+                next += 1
+                DispatchQueue.main.async { done(.success(ClaudeOneShot.Reply(text: text, usage: ClaudeSession.Usage()))) }
+            }
+        }
 
         func wait(_ done: () -> Bool) { while !done() { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) } }
         func elapsed(_ since: Date) -> String { String(format: "%.1f", Date().timeIntervalSince(since)) }
@@ -647,6 +670,13 @@ extension FeatureTests {
             switch result! {
             case .success(let file):
                 if file.hasSuffix(".mp4") { report(file) }
+                if file.hasSuffix(".svg") {
+                    let url = TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file)
+                    let final = SVGLayout.check((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+                    let canvas = final.viewBox.map { "\(Int($0.width))x\(Int($0.height))" } ?? "?"
+                    print("     final picture: panels \(plan?.panels ?? 0), canvas \(canvas), \(final.labels) labels, \(final.shapes) shapes, \(final.problems.count) layout problem(s); "
+                          + "interactive graph file: \(FileManager.default.fileExists(atPath: TeachGraph.specURL(forSVG: url).path))")
+                }
                 print("ok   live \(request.rawValue) → \(plan?.form.rawValue ?? "?") \(plan?.medium.rawValue ?? "?"): \(TeachVisuals.folder(chat: chat, library: dir).appendingPathComponent(file).path) "
                       + "in \(elapsed(start)) s, \(calls) model call(s), cost \(String(format: "$%.4f", totalCost))")
             case .failure(let f): failed = true; print("FAIL live \(request.rawValue): \(f.message) (\(elapsed(start)) s, \(calls) call(s), cost \(String(format: "$%.4f", totalCost)))")

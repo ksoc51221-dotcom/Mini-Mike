@@ -83,7 +83,7 @@ enum VisualForm: String, CaseIterable, Equatable {
             return "Draw a chain of 3–5 boxes left to right: cause, links, effect. Each arrow carries a 1–3 word label of how one "
                 + "leads to the next (\"raises\", \"reduces\"). The final effect is yellow. Use red for a harmful link."
         case .comparison:
-            return "Draw TWO panels side by side (each about 288 wide, a 32 gap), each with a heading and 3–4 matching rows in the "
+            return "Draw TWO panels side by side (each 272 wide, a 32 gap), each with a heading and 3–4 matching rows in the "
                 + "same order. Row labels sit between or above the panels so every row lines up. The row that differs most is yellow. "
                 + "This form may use up to 16 labelled elements, 8 per panel."
         case .timeline:
@@ -100,9 +100,10 @@ enum VisualForm: String, CaseIterable, Equatable {
                 + "Opposing quantities use red, the resultant (or the key reading) is yellow. For a circuit use a closed rectangle of wire "
                 + "with simple symbols. For a wave draw one labelled wavelength and amplitude."
         case .geometryProof:
-            return "Draw the figure large and clean (triangle, circle, parallel lines), vertices labelled A, B, C. Mark equal angles with "
-                + "the same coloured arc and equal sides with the same tick. Put the one-line reasoning under the figure as 2–4 numbered "
-                + "short lines (\"1. Alternate angles are equal\"). The angle or length being proved is yellow."
+            return "Draw the figure large and clean on the left (x 32–340: triangle, circle, parallel lines), vertices labelled A, B, C. Mark "
+                + "equal angles with the same coloured arc and equal sides with the same tick. Put the reasoning beside it, on the right "
+                + "(x 364–608), as 2–4 numbered short lines of at most 22 characters each, a long one on two lines (\"1. Alternate angles are equal\"). "
+                + "The angle or length being proved is yellow."
         case .vectors:
             return "Draw a pair of axes (or a plain grid) with each vector from the origin or head to tail as an arrow, each labelled with "
                 + "its name and components (\"a = 3i + 2j\"). Show the resultant as a yellow arrow, and dashed grey component lines when "
@@ -120,6 +121,35 @@ enum VisualForm: String, CaseIterable, Equatable {
             return "Draw the solid in simple oblique projection (a front face plus a shifted back face joined by lines, or an ellipse "
                 + "for a sphere or orbital), hidden edges dashed grey. Label the axes or the dimensions with the answer's values. The "
                 + "face, plane or lobe the answer is about is yellow."
+        }
+    }
+
+    /// How the still fills its panels: 2 or 3 panels split the idea, each form its own way (the canvas and its coordinates come from `TeachBriefs.formSection`).
+    func panelGuidance(_ panels: Int) -> String {
+        switch (self, panels) {
+        case (.comparison, 3):
+            return "Each panel is one of the three things: a heading, then 3–4 labelled parts in the same order and at the same relative places in every panel. The part that differs most is yellow."
+        case (.comparison, _):
+            return "Panel 1 and panel 2 are the two things, with 3–5 matching rows at the same y in both. The row that differs most is yellow in both."
+        case (.economics, _):
+            return "Panel 1 \"Before\": axes P and Q, demand D and supply S, the starting equilibrium as a dot with dashed guides. Panel 2 \"After\": the same axes at the "
+                + "same scale and positions, the old curve in grey, the moved curve in its colour with an arrow between them, the new equilibrium in yellow with its "
+                + "P and Q guides. A reader must see the shift by looking from one panel to the other."
+        case (.physicsSetup, _):
+            return "Panel 1 \"Set-up\": the objects and the force or ray arrows with their values. Panel 2 \"Graph\": the axes of the graph that follows (for motion, "
+                + "velocity–time) with the line or curve and its key values. The same quantity keeps the same colour in both panels."
+        case (.functionGraph, 3):
+            return "Each row is one case: a heading with its condition (for example b² − 4ac > 0), then a small pair of axes with the curve and its roots as dots. Same axes ranges in every row."
+        case (.functionGraph, _):
+            return "Panel 1 and panel 2 show the two cases on the same axes ranges, each with a heading that names the condition. The feature that changes is yellow."
+        case (.dataChart, _):
+            return "Two small charts that share the same value scale, each with a heading that names its group. The difference between them is yellow."
+        case (.causeEffect, _):
+            return "Panel 1 \"Before\": the starting situation. Panel 2 \"After\": the result. Same layout of boxes in both, the part that changed in yellow."
+        case (.processFlow, 3):
+            return "Steps 1, 2 and 3 as rows: each row has a numbered heading (\"1  Prepare\"), a verb phrase, and 2–3 small labelled boxes of what happens. The last row's result is yellow."
+        default:
+            return "Split the one idea into \(panels) panels (before / after, step by step, or cause / effect), each with a short heading. Keep the same colours and scale in every panel."
         }
     }
 
@@ -213,6 +243,23 @@ struct VisualPlan: Equatable {
     var stepByStep = false
     /// A video's scenes (1 to 4, see `TeachPlanner.sceneCount`): one for a single idea, more for a change or a chain.
     var scenes = 1
+    /// A still's panels (1 to 3, see `TeachPlanner.panelCount`): 1 figure, 2 side by side (before / after), 3 in rows (steps 1-2-3).
+    var panels = 1
+    /// A Graph request whose answer holds a function or a shift: the model writes the app's graph spec (sliders) instead of an SVG.
+    var interactive = false
+
+    /// Forms whose one figure carries many parts (forces and axes, a figure with its reasoning, a tree, a dated line).
+    static let richForms: Set<VisualForm> = [.physicsSetup, .geometryProof, .hierarchy, .timeline, .dataChart, .economics, .vectors, .threeD]
+
+    /// The still's canvas height; the width is always 640 (the chat card is about 354 pt wide, so a font size of 16 shows at about
+    /// 9 pt; the smallest allowed text is width / 40). More height, never more width: a wider picture would shrink every letter.
+    var canvasHeight: Int {
+        switch panels {
+        case 2: return 420
+        case 3: return 624
+        default: return Self.richForms.contains(form) ? 480 : 360
+        }
+    }
 }
 
 // MARK: - The planner
@@ -473,6 +520,49 @@ enum TeachPlanner {
         return form.prefersVideo ? .video : .diagram
     }
 
+    // MARK: Panels (a still only)
+
+    private static func rx(_ pattern: String) -> NSRegularExpression? { try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
+    private static let changeRegex = rx(#"\b(shift(s|ed)?|ris(es?|ing)|rose|fall(s|ing)?|fell|increas(es?|ed|ing)|decreas(es?|ed|ing)|introduc\w*|impos\w*|new equilibrium|tax(es)?|subsid\w*|before|after)\b"#)
+    private static let beforeAfterRegex = rx(#"\bbefore and after\b|\bbefore\b[\s\S]*\bafter\b"#)
+    private static let threeWayRegex = rx(#"\b(three|3)\b[^.]{0,30}\b(types|kinds|models|options|cases|methods|ways|systems|groups|categories|stages|phases)\b"#)
+    private static let versusRegex = rx(#"\bbefore and after\b|\bcompared (with|to)\b|\bversus\b|\bvs\.?(\s|$)"#)
+    private static let graphWordsRegex = rx(#"\b(graph|velocity[- ]time|v[–-]t|plot|gradient|area under)\b"#)
+    private static let threeRootsRegex = rx(#"\b(two|2) (real |distinct )?roots\b[\s\S]*\b(one|1) (repeated |real )?root\b|\b(one|1) (repeated |real )?root\b[\s\S]*\bno (real )?roots\b|\bdiscriminant\b[\s\S]*\bno (real )?roots\b"#)
+    private static let opposedRegex = rx(#"\bopens? upwards?\b[\s\S]*\bdownwards?\b|\ba\s*>\s*0\b[\s\S]*\ba\s*<\s*0\b|\bpositive\b[\s\S]*\bnegative\b"#)
+    private static let functionRegex = rx(#"\by\s*=\s*\S|\bf\s*\(\s*x\s*\)|\bx\s?[²^]|\bquadratic|\bparabola"#)
+
+    /// How many panels a still gets: 1 figure, 2 (before / after, set-up and graph, two things side by side) or 3 (three cases
+    /// or steps 1-2-3 in rows). Pure rules over the form and the answer; a video, and an interactive graph, always have 1.
+    static func panelCount(form: VisualForm, medium: VisualPlan.Medium, stepByStep: Bool, question: String, answer: String) -> Int {
+        guard medium == .diagram else { return 1 }
+        let text = question + "\n" + Answer.plainText(answer)
+        let words = text.split(whereSeparator: { $0.isWhitespace }).count
+        let sentences = Answer.plainText(answer).components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+            .filter { $0.split(whereSeparator: { $0.isWhitespace }).count >= 3 }.count
+        switch form {
+        case .comparison: return has(threeWayRegex, text) ? 3 : 2
+        case .economics: return has(changeRegex, text) ? 2 : 1
+        case .physicsSetup: return has(graphWordsRegex, text) ? 2 : (has(beforeAfterRegex, text) ? 2 : 1)
+        case .functionGraph: return has(threeRootsRegex, text) ? 3 : (has(opposedRegex, text) ? 2 : 1)
+        case .dataChart: return has(versusRegex, text) ? 2 : 1
+        case .causeEffect: return has(beforeAfterRegex, text) ? 2 : 1
+        case .processFlow: return stepByStep && sentences >= 3 && words >= 25 ? 3 : 1
+        case .cycle, .timeline, .hierarchy, .geometryProof, .vectors, .algebraSteps, .threeD: return 1
+        }
+    }
+
+    /// The Graph request on a function or a shift: draw it with sliders in the app's own graph card (no SVG, no web view).
+    static func wantsInteractive(request: Request, form: VisualForm, medium: VisualPlan.Medium, question: String, answer: String) -> Bool {
+        guard request == .graph, medium == .diagram else { return false }
+        let text = question + "\n" + Answer.plainText(answer)
+        switch form {
+        case .functionGraph: return has(functionRegex, text)
+        case .economics: return has(changeRegex, text)
+        default: return false
+        }
+    }
+
     // MARK: Scenes (a video only)
 
     /// Forms that are one picture: more scenes would only repeat it.
@@ -569,8 +659,11 @@ enum TeachPlanner {
             let medium = request.fixedMedium(manimAvailable: manimAvailable)
                 ?? autoMedium(form: form, question: question, answer: answer, manimAvailable: manimAvailable)
             let steps = request == .steps
+            let interactive = wantsInteractive(request: request, form: form, medium: medium, question: question, answer: answer)
             completion(VisualPlan(form: form, medium: medium, focus: focus.isEmpty ? rule.focus : focus, stepByStep: steps,
-                                  scenes: sceneCount(form: form, medium: medium, stepByStep: steps, answer: answer)), source)
+                                  scenes: sceneCount(form: form, medium: medium, stepByStep: steps, answer: answer),
+                                  panels: interactive ? 1 : panelCount(form: form, medium: medium, stepByStep: steps, question: question, answer: answer),
+                                  interactive: interactive), source)
         }
 
         // Sure enough, or too few choices to be worth a call: the rules decide.

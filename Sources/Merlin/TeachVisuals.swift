@@ -5,6 +5,7 @@ import Foundation
 /// The model only writes text: Merlin cleans the SVG, checks the Python, and runs Manim itself in a sandbox
 /// (no network, writes only inside the chat's Visuals folder and the temp folders).
 /// Files: <Library>/Visuals/<chat-id>/<n>.svg, <n>.py, <n>.mp4. The answer gets `<visual kind=… file=…/>`.
+/// An interactive graph (stage 4) adds `<n>.graph.json` beside its fallback `<n>.svg`; the chat draws the spec with `GraphView`.
 enum TeachVisuals {
     enum Kind: String, Equatable {
         case diagram, video
@@ -25,7 +26,7 @@ enum TeachVisuals {
     }
 
     enum Stage: Equatable {
-        case choosingForm, writingDiagram, writingScene, rendering, fixingScene
+        case choosingForm, writingDiagram, repairingDiagram, writingScene, rendering, fixingScene
         /// A video of 2 to 4 scenes (see `TeachScenes`): its progress and the scenes ready to play so far.
         case scenes(TeachScenes.Progress)
 
@@ -34,6 +35,7 @@ enum TeachVisuals {
             case .scenes(let p): return p.text
             case .choosingForm: return "Choosing a form…"
             case .writingDiagram: return "Writing diagram…"
+            case .repairingDiagram: return "Tidying the layout…"
             case .writingScene: return "Writing scene…"
             case .rendering: return "Rendering…"
             case .fixingScene: return "Fixing scene…"
@@ -580,23 +582,10 @@ enum TeachVisuals {
         switch input.kind {
         case .diagram:
             stage(.writingDiagram)
-            claudeRun(prompt, TeachBriefs.diagram, .diagram) { result in
-                guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
-                switch result {
-                case .failure(let f): finish(.failure(.model(f.errorDescription ?? "Claude failed.")))
-                case .success(let reply):
-                    guard let svg = extractSVG(reply.text) else {
-                        return finish(.failure(.badReply("The diagram came back broken. Try again.")))
-                    }
-                    do {
-                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                        let n = nextNumber(in: folder)
-                        try Data(svg.utf8).write(to: folder.appendingPathComponent("\(n).svg"), options: .atomic)
-                        finish(.success("\(n).svg"))
-                    } catch {
-                        finish(.failure(.badReply("Couldn't save the diagram: \(error.localizedDescription)")))
-                    }
-                }
+            if let plan = input.plan, plan.interactive {
+                interactiveGraph(input: input, plan: plan, folder: folder, handle: handle, stage: stage, finish: finish)
+            } else {
+                drawStill(prompt: prompt, folder: folder, handle: handle, stage: stage, finish: finish)
             }
 
         case .video:
@@ -616,6 +605,95 @@ enum TeachVisuals {
             }
         }
         return handle
+    }
+
+    /// Where the still's layout check and repair report to (the live test prints them). Called on the main queue.
+    nonisolated(unsafe) static var diagramTrace: ((String) -> Void)?
+
+    private static func traceReport(_ label: String, _ r: SVGLayout.Report) {
+        diagramTrace?("\(label): \(r.labels) labels, \(r.shapes) shapes, \(r.problems.count) layout problem(s)"
+                      + (r.problems.isEmpty ? "" : "\n       " + r.problems.prefix(SVGLayout.maxListed).joined(separator: "\n       ")))
+    }
+
+    /// A still: one model call, then the layout check. With problems, ONE repair call (the SVG and the list of problems); the repair
+    /// is kept only when it has strictly fewer problems, and any failure of the repair keeps the first picture.
+    private static func drawStill(prompt: String, folder: URL, handle: CancelHandle, stage: @escaping (Stage) -> Void,
+                                  finish: @escaping (Result<String, Failure>) -> Void) {
+        func save(_ svg: String) {
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let n = nextNumber(in: folder)
+                try Data(svg.utf8).write(to: folder.appendingPathComponent("\(n).svg"), options: .atomic)
+                finish(.success("\(n).svg"))
+            } catch {
+                finish(.failure(.badReply("Couldn't save the diagram: \(error.localizedDescription)")))
+            }
+        }
+        claudeRun(prompt, TeachBriefs.diagram, .diagram) { result in
+            guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
+            switch result {
+            case .failure(let f): finish(.failure(.model(f.errorDescription ?? "Claude failed.")))
+            case .success(let reply):
+                guard let svg = extractSVG(reply.text) else {
+                    return finish(.failure(.badReply("The diagram came back broken. Try again.")))
+                }
+                let first = SVGLayout.check(svg)
+                traceReport("first picture", first)
+                guard !first.isClean else { return save(svg) }
+                stage(.repairingDiagram)
+                let ask = prompt + "\n\nYour SVG:\n```svg\n\(svg)\n```\n\n" + TeachBriefs.diagramFix(problems: first.problems)
+                claudeRun(ask, TeachBriefs.diagram, .diagram) { repaired in
+                    guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
+                    var chosen = svg
+                    if case .success(let again) = repaired, let svg2 = extractSVG(again.text) {
+                        let second = SVGLayout.check(svg2)
+                        traceReport("repaired picture", second)
+                        if SVGLayout.better(first: first, repaired: second) { chosen = svg2; diagramTrace?("kept: the repair") }
+                        else { diagramTrace?("kept: the first picture (the repair was not better)") }
+                    } else {
+                        diagramTrace?("kept: the first picture (the repair call failed or was not an SVG)")
+                    }
+                    save(chosen)
+                }
+            }
+        }
+    }
+
+    /// A Graph request on a function or a shift: the model writes the app's graph JSON, Merlin validates it (parses, one slider and
+    /// one plot at least, finite curves at the slider's ends, the slider really moves something) and saves "<n>.graph.json" next to a
+    /// plain still "<n>.svg" (so the chat's tag and Save as PNG work as before). A spec that fails the check falls back to a still.
+    private static func interactiveGraph(input: Input, plan: VisualPlan, folder: URL, handle: CancelHandle, stage: @escaping (Stage) -> Void,
+                                         finish: @escaping (Result<String, Failure>) -> Void) {
+        var ask = prompt(selection: input.selection, question: input.question, answer: input.answer)
+        if !plan.focus.isEmpty { ask += "\n\nThe ONE concept to show: \(plan.focus)" }
+        let stillPrompt = prompt(selection: input.selection, question: input.question, answer: input.answer, plan: plan)
+        claudeRun(ask, TeachBriefs.graph, .diagram) { result in
+            guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
+            switch result {
+            case .failure(let f): finish(.failure(.model(f.errorDescription ?? "Claude failed.")))
+            case .success(let reply):
+                guard let json = TeachGraph.extractJSON(reply.text) else {
+                    diagramTrace?("graph: no JSON in the reply; drawing a still instead")
+                    return drawStill(prompt: stillPrompt, folder: folder, handle: handle, stage: stage, finish: finish)
+                }
+                let verdict = TeachGraph.validate(json)
+                guard verdict.ok, let spec = GraphSpec.parse(json) else {
+                    diagramTrace?("graph: rejected (\(verdict.reasons.joined(separator: "; "))); drawing a still instead")
+                    return drawStill(prompt: stillPrompt, folder: folder, handle: handle, stage: stage, finish: finish)
+                }
+                diagramTrace?("graph: accepted, \(spec.sliders.count) slider(s), \(spec.plots.count) plot(s)")
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    let n = nextNumber(in: folder)
+                    let still = folder.appendingPathComponent("\(n).svg")
+                    try Data(TeachGraph.fallbackSVG(title: spec.title ?? plan.focus, caption: spec.caption).utf8).write(to: still, options: .atomic)
+                    try Data(json.utf8).write(to: TeachGraph.specURL(forSVG: still), options: .atomic)
+                    finish(.success("\(n).svg"))
+                } catch {
+                    finish(.failure(.badReply("Couldn't save the graph: \(error.localizedDescription)")))
+                }
+            }
+        }
     }
 
     /// One model call for a scene, then check, save and render. A failed check or render spends the one fix.

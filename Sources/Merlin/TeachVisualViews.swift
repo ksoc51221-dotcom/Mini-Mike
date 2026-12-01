@@ -47,7 +47,22 @@ private struct DiagramCard: View {
     let url: URL
     let folder: URL
 
+    /// An interactive graph (stage 4): "<n>.graph.json" beside "<n>.svg". It is drawn by the app's own graph card (sliders and
+    /// hover, no web view); the still beside it is only the fallback and what Save as PNG would use.
+    private var graphSource: String? {
+        guard let text = try? String(contentsOf: TeachGraph.specURL(forSVG: url), encoding: .utf8), GraphCache.spec(for: text) != nil else { return nil }
+        return text
+    }
+
     var body: some View {
+        if let source = graphSource {
+            GraphView(source: source)
+        } else {
+            still
+        }
+    }
+
+    private var still: some View {
         VStack(alignment: .leading, spacing: 6) {
             SVGWebView(url: url, readAccess: folder)
                 .aspectRatio(TeachVisuals.svgAspect(at: url), contentMode: .fit)

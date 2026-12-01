@@ -17,9 +17,16 @@ enum TeachBriefs {
     ("Demand rises, price rises"), not the topic ("Supply and demand").
     - Label every part with the answer's own terms and values (names, numbers, units: "ux = 17.3 m/s", "P₂ > P₁"). \
     If the answer gives numbers, they appear on the diagram. Add no new facts and no generic stock picture.
-    - Better, not bigger: at most 12 labelled elements in all (boxes, curves, vectors, points, labels). Never add \
-    decoration, icons, extra boxes, a legend or footnotes. If an element can go without losing the idea, it goes.
+    - Better, not bigger: one figure has at most 12 labelled elements (boxes, curves, vectors, points, labels). A taller \
+    canvas or 2–3 panels (the FORM section says so) may use up to 30 labelled elements in all, but never more than the \
+    one idea needs. Never add decoration, icons, a legend or footnotes. If an element can go without losing the idea, it goes.
     - Exactly one thing to look at is yellow: the result or the key step. Nothing else is yellow.
+
+    # Shape of the picture (the FORM section picks one and gives the canvas)
+    - One figure; or 2–3 panels, each with a short heading ("Before", "After"; "1", "2", "3"; "Cause", "Effect") that show \
+    ONE idea across them: the same thing keeps the same colour, scale and place in every panel, so the eye sees what \
+    changed; or one labelled multi-part figure. Without a FORM section: one figure.
+    - Panels never repeat the title. The yellow focus sits in the last panel (the result) or in the part that differs.
 
     # Pick the form that fits the idea
     - Process or cause → effect: 3–5 boxes in a row (or a column), one arrow between each pair.
@@ -31,14 +38,21 @@ enum TeachBriefs {
     point or shaded area in yellow. No tick labels unless they carry a value from the answer.
     - Parts or hierarchy: a tree or nested boxes, at most 3 levels.
 
-    # Canvas and text (it is shown about 520 pt wide, so 1 unit ≈ 0.8 pt: small text becomes unreadable)
+    # Canvas and text (it is shown about 354 pt wide in the chat, so 1 unit ≈ 0.55 pt: small text becomes unreadable)
+    - Width is always 640; only the height changes (360 for one figure; the CANVAS line of the FORM section gives the \
+    height for panels or a taller figure). Never make it wider: that shrinks every letter. Text of 16 is about 9 pt, \
+    the least that reads in a chat card, so the rule is font-size ≥ width ÷ 40 = 16.
     - Root: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360" role="img" \
-    aria-labelledby="v-title v-desc" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">. \
-    First children: <title id="v-title"> (the claim) and <desc id="v-desc"> (one sentence).
-    - First drawn element: <rect width="640" height="360" fill="#17181B"/>. The picture is always shown on dark.
-    - Font sizes: title 22 (white, at x=32, y=44); labels 18, weight 600; small labels 16. NEVER below 16.
+    aria-labelledby="v-title v-desc" font-family="-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif">, with \
+    the CANVAS height in place of 360 when there is one. First children: <title id="v-title"> (the claim) and \
+    <desc id="v-desc"> (one sentence).
+    - First drawn element: a <rect> over the whole canvas, fill="#17181B" (640 × the same height). The picture is always shown on dark.
+    - Font sizes: title 22 (white, at x=32, y=44); panel headings and labels 18, weight 600; small labels 16. NEVER below 16.
+    - Draw at absolute coordinates: no transform attribute, no rotated text (write an axis label horizontally at the end of its axis).
     - A character is about 0.55 × font-size wide: a 12-letter label at 18 is about 120 wide. Make a box at least \
-    text width + 32. A label longer than about 16 characters becomes two <text> lines 22 apart.
+    text width + 32. A label longer than about 16 characters becomes two <text> lines 22 apart. Merlin measures every \
+    text this way: text past the canvas edge, text under 16, text wider than its box or two texts whose boxes overlap \
+    is sent back to you once, so work out each label's width and place it before you write it.
     - Keep 32 of padding on every side and at least 24 between elements. Everything stays inside the viewBox.
     - Colours (only these): background #17181B; main strokes and shapes blue #58C4DD; the one focus yellow #FFFF00; \
     text white #FFFFFF; secondary text and plain arrows grey #A0A7B4; a second category green #83C167; an opposing \
@@ -82,8 +96,41 @@ enum TeachBriefs {
 
     # Before you answer
     - Does the title state this answer's idea, and does every label use the answer's own words and values?
-    - Is any text smaller than 16, outside the viewBox, or touching another shape? Is anything yellow except the focus?
+    - Is any text smaller than 16, outside the viewBox, wider than its box or panel, or touching another text? Is anything yellow except the focus?
     - Can anything be removed? Is the reply exactly one ```svg block?
+    """
+
+    /// Sent with the layout problems Merlin measured in the first SVG (`SVGLayout`); the model gets one chance to fix them.
+    static func diagramFix(problems: [String]) -> String {
+        """
+        Merlin measured your SVG (a character is 0.55 × font-size wide, a text box is one font-size tall) and found these layout problems:
+        \(SVGLayout.listed(problems))
+        Reply with the corrected, complete SVG in one ```svg block and nothing else. Keep the same idea, canvas, colours, wording and \
+        yellow focus; change only what the problems name: move a label, split a long label into two lines 22 apart, widen a box, or \
+        drop a label the idea does not need. Never fix a width problem by making text smaller than 16, and add nothing new.
+        """
+    }
+
+    // MARK: - Interactive graph (the app's own graph card, written as a small JSON spec)
+
+    /// For a Graph request on a function or a shift: the model writes the app's `GraphSpec` JSON (the same format `Prompts.graphs`
+    /// teaches), which `GraphView` draws with sliders. Merlin evaluates every formula itself with `MathExpr` (a hand-written parser).
+    static let graph = """
+    You write ONE interactive graph for a student who just read an answer, as JSON that the app draws itself with sliders. You get \
+    the highlighted text, the student's question and the answer. You have no tools. Reply with exactly one fenced block, ```json … ```, \
+    holding the JSON object (no <graph> tags, no prose).
+    - Show the function or the shift the answer is about, with the answer's own numbers and names: slider "value" is the answer's \
+    number, the title is a short claim, the caption is one line saying what to drag and what to notice.
+    - 1–3 sliders, each really changes a curve (a coefficient, "shift" for a demand or supply curve). Give each a "label", a "min" \
+    and "max" that keep the curve inside the axes ranges, and a "value" inside them.
+    - Fix the axes ("x" and "y" with "min" and "max", "label"; "numbers": false for economics) so the curve stays in view at every \
+    slider value. Mark the key feature (vertex, root, intercept, equilibrium) with a "points" entry and "guides".
+    - Economics: demand D falls, supply S rises, an "intersect" point E, a "shift" slider on one curve; "areas" for surplus only if asked.
+    - Every formula uses only: x, numbers, + - * / ^, parentheses, sqrt abs sin cos tan exp ln log min max, if(cond, a, b), pi, e, \
+    slider names. Write multiplication with * (a*x^2). No other function, no code.
+    Below is the format reference. Ignore its sentences about the <graph> tag and about answering in text; reply with the JSON only.
+
+    \(Prompts.graphs)
     """
 
     // MARK: - Animation (Manim Community scene, built from the helper kit)
@@ -205,12 +252,36 @@ enum TeachBriefs {
         ]
         if !plan.focus.isEmpty { lines.append("The ONE concept to show: \(plan.focus)") }
         lines.append(video ? plan.form.videoGuidance : plan.form.diagramGuidance)
+        if !video { lines.append(canvasSection(plan)) }
         if plan.stepByStep {
             lines.append(video
                 ? "Show it one step at a time: each step appears, stays, and the next is built on it."
                 : "Show it as numbered steps (1, 2, 3 …), one short line each, in reading order.")
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The still's canvas and panel geometry for this plan (stage 4). The width is always 640, so the brief's size rules never change;
+    /// only the height grows (the chat card is about 354 pt wide, 1 unit is about 0.55 pt, so text of 16 shows at about 9 pt).
+    static func canvasSection(_ plan: VisualPlan) -> String {
+        let h = plan.canvasHeight
+        let head = "CANVAS: viewBox=\"0 0 640 \(h)\", width=\"640\" height=\"\(h)\", and the background rect is width=\"640\" height=\"\(h)\". Font sizes stay 16 or more."
+        switch plan.panels {
+        case 2:
+            return head + " Two panels side by side: panel 1 spans x 32–304, panel 2 x 336–608, both from y 76 to y 388. Title at y=44. Each panel has a "
+                + "heading (size 18, weight 600, white) at its top-left, y=100. A divider line at x=320 (grey #A0A7B4, stroke-opacity 0.3) is optional. "
+                + "Up to 30 labelled elements in all, about 14 per panel, and never more than the idea needs. A panel's text must fit 272 wide: a label of "
+                + "N characters at size 16 needs about 8.8 × N."
+        case 3:
+            return head + " Three panels as rows: row 1 spans y 64–232, row 2 y 244–412, row 3 y 424–592, all x 32–608. Title at y=44. Each row has a "
+                + "heading (size 18, weight 600, white) at its top-left, 24 below the row's top, and its figure to the right of or below the heading. "
+                + "Up to 30 labelled elements in all, about 8 per row, and never more than the idea needs."
+        default:
+            return plan.canvasHeight > 360
+                ? head + " One labelled multi-part figure. Up to 30 labelled elements in all when the idea needs them, never more than it needs; group related "
+                    + "parts, keep 24 between groups, and give each group the same colour."
+                : head + " One figure, at most 12 labelled elements."
+        }
     }
 
     // MARK: - A video of several scenes (stage 3: TeachScenes)
