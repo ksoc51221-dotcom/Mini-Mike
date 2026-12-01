@@ -38,6 +38,7 @@ enum FeatureTests {
         sheetChecks(check)
         commandChecks(check)
         voiceNoteChecks(check)
+        noteWindowChecks(check)
         chatStarChecks(check)
         actionChecks(check)
         agentChecks(check)

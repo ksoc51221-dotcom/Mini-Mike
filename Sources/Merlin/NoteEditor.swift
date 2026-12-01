@@ -1,0 +1,383 @@
+import AppKit
+
+// The note window's pure rules (title, list, autosave, the Merlin edit and its Undo, check boxes, live styling) and its
+// text view. A note is a sheet (`Note.kind == .sheet`): plain Markdown in `markup`, drawn with light styling while you type.
+
+// MARK: - Title
+
+/// A note's name follows its first line until you rename it. No flag is stored for that: the name follows while it is
+/// the name its last saved text gives (or a numbered copy of it, "Physics 2"), or an "Untitled note" name. So a sheet
+/// you named yourself ("Microeconomics terms") never changes when you edit its first line.
+enum NoteTitle {
+    static let untitled = "Untitled note"
+    static let maxLength = 60
+
+    /// "# **Forces** and motion" → "Forces and motion". The first line with words in it; "Untitled note" when none.
+    static func fromFirstLine(_ markup: String) -> String {
+        for raw in markup.components(separatedBy: "\n") {
+            var t = raw.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("```") { continue }
+            while t.hasPrefix("#") { t.removeFirst() }
+            t = t.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix(">") { t = String(t.dropFirst()).trimmingCharacters(in: .whitespaces) }
+            if let r = t.range(of: #"^(?:[-*+]|\d+[.)])\s+"#, options: .regularExpression) { t.removeSubrange(r) }
+            if let r = t.range(of: #"^\[[ xX]\]\s*"#, options: .regularExpression) { t.removeSubrange(r) }
+            if t.hasPrefix("|") {
+                let cells = t.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                t = cells.joined(separator: " ")
+            }
+            t = t.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "__", with: "")
+            t = t.trimmingCharacters(in: .whitespaces)
+            if t.isEmpty || t.allSatisfy({ "-=|:*_ ".contains($0) }) { continue }
+            return shortened(t)
+        }
+        return untitled
+    }
+
+    /// At most `maxLength` characters, cut at a word.
+    static func shortened(_ t: String) -> String {
+        guard t.count > maxLength else { return t }
+        let head = String(t.prefix(maxLength - 1))
+        let cut = head.range(of: " ", options: .backwards).map { String(head[..<$0.lowerBound]) } ?? head
+        return (cut.count >= maxLength / 2 ? cut : head).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    /// "Physics" or "Physics 2" for the base "Physics".
+    static func isVariant(_ name: String, of base: String) -> Bool {
+        if name == base { return true }
+        guard name.hasPrefix(base + " ") else { return false }
+        let rest = name.dropFirst(base.count + 1)
+        return !rest.isEmpty && rest.allSatisfy(\.isNumber)
+    }
+
+    /// The name still follows the first line of the text it was last saved with.
+    static func follows(name: String, saved markup: String) -> Bool {
+        isVariant(name, of: fromFirstLine(markup)) || isVariant(name, of: untitled)
+    }
+
+    /// `base`, or "base 2", "base 3"… so no two notes read the same to `SheetNames` (voice commands find notes by name).
+    static func unique(_ base: String, among names: [String]) -> String {
+        let taken = Set(names.map(SheetNames.normalize))
+        guard taken.contains(SheetNames.normalize(base)) else { return base }
+        var n = 2
+        while taken.contains(SheetNames.normalize("\(base) \(n)")) { n += 1 }
+        return "\(base) \(n)"
+    }
+
+    /// An empty note whose name you never set is thrown away (not kept in the Bin) when you leave it.
+    static func shouldDiscard(markup: String, name: String) -> Bool {
+        markup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && isVariant(name, of: untitled)
+    }
+}
+
+// MARK: - List
+
+enum NoteList {
+    static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+
+    /// Newest change first; a search keeps the notes whose name or text holds every word of it (case and accents ignored).
+    static func filter(_ notes: [Note], query: String) -> [Note] {
+        let sorted = notes.filter(\.isSheet).sorted { $0.lastChanged > $1.lastChanged }
+        let words = fold(query).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return sorted }
+        return sorted.filter { n in
+            let hay = fold(n.name + "\n" + n.markup)
+            return words.allSatisfy { hay.contains($0) }
+        }
+    }
+}
+
+// MARK: - Autosave
+
+enum NoteAutosave {
+    static let delay: TimeInterval = 0.5
+
+    /// A save is due once `delay` passed since the last keystroke (a newer keystroke pushes it back).
+    static func isDue(lastEdit: Date?, now: Date, delay: TimeInterval = delay) -> Bool {
+        guard let lastEdit else { return false }
+        return now.timeIntervalSince(lastEdit) >= delay - 0.001
+    }
+
+    /// What to store: your text, plus anything added to the note elsewhere (Save to note, voice) since it was loaded.
+    static func merged(text: String, base: String, stored: String) -> String {
+        SheetEdit.commit(draft: text, base: base, current: stored)
+    }
+}
+
+// MARK: - Merlin edits the note
+
+/// "Make this shorter": one model call on the whole note. The reply replaces the text only if the note is unchanged
+/// since it was sent; one Undo puts the old text back while the note still holds the reply.
+struct NoteAIEdit: Equatable {
+    enum Phase: Equatable {
+        case idle
+        case writing(noteID: UUID, sent: String)
+        case applied(noteID: UUID, before: String, after: String)
+        case failed(String)
+    }
+    var phase: Phase = .idle
+
+    var isWriting: Bool { if case .writing = phase { return true } else { return false } }
+
+    /// False when the instruction is empty or a call is already out.
+    mutating func start(noteID: UUID, text: String, instruction: String) -> Bool {
+        guard !isWriting, !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        phase = .writing(noteID: noteID, sent: text)
+        return true
+    }
+
+    /// The text to put in the editor, or nil (the note keeps its text; `phase` says why).
+    mutating func finish(_ reply: Result<String, NoteAIError>, noteID: UUID?, text: String) -> String? {
+        guard case let .writing(id, sent) = phase else { return nil }
+        switch reply {
+        case .failure(let e):
+            phase = .failed("Merlin could not change the note (\(e.message)). Your note is unchanged.")
+            return nil
+        case .success(let raw):
+            let new = SheetTidy.cleaned(raw)
+            guard !new.isEmpty else { phase = .failed("Merlin sent back nothing. Your note is unchanged."); return nil }
+            guard noteID == id, text == sent else {
+                phase = .failed("The note changed while Merlin wrote, so your version stays.")
+                return nil
+            }
+            phase = .applied(noteID: id, before: sent, after: new)
+            return new
+        }
+    }
+
+    func canUndo(noteID: UUID?, text: String) -> Bool {
+        guard case let .applied(id, _, after) = phase else { return false }
+        return id == noteID && text == after
+    }
+
+    /// The text from before Merlin's edit, while the note still holds that edit.
+    mutating func undo(noteID: UUID?, text: String) -> String? {
+        guard canUndo(noteID: noteID, text: text), case let .applied(_, before, _) = phase else { return nil }
+        phase = .idle
+        return before
+    }
+}
+
+enum NoteAI {
+    static let system = "You edit one note in a student's notebook. You get the note and an instruction. Reply with the full new note only, in Markdown: no preamble, no closing remark, no code fence around the whole note. Keep every part the instruction does not touch. Use # headings, - lists, - [ ] check boxes, **bold** and GitHub tables (header row, |---| row) where they fit."
+
+    static func prompt(note: String, instruction: String) -> String {
+        let body = note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(the note is empty)" : note
+        return "Instruction: \(instruction.trimmingCharacters(in: .whitespacesAndNewlines))\n\nThe note:\n\(body)"
+    }
+
+    /// How the model is reached (tests swap in a fake). One Sonnet call, low effort, like VoiceNote.
+    nonisolated(unsafe) static var run: (_ prompt: String, _ system: String, _ done: @escaping (Result<String, NoteAIError>) -> Void) -> Void = { prompt, system, done in
+        ClaudeOneShot.run(prompt, system: system, model: .sonnet, effort: "low", timeout: 120) { result in
+            switch result {
+            case .success(let reply):
+                UsageLog.record(UsageLog.Entry(engine: "claude", lean: true, why: "edit note", first: false, usage: reply.usage, saved: 0))
+                done(.success(reply.text))
+            case .failure(let f): done(.failure(NoteAIError(message: f.localizedDescription)))
+            }
+        }
+    }
+}
+
+// MARK: - Markdown while you type
+
+enum NoteMarkdown {
+    struct Span: Equatable {
+        enum Kind: Equatable { case heading(Int), marker, bold, listMarker, checkbox(done: Bool), doneText, table }
+        var kind: Kind
+        var range: NSRange
+    }
+
+    private static func regex(_ p: String) -> NSRegularExpression { try! NSRegularExpression(pattern: p) }
+    private static let headingRE = regex(#"^(#{1,6})\s+"#)
+    private static let checkRE = regex(#"^(\s*[-*+]\s+)(\[[ xX]\])"#)
+    private static let bulletRE = regex(#"^\s*(?:[-*+]|\d+[.)])\s+"#)
+    private static let boldRE = regex(#"\*\*(?=\S)(.+?)(?<=\S)\*\*"#)
+
+    /// The styled parts of `text`, in UTF-16 ranges (what NSTextStorage uses). Code fences are left plain.
+    static func spans(_ text: String) -> [Span] {
+        let ns = text as NSString
+        var out: [Span] = []
+        var inFence = false
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byLines, .substringNotRequired]) { _, lineRange, _, _ in
+            let line = ns.substring(with: lineRange)
+            let l = line as NSString
+            let whole = NSRange(location: 0, length: l.length)
+            func abs(_ r: NSRange) -> NSRange { NSRange(location: lineRange.location + r.location, length: r.length) }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") { inFence.toggle(); return }
+            if inFence { return }
+            if let m = headingRE.firstMatch(in: line, range: whole) {
+                out.append(Span(kind: .heading(m.range(at: 1).length), range: lineRange))
+                out.append(Span(kind: .marker, range: abs(m.range)))
+            } else if let m = checkRE.firstMatch(in: line, range: whole) {
+                let box = m.range(at: 2)
+                let done = l.substring(with: box).lowercased() == "[x]"
+                out.append(Span(kind: .listMarker, range: abs(m.range(at: 1))))
+                out.append(Span(kind: .checkbox(done: done), range: abs(box)))
+                let restStart = box.location + box.length
+                if done, restStart < l.length {
+                    out.append(Span(kind: .doneText, range: abs(NSRange(location: restStart, length: l.length - restStart))))
+                }
+            } else if let m = bulletRE.firstMatch(in: line, range: whole) {
+                out.append(Span(kind: .listMarker, range: abs(m.range)))
+            } else if trimmed.hasPrefix("|") {
+                out.append(Span(kind: .table, range: lineRange))
+                return
+            }
+            for m in boldRE.matches(in: line, range: whole) {
+                out.append(Span(kind: .marker, range: abs(NSRange(location: m.range.location, length: 2))))
+                out.append(Span(kind: .bold, range: abs(m.range(at: 1))))
+                out.append(Span(kind: .marker, range: abs(NSRange(location: m.range.location + m.range.length - 2, length: 2))))
+            }
+        }
+        return out
+    }
+
+    /// The "[ ]" or "[x]" box under a click at `offset` (UTF-16), with one character of slack around it.
+    static func checkboxHit(_ text: String, at offset: Int) -> NSRange? {
+        let ns = text as NSString
+        guard offset >= 0, offset <= ns.length else { return nil }
+        let lineRange = ns.lineRange(for: NSRange(location: min(offset, max(0, ns.length - 1)), length: 0))
+        let line = ns.substring(with: lineRange)
+        guard let m = checkRE.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else { return nil }
+        let box = NSRange(location: lineRange.location + m.range(at: 2).location, length: 3)
+        guard offset >= box.location - 1, offset <= box.location + box.length else { return nil }
+        return box
+    }
+
+    /// "[ ]" ↔ "[x]".
+    static func toggled(_ box: String) -> String { box.lowercased() == "[x]" ? "[ ]" : "[x]" }
+
+    /// The whole text with the box at `offset` ticked or unticked (nil when no box is there).
+    static func toggleCheckbox(_ text: String, at offset: Int) -> String? {
+        guard let r = checkboxHit(text, at: offset) else { return nil }
+        let ns = text as NSString
+        return ns.replacingCharacters(in: r, with: toggled(ns.substring(with: r)))
+    }
+}
+
+// MARK: - The text view
+
+/// Plain Markdown with live styling. A click on a check box ticks it; ⌘Z / ⇧⌘Z work even when the panel's app is not
+/// in front. Every change made by code (Merlin's edit, a tick) goes through `replace(_:with:)`, so one ⌘Z undoes it.
+final class NoteTextView: NSTextView {
+    var onEdited: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let i = characterIndexForInsertion(at: p)
+        if isEditable, event.clickCount == 1, let box = NoteMarkdown.checkboxHit(string, at: i) {
+            let now = (string as NSString).substring(with: box)
+            replace(box, with: NoteMarkdown.toggled(now), actionName: "Tick")
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if window?.firstResponder === self, isEditable, flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z",
+           let um = undoManager {
+            if flags.contains(.shift) { if um.canRedo { um.redo() } } else if um.canUndo { um.undo() }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// An undoable change made by code.
+    func replace(_ range: NSRange, with text: String, actionName: String) {
+        guard shouldChangeText(in: range, replacementString: text) else { return }
+        textStorage?.replaceCharacters(in: range, with: text)
+        didChangeText()
+        undoManager?.setActionName(actionName)
+        breakUndoCoalescing()
+    }
+
+    func replaceAll(with text: String, actionName: String) {
+        replace(NSRange(location: 0, length: (string as NSString).length), with: text, actionName: actionName)
+    }
+
+    /// New text with no Undo history (switching notes).
+    func load(_ text: String) {
+        string = text
+        undoManager?.removeAllActions()
+        restyle()
+        setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+    }
+
+    static let bodySize: CGFloat = 14
+    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, mono: Bool = false) -> NSFont {
+        MerlinFonts.nsFont(mono ? .mono : .sans, size, weight)
+            ?? (mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight))
+    }
+
+    var baseAttributes: [NSAttributedString.Key: Any] {
+        let p = NSMutableParagraphStyle()
+        p.lineSpacing = 3
+        p.paragraphSpacing = 4
+        return [.font: Self.font(Self.bodySize), .foregroundColor: Theme.ink.ns, .paragraphStyle: p]
+    }
+
+    /// Styles the whole note again (notes are short; this is cheap).
+    func restyle() {
+        guard let storage = textStorage else { return }
+        let all = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        storage.setAttributes(baseAttributes, range: all)
+        for span in NoteMarkdown.spans(storage.string) where NSMaxRange(span.range) <= storage.length {
+            switch span.kind {
+            case .heading(let level):
+                let size: CGFloat = level == 1 ? 22 : level == 2 ? 18 : 15.5
+                storage.addAttribute(.font, value: Self.font(size, .semibold), range: span.range)
+            case .marker:
+                storage.addAttribute(.foregroundColor, value: Theme.inkTertiary.ns, range: span.range)
+            case .bold:
+                storage.addAttribute(.font, value: Self.font(Self.bodySize, .semibold), range: span.range)
+            case .listMarker:
+                storage.addAttribute(.foregroundColor, value: Theme.inkTertiary.ns, range: span.range)
+            case .checkbox(let done):
+                storage.addAttributes([.font: Self.font(13, .semibold, mono: true),
+                                       .foregroundColor: done ? Theme.accentText.ns : Theme.inkSecondary.ns,
+                                       .cursor: NSCursor.pointingHand], range: span.range)
+            case .doneText:
+                storage.addAttributes([.foregroundColor: Theme.inkTertiary.ns,
+                                       .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: span.range)
+            case .table:
+                storage.addAttribute(.font, value: Self.font(12.5, mono: true), range: span.range)
+            }
+        }
+        storage.endEditing()
+        typingAttributes = baseAttributes
+    }
+
+    static func make() -> (scroll: NSScrollView, text: NoteTextView) {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let tv = NoteTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        tv.minSize = .zero
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.textContainerInset = NSSize(width: 14, height: 12)
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.drawsBackground = false
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.insertionPointColor = Theme.accent.ns
+        tv.typingAttributes = tv.baseAttributes
+        scroll.documentView = tv
+        return (scroll, tv)
+    }
+}
+
+/// Why Merlin's edit did not come back.
+struct NoteAIError: Error, Equatable { var message: String }

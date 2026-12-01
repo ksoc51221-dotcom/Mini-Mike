@@ -157,6 +157,15 @@ enum VoiceNote {
     /// The one-line hook for the routing code: nil when the words are not a make-a-note request, otherwise the line to say.
     static func live(_ spoken: String) async -> String? {
         guard let request = parse(spoken) else { return nil }
-        return await perform(request, generate: liveGenerate, store: LiveStore())
+        let line = await perform(request, generate: liveGenerate, store: LiveStore())
+        // Show the note it went to (without taking the keyboard).
+        if line != failureLine {
+            await MainActor.run {
+                let lib = Library.shared
+                let id = lib.sheets.first { $0.name.caseInsensitiveCompare(request.title) == .orderedSame }?.id ?? lib.findSheet(request.title).sheet?.id
+                if let id { NoteWindow.open(noteID: id, focus: false) }
+            }
+        }
+        return line
     }
 }

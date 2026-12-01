@@ -347,3 +347,44 @@ enum SheetTidy {
     /// The Undo bar was closed: that Tidy stays.
     static func forget(_ id: UUID) { lastTidy[id] = nil }
 }
+
+// MARK: - The note window (NoteWindow.swift)
+
+extension Library {
+    /// A new, empty note at once ("Untitled note", "Untitled note 2", …). It never asks for a name: its name follows the
+    /// first line you type (see `NoteTitle`).
+    @discardableResult
+    func createBlankNote() -> Note {
+        let name = NoteTitle.unique(NoteTitle.untitled, among: sheets.map(\.name))
+        let s = Note(kind: .sheet, title: name, sector: Sector.other, app: "", quote: "", question: name, body: "", name: name, markup: "")
+        writeSheet(s)
+        return sheet(s.id) ?? s
+    }
+
+    /// Stores the note window's text. While the name follows the first line, it takes the new first line (kept unique).
+    @discardableResult
+    func saveNoteText(_ id: UUID, _ markup: String) -> Note? {
+        guard var s = sheet(id) else { return nil }
+        var name = s.name
+        if NoteTitle.follows(name: s.name, saved: s.markup) {
+            let base = NoteTitle.fromFirstLine(markup)
+            if !NoteTitle.isVariant(s.name, of: base) {
+                name = NoteTitle.unique(base, among: sheets.filter { $0.id != id }.map(\.name))
+            }
+        }
+        guard s.markup != markup || s.name != name else { return s }
+        s.markup = markup
+        s.name = name
+        writeSheet(s)
+        return sheet(id)
+    }
+
+    /// An empty note you never named is deleted for good (it does not go to the Bin). True when it went.
+    @discardableResult
+    func discardIfEmpty(_ id: UUID) -> Bool {
+        guard let s = sheet(id), NoteTitle.shouldDiscard(markup: s.markup, name: s.name) else { return false }
+        delete(note: id)
+        deleteForever(id)
+        return true
+    }
+}

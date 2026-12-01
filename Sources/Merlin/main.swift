@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agents.stopAllNow()
         agent.stop(force: true)
         answerer.stop(force: true)
+        MainActor.assumeIsolated { NoteWindow.flush() } // the last typed words of an open note are saved
     }
 
     private let watcher = SelectionWatcher()
@@ -43,7 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                      confirm: { n, p, t, w in WhatsAppTools.liveConfirm(n, p, t, w, agent: name) }))
             }
         },
-        saveNote: AgentPool.liveSaveNote,
+        saveNote: { note, text in
+            // The note opens (behind, no focus) so Merlin sees where the agent's text went.
+            let line = AgentPool.liveSaveNote(note, text)
+            if let id = Library.shared.findSheet(note).sheet?.id { Task { @MainActor in NoteWindow.open(noteID: id, focus: false) } }
+            return line
+        },
         openNote: AgentPool.liveOpenNote,
         report: { line in
             let m = NSEvent.mouseLocation
@@ -190,7 +196,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingPicture = nil
             pendingSpoken = nil
             if pointAsk.isActive || pointCapturing { dropComingPicture = true }
+            // Notes open in their own window (NoteWindow): "new note" needs no name; "open note X" opens that note.
+            if case .newNote(let name) = route, name.trimmingCharacters(in: .whitespaces).isEmpty {
+                MainActor.assumeIsolated { NoteWindow.openNew() }
+                return
+            }
+            if case .openNote(let name) = route, let id = Library.shared.findSheet(name).sheet?.id {
+                MainActor.assumeIsolated { NoteWindow.open(noteID: id, focus: true) }
+                return
+            }
             if let line = commands.run(route) { voice.say(line) }
+            if case .newNote(let name) = route, let id = Library.shared.findSheet(name).sheet?.id {
+                MainActor.assumeIsolated { NoteWindow.open(noteID: id, focus: true) }
+            }
             return
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && VoiceNote.parse(text) != nil:
             // "Hey Merlin, make this a note of a list of SUVAT equations": Merlin writes the note (5 to 20 s).

@@ -1493,6 +1493,8 @@ struct SaveToNoteButton: View {
         open = false
         guard let sheet else { return }
         withAnimation(Motion.animation(Motion.small)) { saved = sheet.name }
+        // Show where it went, without taking the typing from this chat.
+        if library === Library.shared { NoteWindow.open(noteID: sheet.id, focus: false) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             withAnimation(Motion.animation(Motion.small)) { saved = nil }
         }
