@@ -199,6 +199,13 @@ extension FeatureTests {
         edge.model.tapNote(rows[0].id)
         edge.model.tapNewNote()
         check("edge notes: a sheet row opens that sheet; New note asks for a new one", opened == [rows[0].id] && made == 1)
+        let sectionBefore = edge.model.section
+        edge.model.tapNotesButton()
+        check("edge notes: one click on the Notes button makes a new note (no card opens)",
+              made == 2 && opened == [rows[0].id] && edge.model.section == sectionBefore)
+        var ran = false
+        EdgePanelController.onMain { ran = true }
+        check("edge notes: a click opens the note window at once (no wait on the main thread)", ran)
 
         dockChecks(check, store: store, workspace: workspace)
         windowedEdgePanelChecks(check)

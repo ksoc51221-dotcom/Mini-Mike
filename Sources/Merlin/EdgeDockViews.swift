@@ -907,7 +907,7 @@ private struct EdgeRingItem: View {
     private func tap() {
         switch item {
         case .chats: model.choose(.chats)
-        case .notes: model.choose(.notes)
+        case .notes: model.tapNotesButton() // a new note at once; hover shows the Notes card
         case .app(let a): model.tapApp(a)
         }
     }

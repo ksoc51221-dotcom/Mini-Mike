@@ -1004,6 +1004,9 @@ final class EdgePanelModel: ObservableObject {
     func tapDelete(_ id: ObjectIdentifier) { onDelete?(id) }
     func tapNote(_ id: UUID) { onOpenNote?(id) }
     func tapNewNote() { onNewNote?() }
+    /// The dock's Notes button: one click is a new note with the cursor in it (the dock hides). Hovering the button still
+    /// opens the Notes card, whose rows open an existing note.
+    func tapNotesButton() { tapNewNote() }
     /// An app on the ring: opens it, then the panel hides (like a chat row). Spotify's icon (a click, or Return on it in
     /// search) opens or closes the mini player instead and never opens or activates Spotify.
     func tapApp(_ app: DockApp) {
@@ -1645,8 +1648,13 @@ final class EdgePanelController {
     var onOpenChat: ((ObjectIdentifier) -> Void)?
     var onStar: ((ObjectIdentifier) -> Void)?
     var onDelete: ((ObjectIdentifier) -> Void)?
-    var openNote: (UUID) -> Void = { LibraryWindow.shared.show(sheet: $0) }
-    var newNote: () -> Void = { LibraryWindow.shared.showNewSheet() }
+    /// A note opens in its own chat-size window (`NoteWindow`), with the cursor in it.
+    var openNote: (UUID) -> Void = { id in EdgePanelController.onMain { NoteWindow.open(noteID: id, focus: true) } }
+    var newNote: () -> Void = { EdgePanelController.onMain { NoteWindow.openNew() } }
+    /// Runs at once on the main thread (a click), else on the next main-actor turn.
+    static func onMain(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread { MainActor.assumeIsolated { work() } } else { Task { @MainActor in work() } }
+    }
 
     init(apps: @autoclosure @escaping () -> DockAppStore = .shared, spotify: SpotifyService = .shared) {
         model = EdgePanelModel(apps: apps(), spotify: spotify)
