@@ -10,6 +10,9 @@ enum TeachScenes {
     static let maxScenes = 4
     static let maxFixes = 2
     static let concurrency = 3
+    /// The lesson call's effort. Measured 2026-12-01: at medium, Sonnet thinks ~10 s (about 1,000 tokens) before the first
+    /// word, which alone pushed the first picture past 20 s; the live test overrides it with VISUAL_STREAM_EFFORT.
+    nonisolated(unsafe) static var lessonEffort = "low"
 
     // MARK: - The reply
 
@@ -47,6 +50,112 @@ enum TeachScenes {
         scripts.enumerated().map { "# SCENE \($0.offset + 1): \($0.element.caption)\n\($0.element.code)" }.joined(separator: "\n\n")
     }
 
+    /// The scenes whose code block is complete in a reply that is still arriving (closing fence seen): the same headers,
+    /// order, captions and code as `parse` gives for the whole reply, so the result is always a prefix of the final parse.
+    /// A header whose body has no code is dropped (as `parse` does) only once the next header shows it ended. The
+    /// no-header fallback (one bare block) is left to the final parse.
+    static func completeScenes(_ partial: String) -> [Script] {
+        let header = try? NSRegularExpression(pattern: #"(?m)^[ \t]*#{2,4}[ \t]*SCENE[ \t]*(\d+)[ \t]*[:.\-–—]?[ \t]*(.*)$"#,
+                                              options: [.caseInsensitive])
+        let ns = partial as NSString
+        let matches = header?.matches(in: partial, range: NSRange(location: 0, length: ns.length)) ?? []
+        var scripts: [Script] = []
+        for (k, m) in matches.enumerated() {
+            let last = k + 1 == matches.count
+            let start = m.range.location + m.range.length
+            let end = last ? ns.length : matches[k + 1].range.location
+            let body = ns.substring(with: NSRange(location: start, length: end - start))
+            guard let code = TeachVisuals.extractPython(body) else {
+                if last { break } else { continue }
+            }
+            var caption = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+            caption = caption.trimmingCharacters(in: CharacterSet(charactersIn: "*_<>\"“” "))
+            scripts.append(Script(caption: caption, code: code))
+            if scripts.count == maxScenes { break }
+        }
+        return scripts
+    }
+
+    // MARK: - Scenes that repeat a picture
+
+    /// Calls that only point at what is already there: a scene that differs from another only by these repeats its picture.
+    private static let pointerCalls: Set<String> = ["highlight", "highlight_step", "Indicate", "Circumscribe", "Flash", "Wiggle",
+                                                    "ApplyWave", "FocusOn", "ShowPassingFlash"]
+    /// Calls that carry no content of their own (their inner calls are counted on their own).
+    private static let wrapperCalls: Set<String> = ["play", "add", "remove", "wait", "Create", "FadeIn", "FadeOut", "Write",
+                                                    "Transform", "ReplacementTransform", "AnimationGroup", "LaggedStart", "Succession",
+                                                    "VGroup", "Group", "range", "len", "list", "zip", "enumerate"]
+
+    /// What a scene shows, as tokens: each call with its arguments (whitespace and quote style removed) and each string it
+    /// shows. Title, caption, kit_setup, import, class and def lines are ignored, and so are calls that only highlight.
+    static func sceneTokens(_ code: String) -> Set<String> {
+        var tokens = Set<String>()
+        let skipLine = try? NSRegularExpression(pattern: #"\b(title|caption|kit_setup)\s*\(|^\s*(from|import|class|def)\b"#)
+        let call = try? NSRegularExpression(pattern: #"([A-Za-z_][A-Za-z0-9_]*)\s*\("#)
+        let string = try? NSRegularExpression(pattern: #""([^"\n]*)"|'([^'\n]*)'"#)
+        func norm(_ s: String) -> String {
+            s.replacingOccurrences(of: "\"", with: "'").components(separatedBy: .whitespacesAndNewlines).joined()
+        }
+        for line in code.components(separatedBy: .newlines) {
+            let ns = line as NSString
+            let all = NSRange(location: 0, length: ns.length)
+            if skipLine?.firstMatch(in: line, range: all) != nil { continue }
+            for m in call?.matches(in: line, range: all) ?? [] {
+                let name = ns.substring(with: m.range(at: 1))
+                if wrapperCalls.contains(name) || pointerCalls.contains(name) { continue }
+                // The arguments up to the matching parenthesis (or the end of the line).
+                var depth = 1, i = m.range.location + m.range.length
+                let open = i
+                while i < ns.length, depth > 0 {
+                    let c = ns.character(at: i)
+                    if c == 40 { depth += 1 } else if c == 41 { depth -= 1 }
+                    i += 1
+                }
+                let args = ns.substring(with: NSRange(location: open, length: max(0, i - open - (depth == 0 ? 1 : 0))))
+                // A pointer call nested in the arguments (highlight(x) inside a play) does not count either.
+                if pointerCalls.contains(where: { args.contains($0 + "(") }) { continue }
+                tokens.insert(name + "(" + norm(args) + ")")
+            }
+            for m in string?.matches(in: line, range: all) ?? [] {
+                let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+                let text = norm(ns.substring(with: r))
+                if !text.isEmpty { tokens.insert("s:" + text) }
+            }
+        }
+        return tokens
+    }
+
+    /// Jaccard similarity of two scenes' tokens (1 = the same picture).
+    static func similarity(_ a: String, _ b: String) -> Double {
+        let x = sceneTokens(a), y = sceneTokens(b)
+        let union = x.union(y).count
+        return union == 0 ? 1 : Double(x.intersection(y).count) / Double(union)
+    }
+
+    /// Scenes this alike repeat a picture (only a highlight moved, the same labels).
+    static let repeatThreshold = 0.8
+
+    /// Decides one new scene against the scenes kept before it (in stream order): the index of the kept scene it repeats,
+    /// or nil to keep it. It is dropped only when at least 2 scenes would still be left (`keptBefore` plus the planned
+    /// scenes after it); otherwise it is kept (and the caller logs it).
+    static func repeats(_ code: String, kept: [String], plannedAfter: Int) -> (index: Int, similarity: Double, drop: Bool)? {
+        for (j, earlier) in kept.enumerated() {
+            let sim = similarity(code, earlier)
+            if sim >= repeatThreshold { return (j, sim, kept.count + plannedAfter >= 2) }
+        }
+        return nil
+    }
+
+    /// The same rule over a finished list (the tests): the scenes kept, in order.
+    static func dropRepeats(_ scripts: [Script]) -> [Script] {
+        var kept: [Script] = []
+        for (i, s) in scripts.enumerated() {
+            if let r = repeats(s.code, kept: kept.map(\.code), plannedAfter: scripts.count - i - 1), r.drop { continue }
+            kept.append(s)
+        }
+        return kept
+    }
+
     // MARK: - Progress (what the UI shows)
 
     enum SceneState: Equatable { case waiting, rendering, fixing, ready, skipped }
@@ -59,7 +168,10 @@ enum TeachScenes {
 
     struct Progress: Equatable {
         var total: Int
+        /// The model is still writing (the stream is open).
         var writing = false
+        /// Scenes the model has finished writing so far.
+        var written = 0
         var joining = false
         var states: [SceneState] = []
         /// The ready scenes that can play now, in order: scene k is here only once every earlier scene is ready or skipped.
@@ -73,13 +185,15 @@ enum TeachScenes {
         var expected: Int { states.isEmpty ? total : states.filter { $0 != .skipped }.count }
 
         var text: String {
-            if writing { return "Writing \(total) scenes…" }
             if joining { return "Joining \(clips.count) scenes…" }
             if let i = states.firstIndex(of: .fixing) { return "Fixing scene \(i + 1)…" }
+            let of = max(total, states.count)
             // "Ready" counts the scenes that can play now (the ordered prefix), not one that waits for an earlier scene.
             if clips.isEmpty {
+                if let i = states.firstIndex(of: .rendering) { return "Rendering scene \(i + 1) of \(of)…" }
+                if writing { return "Writing scene \(min(written + 1, of)) of \(of)…" }
                 let next = (states.firstIndex(where: { $0 != .skipped }) ?? 0) + 1
-                return "Rendering scene \(next) of \(states.count)…"
+                return "Rendering scene \(next) of \(of)…"
             }
             let more = max(expected - clips.count, 0)
             let ready = clips.count == 1 ? "Scene \(clips[0].scene) ready" : "\(clips.count) scenes ready"
@@ -92,38 +206,36 @@ enum TeachScenes {
 
     // MARK: - The job
 
-    /// Writes all scenes in one call, then hands them to a `Lesson`. Called on the main queue from `TeachVisuals.make`.
+    /// Writes the scenes in one STREAMED call and hands each one to a `Lesson` as soon as its code block closes, so scene 1
+    /// renders while Claude still writes the rest. Called on the main queue from `TeachVisuals.make`.
     static func makeLesson(input: TeachVisuals.Input, plan: VisualPlan, prompt: String, system: String, manim: String,
                            folder: URL, handle: TeachVisuals.CancelHandle, stage: @escaping (TeachVisuals.Stage) -> Void,
                            finish: @escaping (Result<String, TeachVisuals.Failure>) -> Void) {
         let count = min(max(plan.scenes, 2), maxScenes)
-        stage(.scenes(Progress(total: count, writing: true)))
-        TeachVisuals.claudeRun(prompt + "\n\n" + TeachBriefs.lessonSection(scenes: count), system, .video) { result in
-            guard !handle.isCancelled else { return finish(.failure(.cancelled)) }
-            let reply: ClaudeOneShot.Reply
-            switch result {
-            case .failure(let f): return finish(.failure(.model(f.errorDescription ?? "Claude failed.")))
-            case .success(let r): reply = r
-            }
-            let scripts = parse(reply.text)
-            guard !scripts.isEmpty else { return finish(.failure(.badReply("The scenes came back without code. Try again."))) }
-            let n: Int
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                n = TeachVisuals.nextNumber(in: folder)   // main queue: no other job takes the same number
-                try Data(record(scripts).utf8).write(to: folder.appendingPathComponent("\(n).py"), options: .atomic)
-            } catch {
-                return finish(.failure(.badReply("Couldn't save the scenes: \(error.localizedDescription)")))
-            }
-            trace?("model wrote \(scripts.count) scene(s) as \(n).py")
-            let lesson = Lesson(number: n, folder: folder, manim: manim, system: system, fixPrompt: prompt, scripts: scripts,
-                                handle: handle, stage: stage, finish: finish)
-            lesson.start()
+        // The number is taken now (main queue) and held by `<n>.py`, so a second job cannot take it while this one streams.
+        let n: Int
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            n = TeachVisuals.nextNumber(in: folder)
+            try Data("# writing\n".utf8).write(to: folder.appendingPathComponent("\(n).py"), options: .atomic)
+        } catch {
+            return finish(.failure(.badReply("Couldn't save the scenes: \(error.localizedDescription)")))
         }
+        let lesson = Lesson(number: n, folder: folder, manim: manim, system: system, fixPrompt: prompt, planned: count,
+                            handle: handle, stage: stage, finish: finish)
+        lesson.begin()
+        trace?("model call start")
+        var firstText = true
+        TeachVisuals.claudeStream(prompt + "\n\n" + TeachBriefs.lessonSection(scenes: count), system, .video, handle, { text in
+            if firstText, !text.isEmpty { firstText = false; trace?("first text") }
+            lesson.receive(text)
+        }, { result in
+            lesson.streamEnded(result)
+        })
     }
 
-    /// One video's scenes, from first render to the joined file. All state lives on the main queue; only the blocking
-    /// renders (and the join) run elsewhere. It keeps itself alive until it finishes.
+    /// One video's scenes, from the first block in the stream to the joined file. All state lives on the main queue; only
+    /// the blocking renders (and the join) run elsewhere. It keeps itself alive until it finishes.
     final class Lesson {
         let number: Int
         let folder: URL
@@ -131,14 +243,16 @@ enum TeachScenes {
         let manim: String
         let system: String
         let fixPrompt: String
-        var scripts: [Script]
+        let planned: Int
+        private(set) var scripts: [Script] = []
         let handle: TeachVisuals.CancelHandle
         let stage: (TeachVisuals.Stage) -> Void
         let finish: (Result<String, TeachVisuals.Failure>) -> Void
         private(set) var progress: Progress
-        private var fixed: [Bool]
+        private var fixed: [Bool] = []
         private var fixesUsed = 0
         private var busy = 0           // renders and fix calls still out
+        private var streaming = true
         private var lastError = ""
         private var done = false
         private var keepAlive: Lesson?
@@ -146,7 +260,7 @@ enum TeachScenes {
         /// One shared limit for every lesson: at most 3 Manim processes at a time.
         static let slots = DispatchSemaphore(value: TeachScenes.concurrency)
 
-        init(number: Int, folder: URL, manim: String, system: String, fixPrompt: String, scripts: [Script],
+        init(number: Int, folder: URL, manim: String, system: String, fixPrompt: String, planned: Int,
              handle: TeachVisuals.CancelHandle, stage: @escaping (TeachVisuals.Stage) -> Void,
              finish: @escaping (Result<String, TeachVisuals.Failure>) -> Void) {
             self.number = number
@@ -155,24 +269,98 @@ enum TeachScenes {
             self.manim = manim
             self.system = system
             self.fixPrompt = fixPrompt
-            self.scripts = scripts
+            self.planned = planned
             self.handle = handle
             self.stage = stage
             self.finish = finish
-            progress = Progress(total: scripts.count, states: Array(repeating: .waiting, count: scripts.count),
+            // Every planned scene waits from the start, so the player knows more are coming while scene 1 plays.
+            progress = Progress(total: planned, writing: true, states: Array(repeating: .waiting, count: planned),
                                 finalURL: folder.appendingPathComponent("\(number).mp4"))
-            fixed = Array(repeating: false, count: scripts.count)
+        }
+
+        func begin() {
+            keepAlive = self
+            publish()
+        }
+
+        /// The reply so far: every scene whose block just closed is checked and starts rendering now.
+        func receive(_ text: String) {
+            guard streaming, !done else { return }
+            let ready = TeachScenes.completeScenes(text)
+            guard ready.count > scripts.count else { return }
+            for script in ready[scripts.count...] { accept(script) }
+        }
+
+        /// The stream ended: reconcile with the final parse (scenes not yet started start now), drop the planned scenes
+        /// the model never wrote, save the record, and settle.
+        func streamEnded(_ result: Result<ClaudeOneShot.Reply, ClaudeOneShot.Failure>) {
+            guard streaming else { return }
+            streaming = false
+            progress.writing = false
+            if !handle.isCancelled {
+                switch result {
+                case .success(let reply):
+                    let all = TeachScenes.parse(reply.text)
+                    trace?("stream end: \(all.count) scene(s) in the reply")
+                    if all.count > scripts.count { for script in all[scripts.count...] { accept(script) } }
+                case .failure(let f):
+                    lastError = f.errorDescription ?? "Claude failed."
+                    trace?("stream failed after \(scripts.count) scene(s): \(lastError)")
+                }
+            }
+            // Planned scenes that were never written leave the plan (they are not "skipped": nothing was made).
+            if progress.states.count > scripts.count { progress.states.removeLast(progress.states.count - scripts.count) }
+            progress.total = scripts.count
+            progress.written = scripts.count
+            if !scripts.isEmpty, !handle.isCancelled {
+                try? Data(record(scripts).utf8).write(to: folder.appendingPathComponent("\(number).py"), options: .atomic)
+                trace?("model wrote \(scripts.count) scene(s) as \(number).py")
+            }
+            if scripts.isEmpty, !handle.isCancelled {
+                done = true
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(number).py"))
+                try? FileManager.default.removeItem(at: dir)
+                let failure: TeachVisuals.Failure
+                if case .failure(let f) = result { failure = .model(f.errorDescription ?? "Claude failed.") }
+                else { failure = .badReply("The scenes came back without code. Try again.") }
+                finish(.failure(failure))
+                keepAlive = nil
+                return
+            }
+            refreshClips()
+            publish()
+            settle()
+        }
+
+        /// A new scene from the stream: a repeat of an earlier picture is dropped (when 2 scenes still remain), else rendered.
+        private func accept(_ script: Script) {
+            guard scripts.count < TeachScenes.maxScenes else { return }
+            let i = scripts.count
+            scripts.append(script)
+            fixed.append(false)
+            if i >= progress.states.count { progress.states.append(.waiting) }
+            progress.total = max(progress.total, progress.states.count)
+            progress.written = scripts.count
+            trace?("scene \(i + 1) block complete")
+            let keptBefore = scripts.indices.filter { $0 < i && progress.states[$0] != .skipped }
+            if let r = TeachScenes.repeats(script.code, kept: keptBefore.map { scripts[$0].code },
+                                           plannedAfter: max(planned - i - 1, 0)) {
+                let other = keptBefore[r.index] + 1
+                let how = String(format: "%.2f", r.similarity)
+                if r.drop {
+                    trace?("scene \(i + 1) dropped: repeats scene \(other) (similarity \(how))")
+                    progress.states[i] = .skipped
+                    refreshClips()
+                    publish()
+                    return
+                }
+                trace?("scene \(i + 1) repeats scene \(other) (similarity \(how)) but is kept: too few scenes left")
+            }
+            attempt(i)
         }
 
         /// The folder of scene i (0-based): its own job folder, so media/ and .cache/ are its own.
         func sceneFolder(_ i: Int) -> URL { dir.appendingPathComponent("\(i + 1)", isDirectory: true) }
-
-        func start() {
-            keepAlive = self
-            publish()
-            for i in scripts.indices { attempt(i) }
-            settle()
-        }
 
         private func publish() { if !handle.isCancelled { stage(.scenes(progress)) } }
 
@@ -233,7 +421,7 @@ enum TeachScenes {
             publish()
             trace?("scene \(i + 1) repair call (\(fixesUsed) of \(TeachScenes.maxFixes))")
             busy += 1
-            let prompt = fixPrompt + "\n\n" + TeachBriefs.sceneFixContext(scene: i + 1, of: scripts.count, caption: scripts[i].caption)
+            let prompt = fixPrompt + "\n\n" + TeachBriefs.sceneFixContext(scene: i + 1, of: max(planned, scripts.count), caption: scripts[i].caption)
                 + "\n\nYour scene:\n```python\n\(scripts[i].code)\n```\n\n" + TeachBriefs.fixRequest + "\n```\n\(problem)\n```"
             TeachVisuals.claudeRun(prompt, system, .video) { result in
                 self.busy -= 1
@@ -266,7 +454,7 @@ enum TeachScenes {
 
         /// When nothing is out any more: join, fail, or clean up after Cancel.
         private func settle() {
-            guard !done, busy == 0, progress.pending == 0 else { return }
+            guard !done, !streaming, busy == 0, progress.pending == 0 else { return }
             done = true
             let fm = FileManager.default
             let end: (Result<String, TeachVisuals.Failure>) -> Void = { r in self.finish(r); self.keepAlive = nil }
@@ -379,6 +567,16 @@ enum TeachScenes {
         }
     }
 
+    /// Where the scene player is in the joined video: the scenes before the current one in full (their real durations,
+    /// so replaying a scene never counts it twice), plus the time in the current one (clamped to its length once known;
+    /// a scene held on its last frame is at its end, which is where the next scene starts).
+    static func handoffSeconds(durations: [Double], current: Int, time: Double) -> Double {
+        let before = durations.prefix(current).reduce(0, +)
+        let t = time.isFinite ? max(time, 0) : 0
+        let here = current < durations.count && durations[current] > 0 ? min(t, durations[current]) : t
+        return before + here
+    }
+
     /// Where the scene player was, so the joined video can go on from the same moment when it replaces the player.
     enum Handoff {
         private static let lock = NSLock()
@@ -389,10 +587,11 @@ enum TeachScenes {
             positions[file.standardizedFileURL.path] = (seconds, playing, Date())
         }
 
-        /// The position recorded in the last 3 s, once.
+        /// The position recorded in the last 15 s, once (the player records on every progress update and when it goes,
+        /// not only while it plays, so a long hold on "Next scene…" still hands over the right moment).
         static func take(_ file: URL) -> (seconds: Double, playing: Bool)? {
             lock.lock(); defer { lock.unlock() }
-            guard let p = positions.removeValue(forKey: file.standardizedFileURL.path), Date().timeIntervalSince(p.at) < 3 else { return nil }
+            guard let p = positions.removeValue(forKey: file.standardizedFileURL.path), Date().timeIntervalSince(p.at) < 15 else { return nil }
             return (p.seconds, p.playing)
         }
     }

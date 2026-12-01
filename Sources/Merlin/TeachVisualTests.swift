@@ -542,6 +542,16 @@ extension FeatureTests {
             do { try TeachKit.fileData.write(to: URL(fileURLWithPath: dump).appendingPathComponent(TeachKit.fileName)); print("ok   wrote \(dump)/\(TeachKit.fileName)"); exit(0) }
             catch { print("FAIL \(error)"); exit(1) }
         }
+        // No model: VISUAL_SIMILARITY=a.py,b.py,… prints the repeat check's similarity of every pair of scene files.
+        if let list = env["VISUAL_SIMILARITY"] {
+            let files = list.split(separator: ",").map(String.init)
+            let codes = files.map { (try? String(contentsOfFile: $0, encoding: .utf8)) ?? "" }
+            for i in codes.indices { for j in codes.indices where j > i {
+                print(String(format: "     similarity %@ vs %@: %.2f (threshold %.2f)", files[i], files[j],
+                             TeachScenes.similarity(codes[i], codes[j]), TeachScenes.repeatThreshold))
+            } }
+            exit(0)
+        }
         if let kitRender = env["VISUAL_KITRENDER"] { kitRenderTest(directory: directory, source: kitRender) }
         let dir = URL(fileURLWithPath: directory, isDirectory: true)
         let chat = UUID()
@@ -557,6 +567,7 @@ extension FeatureTests {
         }
         // Print what each model call cost. The real runner still logs it to Merlin's usage.jsonl (UsageLog.url is not swapped here).
         let realRun = TeachVisuals.claudeRun
+        let realStream = TeachVisuals.claudeStream   // before claudeRun is swapped (that resets the stream to a fake)
         TeachVisuals.claudeRun = { prompt, system, kind, done in
             guard calls < maxCalls else { print("     REFUSED: model-call cap (\(maxCalls)) reached"); return done(.failure(.failed("call cap reached"))) }
             calls += 1
@@ -564,6 +575,43 @@ extension FeatureTests {
                 if case .success(let r) = result { logUsage(kind.why, r.usage) }
                 done(result)
             }
+        }
+        // The lesson's streamed call: the same cap; its raw stream-json lines go to VISUAL_STREAM_LOG with their times
+        // (seconds since the call started), so a later run can replay them with no model (VISUAL_STREAM_FILE).
+        if let effort = env["VISUAL_STREAM_EFFORT"] { TeachScenes.lessonEffort = effort }
+        let streamLog = env["VISUAL_STREAM_LOG"].map { URL(fileURLWithPath: $0) }
+        final class LineLog: @unchecked Sendable { let lock = NSLock(); var text = ""; var start = Date() }
+        let lineLog = LineLog()
+        TeachVisuals.claudeStream = { prompt, system, kind, handle, onText, done in
+            guard calls < maxCalls else { print("     REFUSED: model-call cap (\(maxCalls)) reached"); return done(.failure(.failed("call cap reached"))) }
+            calls += 1
+            lineLog.lock.lock(); lineLog.start = Date(); lineLog.text = ""; lineLog.lock.unlock()
+            ClaudeOneShot.streamTap = { line in
+                lineLog.lock.lock(); lineLog.text += String(format: "%.3f", Date().timeIntervalSince(lineLog.start)) + "\t" + line + "\n"; lineLog.lock.unlock()
+            }
+            realStream(prompt, system, kind, handle, onText) { result in
+                ClaudeOneShot.streamTap = nil
+                if let streamLog { lineLog.lock.lock(); try? lineLog.text.write(to: streamLog, atomically: true, encoding: .utf8); lineLog.lock.unlock() }
+                if case .success(let r) = result { logUsage(kind.why + " (streamed)", r.usage) }
+                done(result)
+            }
+        }
+        // No model: VISUAL_STREAM_FILE=<a VISUAL_STREAM_LOG file> replays a recorded stream at its recorded times.
+        if let replay = env["VISUAL_STREAM_FILE"], let recorded = try? String(contentsOfFile: replay, encoding: .utf8) {
+            let timed: [(Double, String)] = recorded.split(separator: "\n").compactMap { row in
+                let parts = row.split(separator: "\t", maxSplits: 1)
+                guard parts.count == 2, let t = Double(parts[0]) else { return nil }
+                return (t, String(parts[1]))
+            }
+            TeachVisuals.claudeStream = { _, _, _, _, onText, done in
+                calls += 1
+                var reader = ClaudeOneShot.StreamReader()
+                for (t, line) in timed {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + t) { if reader.feed(Data((line + "\n").utf8)) { onText(reader.text) } }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + (timed.last?.0 ?? 0) + 0.05) { done(reader.reply()) }
+            }
+            print("     replaying \(timed.count) recorded stream line(s) from \(replay), no model")
         }
         let realClassify = TeachPlanner.classify
         TeachPlanner.classify = { prompt, system, done in

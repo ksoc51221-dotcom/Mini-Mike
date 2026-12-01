@@ -572,6 +572,11 @@ enum TeachPlanner {
         pattern: #"\b(then|next|after(wards)?|finally|as a result|therefore|so the|leads? to|causes?|shifts?|ris(e|es|ing)|fall(s|ing)?|increases?|decreases?|changes?|becomes?|reaches|until|step \d|first(ly)?|second(ly)?)\b"#,
         options: [.caseInsensitive])
 
+    /// A step with an input and an output, or one the answer calls the key one: worth a zoom in a cycle video.
+    private static let zoomStepRegex = try? NSRegularExpression(
+        pattern: #"\b(key|main|crucial|most important|critical|copied|copies|duplicated|splits?|split into|turns? .{1,40} into|converts?|produces?|releases?|absorbs?|takes? in|gives? off|pulled apart|divides?)\b"#,
+        options: [.caseInsensitive])
+
     /// How many scenes a video gets. A still, "Steps", a one-picture form or a short single idea: 1 (fast, as before).
     /// A change or a chain of ideas: 2 (set-up, change), 3 (set-up, change, result) or 4 (with a recap) by how many
     /// change words and sentences the answer has.
@@ -586,6 +591,9 @@ enum TeachPlanner {
         let markers = (chainRegex?.numberOfMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) ?? 0)
             + (chainForm.contains(form) ? 2 : 0)
         guard words >= 40, sentences >= 2, markers >= 2 else { return 1 }
+        // A cycle is one picture (the ring) unless the answer names a step worth a zoom (what goes in and comes out of it):
+        // then 2 scenes, the ring and the zoom. Never more: a third scene would only repeat the ring.
+        if form == .cycle { return has(zoomStepRegex, text) ? 2 : 1 }
         if markers >= 7, sentences >= 5, words >= 60 { return 4 }
         if markers >= 4, sentences >= 3 { return 3 }
         return 2

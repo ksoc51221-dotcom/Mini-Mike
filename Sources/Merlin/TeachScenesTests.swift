@@ -14,9 +14,15 @@ extension FeatureTests {
         let scene = TeachVisuals.fencedBlock(TeachBriefs.manim(latex: false), language: "python") ?? ""
 
         // MARK: Parser
+        /// The brief's example with every string made scene-specific, so the scenes differ (the repeat check keeps them).
+        func variant(_ i: Int) -> String {
+            guard let re = try? NSRegularExpression(pattern: #""([^"\n]*)""#) else { return scene }
+            return re.stringByReplacingMatches(in: scene, range: NSRange(location: 0, length: (scene as NSString).length),
+                                               withTemplate: "\"$1 v\(i)\"")
+        }
         func reply(_ n: Int, prose: Bool = false) -> String {
             (1...n).map { i in
-                (prose ? "Here is scene \(i), it shows a thing.\n\n" : "") + "### SCENE \(i): Caption \(i)\n```python\n# s\(i)\n\(scene)\n```"
+                (prose ? "Here is scene \(i), it shows a thing.\n\n" : "") + "### SCENE \(i): Caption \(i)\n```python\n# s\(i)\n\(variant(i))\n```"
             }.joined(separator: "\n\n") + (prose ? "\n\nHope this helps!" : "")
         }
         let p1 = TeachScenes.parse(reply(1)), p3 = TeachScenes.parse(reply(3)), p4 = TeachScenes.parse(reply(4, prose: true))
@@ -61,9 +67,11 @@ extension FeatureTests {
 
         // MARK: Brief and progress text
         let lesson3 = TeachBriefs.lessonSection(scenes: 3)
-        check("scenes brief: the format, 7–12 s, 25–45 lines, scenes stand alone, continuity, overrides one block",
+        check("scenes brief: the format, scene 1 first and short, 7–12 s, scenes stand alone, a different view each, overrides one block",
               lesson3.contains("### SCENE 3: <caption>") && !lesson3.contains("SCENE 4") && lesson3.contains("7–12 seconds")
-              && lesson3.contains("25–45 lines") && lesson3.contains("share no objects") && lesson3.contains("where scene N−1 ended")
+              && lesson3.contains("25–45 lines") && lesson3.contains("share no objects") && lesson3.contains("Write scene 1 FIRST")
+              && lesson3.contains("7–9 seconds") && lesson3.contains("25–35 lines") && lesson3.contains("DIFFERENT view")
+              && lesson3.contains("a zoom on the key") && lesson3.contains("only a highlight") && !lesson3.contains("where scene N−1 ended")
               && lesson3.contains("replaces the brief's \"exactly one fenced block\"") && TeachBriefs.lessonSection(scenes: 4).contains("recap"))
         var pr = TeachScenes.Progress(total: 3, writing: true)
         let t1 = pr.text
@@ -75,7 +83,7 @@ extension FeatureTests {
         pr.clips = [TeachScenes.Clip(scene: 1, url: dir, caption: "")]
         let t4 = pr.text
         check("scenes stage text: writing, rendering, fixing, ready (\(t1) | \(t2) | \(t3) | \(t4))",
-              t1 == "Writing 3 scenes…" && t2 == "Rendering scene 1 of 3…" && t3 == "Fixing scene 2…" && t4 == "Scene 1 ready, 2 more…")
+              t1 == "Writing scene 1 of 3…" && t2 == "Rendering scene 1 of 3…" && t3 == "Fixing scene 2…" && t4 == "Scene 1 ready, 2 more…")
 
         // MARK: Tiny real clips (AVAssetWriter, no Manim)
         let clipA = dir.appendingPathComponent("a.mp4"), clipB = dir.appendingPathComponent("b.mp4")
@@ -180,7 +188,7 @@ extension FeatureTests {
               folders.count == 3 && Set(okLog.requests.map(\.number)) == [1, 2, 3] && okLog.maxRunning >= 2
               && okLog.requests.allSatisfy { $0.folder.path.contains("/2-scenes/\($0.number)") })
         check("scenes job: stages say Writing, Rendering, Scene ready, Joining",
-              ok.stages.first?.text == "Writing 3 scenes…" && ok.stages.contains { $0.text == "Rendering scene 1 of 3…" }
+              ok.stages.first?.text == "Writing scene 1 of 3…" && ok.stages.contains { $0.text == "Rendering scene 1 of 3…" }
               && ok.stages.contains { $0.text == "2 scenes ready, 1 more…" } && ok.stages.contains { $0.text == "Joining 3 scenes…" })
 
         // 2. At most 3 renders at a time.
@@ -277,6 +285,236 @@ extension FeatureTests {
         let taken = TeachScenes.Handoff.take(handoffURL)
         check("scenes player: the joined video goes on from where the scenes were, once",
               taken?.seconds == 12.5 && taken?.playing == true && TeachScenes.Handoff.take(handoffURL) == nil)
+        check("scenes player: hand-over position counts each earlier scene once, holds at the end of the current one",
+              TeachScenes.handoffSeconds(durations: [8, 9], current: 1, time: 3) == 11
+              && TeachScenes.handoffSeconds(durations: [8], current: 0, time: 8.2) == 8      // held on the last frame
+              && TeachScenes.handoffSeconds(durations: [8], current: 0, time: 2) == 2        // scene 1 replayed while waiting
+              && TeachScenes.handoffSeconds(durations: [], current: 0, time: 4) == 4)
+
+        // MARK: Stream reader (stream-json lines, any chunks)
+        let lines = [
+            ####"{"type":"system","subtype":"init","model":"claude-sonnet"}"####,
+            ####"{"type":"stream_event","event":{"type":"message_start","message":{}}}"####,
+            // Real shapes from a recorded Sonnet stream at medium effort: thinking comes first and adds no text.
+            ####"{"type":"system","subtype":"status","status":"requesting","session_id":"x"}"####,
+            ####"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}"####,
+            ####"{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"estimated_tokens_delta":50}"####,
+            ####"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":50}}}"####,
+            ####"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"### SCENE 1: Ré"}}}"####,
+            "this is not json",
+            ####"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sumé\n```python\nx = 1\n```\n"}}}"####,
+            ####"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}}"####,
+            ####"{"type":"assistant","message":{"content":[{"type":"text","text":"ignored here"}]}}"####,
+            ####"{"type":"result","subtype":"success","is_error":false,"result":"### SCENE 1: Résumé\n```python\nx = 1\n```\n","usage":{"input_tokens":12,"cache_read_input_tokens":3000,"output_tokens":40},"total_cost_usd":0.0123,"duration_api_ms":4200}"####,
+        ]
+        let bytes = Data(lines.joined(separator: "\n").utf8)   // no newline after the last line
+        var sr = ClaudeOneShot.StreamReader()
+        var grewCount = 0
+        // Chunks of 7 bytes: lines and the two-byte "é" are split across reads.
+        var at = 0
+        while at < bytes.count { if sr.feed(bytes.subdata(in: at..<min(at + 7, bytes.count))) { grewCount += 1 }; at += 7 }
+        let beforeFinish = sr.resultLine == nil
+        _ = sr.finish()
+        let streamed = sr.reply()
+        if case .success(let r) = streamed {
+            check("stream reader: deltas joined across split reads (UTF-8 intact), garbage and other events ignored, result line → Reply",
+                  sr.text == "### SCENE 1: Résumé\n```python\nx = 1\n```\n" && grewCount == 2 && sr.deltas == 2 && beforeFinish
+                  && r.text == sr.text && r.usage.outputTokens == 40 && r.usage.cacheReadTokens == 3000 && abs(r.usage.costUSD - 0.0123) < 1e-9)
+        } else { check("stream reader: result line → Reply", false) }
+        var cut = ClaudeOneShot.StreamReader()
+        _ = cut.feed(Data((lines.first { $0.contains("1: Ré\"") }! + "\n").utf8))
+        var errLine = ClaudeOneShot.StreamReader()
+        _ = errLine.feed(Data(#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}"#.utf8 + [0x0A]))
+        if case .failure = cut.reply(), case .failure(.failed(let m)) = errLine.reply() {
+            check("stream reader: no result line or an error result = failure (\(m))", m == "boom" && cut.text == "### SCENE 1: Ré")
+        } else { check("stream reader: no result line or an error result = failure", false) }
+        let sArgs = ClaudeOneShot.streamingArguments(system: "S", model: .sonnet, effort: "medium")
+        let jArgs = ClaudeOneShot.launchArguments(system: "S", model: .sonnet, effort: "medium")
+        check("stream args: stream-json, verbose, partial messages, still no tools/settings; the one-shot keeps json",
+              sArgs.contains("stream-json") && sArgs.contains("--verbose") && sArgs.contains("--include-partial-messages")
+              && sArgs.contains("--strict-mcp-config") && sArgs.contains("--no-session-persistence") && sArgs.first == "-p"
+              && jArgs[jArgs.firstIndex(of: "--output-format")! + 1] == "json" && !jArgs.contains("--verbose"))
+
+        // MARK: Incremental scene parser
+        var prefixOK = true, halfBlock = false, everSeen = 0
+        for full in [reply(3), reply(4, prose: true), missing] {
+            let final = TeachScenes.parse(full)
+            var last = 0
+            for k in stride(from: 0, through: full.count, by: 3) {
+                let part = TeachScenes.completeScenes(String(full.prefix(k)))
+                if Array(final.prefix(part.count)) != part { prefixOK = false }
+                if part.count < last { prefixOK = false }   // never takes a scene back
+                last = part.count
+                everSeen = max(everSeen, part.count)
+            }
+            if TeachScenes.completeScenes(full) != final { prefixOK = false }
+        }
+        // A block cut before its closing fence is never returned.
+        let open3 = reply(3).components(separatedBy: "### SCENE 3").first! + "### SCENE 3: Caption 3\n```python\nfrom manim import *\n"
+        halfBlock = TeachScenes.completeScenes(open3).count != 2 || TeachScenes.completeScenes(open3 + "``").count != 2
+        check("scenes incremental: every prefix gives a prefix of the final parse, never a half block, the same at the end",
+              prefixOK && !halfBlock && everSeen == 4)
+
+        // MARK: Repeated pictures
+        let ring = """
+        from manim import *
+        from merlin_kit import *
+        class TeachScene(Scene):
+            def construct(self):
+                kit_setup(self)
+                self.add(title("The cell cycle"))
+                c = cycle(["G1", "S", "G2", "Mitosis"], colors=[K_BLUE, K_GREEN, K_ORANGE, K_RED])
+                for a in reveal_cycle(c):
+                    self.play(a)
+                self.play(highlight_step(c, 1))
+                label_arrow(c, "DNA copied", side="right")
+                cap = caption("S: the DNA is copied")
+                self.wait(1)
+        """
+        let ringAgain = ring.replacingOccurrences(of: "highlight_step(c, 1)", with: "highlight_step(c, 3)")
+            .replacingOccurrences(of: "self.add(title(\"The cell cycle\"))", with: "self.add(title('The cycle again'))")
+        let forcesScene = """
+        from manim import *
+        from merlin_kit import *
+        class TeachScene(Scene):
+            def construct(self):
+                kit_setup(self)
+                fd = force_diagram("Block", [("Push", 0, 30, K_BLUE), ("Friction", 180, 10, K_RED)])
+                self.play(FadeIn(fd))
+                self.play(resultant(fd, unit="N"))
+                self.wait(1)
+        """
+        let graphScene = """
+        from manim import *
+        from merlin_kit import *
+        class TeachScene(Scene):
+            def construct(self):
+                kit_setup(self)
+                ax = axes((0, 3, 1), (0, 12, 2), "Time (s)", "Velocity (m/s)")
+                v = ax.plot(lambda t: 5 * t, K_GREEN, "v = 5t")
+                self.play(Create(ax), Create(v.line))
+                self.play(FadeIn(ax.point(2, 10, "10 m/s at 2 s")))
+                self.wait(1)
+        """
+        // A likelier real repeat: the highlight moves AND the arrow's label changes with it.
+        let ringMoved = ringAgain.replacingOccurrences(of: "\"DNA copied\"", with: "\"Chromosomes pulled apart\"")
+        let simMoved = TeachScenes.similarity(ring, ringMoved)
+        // Known limit (reported): this scores about 0.64, under the 0.8 threshold, so it is KEPT; a real lesson's distinct
+        // scenes scored 0.37–0.53, so a lower threshold would have little margin. The brief is the main guard.
+        check("scenes repeat: highlight moved and its arrow relabelled scores \(String(format: "%.2f", simMoved)) (known: under the threshold, kept)",
+              simMoved > 0.5 && simMoved < TeachScenes.repeatThreshold)
+        let simRing = TeachScenes.similarity(ring, ringAgain), simForces = TeachScenes.similarity(forcesScene, graphScene)
+        let s3 = [TeachScenes.Script(caption: "ring", code: ring), .init(caption: "again", code: ringAgain), .init(caption: "v-t", code: graphScene)]
+        let s2 = [TeachScenes.Script(caption: "ring", code: ring), .init(caption: "again", code: ringAgain)]
+        check("scenes repeat: the same ring with only the highlight moved is rejected (\(String(format: "%.2f", simRing))), forces vs graph kept (\(String(format: "%.2f", simForces)))",
+              simRing >= TeachScenes.repeatThreshold && simForces < 0.2
+              && TeachScenes.dropRepeats(s3).map(\.caption) == ["ring", "v-t"]
+              && TeachScenes.dropRepeats(s2).map(\.caption) == ["ring", "again"]       // a plan of 2 keeps both
+              && TeachScenes.dropRepeats([.init(caption: "f", code: forcesScene), .init(caption: "g", code: graphScene)]).count == 2)
+        let plainCycle = "The water cycle goes round and round. Water evaporates from the sea and rises as vapour, then it cools into clouds. "
+            + "Then rain falls back to the ground and flows to the sea, and after that the cycle starts again in the same way."
+        check("scenes count: a cycle gets 2 only when a step is worth a zoom (cell: \(count(.cycle, cell)), plain ring: \(count(.cycle, plainCycle)))",
+              count(.cycle, cell) == 2 && count(.cycle, plainCycle) == 1)
+
+        // MARK: Streamed lesson: scene 1 renders while the model still writes
+        final class Times: @unchecked Sendable {
+            let lock = NSLock()
+            var renderStart: [Int: Date] = [:]
+            func mark(_ n: Int) { lock.lock(); if renderStart[n] == nil { renderStart[n] = Date() }; lock.unlock() }
+            func at(_ n: Int) -> Date? { lock.lock(); defer { lock.unlock() }; return renderStart[n] }
+        }
+        func timedRender(_ times: Times, delay: Double = 0.05) {
+            TeachVisuals.renderRun = { r, handle, _ in
+                times.mark(r.number)
+                let until = Date().addingTimeInterval(delay)
+                while Date() < until { if handle.isCancelled { return .cancelled }; Thread.sleep(forTimeInterval: 0.01) }
+                let url = r.folder.appendingPathComponent("\(r.number).mp4")
+                try? FileManager.default.copyItem(at: clipA, to: url)
+                return .video(url)
+            }
+        }
+        /// A fake stream: the reply in `cuts` pieces 0.3 s apart (the last onText may stop short of the end: `shownUpTo`),
+        /// then done with the whole reply. `streamEnd` is when done was called.
+        var streamEnd: Date?
+        func fakeStream(_ full: String, pieces: Int, shownUpTo: Int? = nil, fail: Bool = false) {
+            streamEnd = nil
+            TeachVisuals.claudeStream = { prompt, _, _, _, onText, done in
+                prompts.append(prompt)
+                let shown = shownUpTo ?? full.count
+                for k in 1...pieces {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * Double(k)) { onText(String(full.prefix(shown * k / pieces))) }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * Double(pieces + 1)) {
+                    streamEnd = Date()
+                    done(fail ? .failure(.failed("network dropped")) : fakeReply(full))
+                }
+            }
+        }
+        prompts = []
+        TeachVisuals.claudeRun = { p, _, _, done in prompts.append(p); done(fakeReply("```python\n\(scene)\n```")) }
+        let early = Times()
+        timedRender(early)
+        fakeStream(reply(3), pieces: 6)
+        let streamedRun = run(chat: UUID(), scenes: 3)
+        check("scenes stream: scene 1 renders before the stream ends, all 3 join, stage says Writing scene k of 3",
+              streamedRun.result == .success("1.mp4") && early.at(1) != nil && streamEnd != nil && early.at(1)! < streamEnd!
+              && early.at(2)! < streamEnd! && prompts.count == 1
+              && streamedRun.stages.contains { $0.text == "Writing scene 1 of 3…" } && streamedRun.firstClipAt! < streamEnd!)
+
+        // Reconcile: the stream's last onText stops before scene 3's fence; the final reply has it, so it starts at the end.
+        let lateTimes = Times()
+        timedRender(lateTimes)
+        let full3 = reply(3)
+        let upToScene3 = (full3.range(of: "### SCENE 3")!.lowerBound).utf16Offset(in: full3) + 10
+        fakeStream(full3, pieces: 3, shownUpTo: upToScene3)
+        let reconciled = run(chat: UUID(), scenes: 3)
+        check("scenes stream: a scene complete only in the final reply starts at the end (reconcile)",
+              reconciled.result == .success("1.mp4") && lateTimes.at(3) != nil && lateTimes.at(3)! >= streamEnd! && lateTimes.at(1)! < streamEnd!)
+
+        // Fewer scenes than planned: the plan shrinks, nothing hangs.
+        fakeStream(reply(2), pieces: 2)
+        timedRender(Times())
+        let fewer = run(chat: UUID(), scenes: 3)
+        check("scenes stream: 2 written of 3 planned → a 2-scene video, no hang",
+              fewer.result == .success("1.mp4") && clipLists(fewer).last == [1, 2])
+
+        // The stream fails after scene 1: scene 1 is kept.
+        let partial = reply(3).components(separatedBy: "### SCENE 2").first!
+        fakeStream(partial, pieces: 2, fail: true)
+        timedRender(Times())
+        let broken = run(chat: UUID(), scenes: 3)
+        check("scenes stream: the model fails after scene 1 → scene 1 alone is the video",
+              broken.result == .success("1.mp4") && clipLists(broken).last == [1])
+
+        // A stream that repeats scene 1's picture as scene 2 (of 3): scene 2 is dropped, never rendered.
+        let repeatReply = "### SCENE 1: Ring\n```python\n\(ring)\n```\n### SCENE 2: Again\n```python\n\(ringAgain)\n```\n### SCENE 3: Graph\n```python\n\(graphScene)\n```"
+        let dropTimes = Times()
+        timedRender(dropTimes)
+        fakeStream(repeatReply, pieces: 3)
+        let dropped = run(chat: UUID(), scenes: 3)
+        check("scenes stream: a repeated picture is dropped before it renders",
+              dropped.result == .success("1.mp4") && dropTimes.at(2) == nil && dropTimes.at(3) != nil && clipLists(dropped).last == [1, 3])
+
+        // Cancel while the model streams: the model process and every render stop, no files left.
+        let modelProc = Process(); modelProc.executableURL = URL(fileURLWithPath: "/bin/sleep"); modelProc.arguments = ["30"]
+        TeachVisuals.claudeStream = { _, _, _, handle, onText, done in
+            guard handle.attach(modelProc), (try? modelProc.run()) != nil else { return done(.failure(.failed("cancelled"))) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { onText(reply(1)) }
+            DispatchQueue.global().async {
+                modelProc.waitUntilExit()
+                handle.detach(modelProc)
+                DispatchQueue.main.async { done(.failure(.failed("terminated"))) }
+            }
+        }
+        let cancelStreamLog = Log()
+        fakeRender(cancelStreamLog, delay: { _ in 20 })
+        let csChat = UUID()
+        let t0 = Date()
+        let cancelledStream = run(chat: csChat, scenes: 3, cancelAfter: 0.5)
+        let csLeft = (try? fm.contentsOfDirectory(atPath: TeachVisuals.folder(chat: csChat, library: dir).path)) ?? []
+        check("scenes stream cancel: stops the model process and the scene 1 render, no files left (\(csLeft))",
+              cancelledStream.result == .failure(.cancelled) && !modelProc.isRunning && cancelStreamLog.requests.count == 1
+              && cancelStreamLog.running == 0 && csLeft.isEmpty && Date().timeIntervalSince(t0) < 5)
     }
 
     /// A tiny H.264 clip of solid gray frames at 15 fps (for the join test; no Manim).

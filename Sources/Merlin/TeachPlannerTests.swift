@@ -245,7 +245,7 @@ extension FeatureTests {
               r3 == .success("1.mp4") && plan3?.medium == .video
               // Stage 3: a shift is a change, so it is planned as scenes (one lesson call); a single idea keeps one scene.
               && ((plan3?.scenes ?? 1) > 1
-                  ? (s3.first == .choosingForm && s3.dropFirst().first?.text == "Writing \(plan3!.scenes) scenes…" && prompts[0].contains("LESSON:"))
+                  ? (s3.first == .choosingForm && s3.dropFirst().first?.text == "Writing scene 1 of \(plan3!.scenes)…" && prompts[0].contains("LESSON:"))
                   : s3 == [.choosingForm, .writingScene, .rendering])
               && prompts.count == 1 && prompts[0].contains(VisualForm.economics.videoGuidance) && !prompts[0].contains(VisualForm.economics.diagramGuidance))
         prompts = []

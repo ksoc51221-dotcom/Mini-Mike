@@ -233,7 +233,7 @@ private final class ScenePlaylistModel: ObservableObject {
     @Published private(set) var scene = 1
     private var clips: [TeachScenes.Clip] = []
     private var finalURL: URL?
-    private var before = 0.0          // seconds of the scenes already played
+    private var durations: [Double] = []   // each scene's length, known once it has played to its end
     private var endObserver: NSObjectProtocol?
     private var timeObserver: Any?
 
@@ -249,6 +249,7 @@ private final class ScenePlaylistModel: ObservableObject {
         clips = p.clips
         finalURL = p.finalURL
         apply(state.update(count: p.clips.count, expected: p.expected))
+        recordPosition(player.currentTime())
     }
 
     private func apply(_ action: TeachScenes.PlaylistState.Action) {
@@ -270,17 +271,22 @@ private final class ScenePlaylistModel: ObservableObject {
     }
 
     private func ended() {
-        if let d = player.currentItem?.duration, d.isNumeric { before += d.seconds }
+        // Its real length, once: an end after a replay (the user played scene 1 again while waiting) changes nothing.
+        if let c = state.current, let d = player.currentItem?.duration, d.isNumeric {
+            if durations.count <= c { durations += Array(repeating: 0, count: c + 1 - durations.count) }
+            durations[c] = d.seconds
+        }
         apply(state.itemEnded())
     }
 
     private func recordPosition(_ t: CMTime) {
-        guard let finalURL, state.current != nil else { return }
-        let here = (state.waiting || state.finished) ? 0 : (t.isNumeric ? t.seconds : 0)
-        TeachScenes.Handoff.record(finalURL, seconds: before + here, playing: !state.finished)
+        guard let finalURL, let c = state.current else { return }
+        let seconds = TeachScenes.handoffSeconds(durations: durations, current: c, time: t.isNumeric ? t.seconds : 0)
+        TeachScenes.Handoff.record(finalURL, seconds: seconds, playing: !state.finished)
     }
 
     func stop() {
+        recordPosition(player.currentTime())
         player.pause()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil

@@ -120,6 +120,35 @@ enum TeachVisuals {
             }
             done(result)
         }
+    } {
+        // Whoever swaps `claudeRun` (every test, the dry runs) gets a stream made from it too, so no test can reach the
+        // real streamed call by accident. The live test sets `claudeStream` again after its own wrapper.
+        didSet { claudeStream = streamViaRun }
+    }
+
+    /// The lesson's call (see `TeachScenes`): the reply streams in, so scene 1 renders while Claude writes the rest.
+    /// `onText` gets the whole reply so far, `done` the final Reply; both on the main queue. The CLI process is attached
+    /// to `handle`, so Cancel stops the model together with every render. Sonnet; cost logged like `claudeRun`.
+    nonisolated(unsafe) static var claudeStream: (_ prompt: String, _ system: String, _ kind: Kind, _ handle: CancelHandle,
+                                                  _ onText: @escaping (String) -> Void,
+                                                  _ done: @escaping (Result<ClaudeOneShot.Reply, ClaudeOneShot.Failure>) -> Void) -> Void = { prompt, system, kind, handle, onText, done in
+        ClaudeOneShot.runStreaming(prompt, system: system, model: .sonnet, effort: kind == .video ? TeachScenes.lessonEffort : kind.effort, timeout: 240,
+                                   cancel: .init(attach: { handle.attach($0) }, detach: { handle.detach($0) }), onText: onText) { result in
+            if case .success(let reply) = result {
+                UsageLog.record(UsageLog.Entry(engine: "claude", lean: true, why: kind.why, first: false, usage: reply.usage, saved: 0))
+            }
+            done(result)
+        }
+    }
+
+    /// A "stream" made from `claudeRun`: one `onText` with the whole reply, then `done`.
+    static func streamViaRun(_ prompt: String, _ system: String, _ kind: Kind, _ handle: CancelHandle,
+                             _ onText: @escaping (String) -> Void,
+                             _ done: @escaping (Result<ClaudeOneShot.Reply, ClaudeOneShot.Failure>) -> Void) {
+        claudeRun(prompt, system, kind) { result in
+            if case .success(let r) = result { onText(r.text) }
+            done(result)
+        }
     }
 
     // MARK: - Reading the reply

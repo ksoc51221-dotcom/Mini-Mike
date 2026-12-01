@@ -63,6 +63,9 @@ enum TeachBriefs {
     - Order: background, arrows, shapes, labels (lines sit behind). Use multiples of 4.
     - A label sits next to the thing it names (inside its own box, or 8 above or beside the arrow or curve), \
     never on top of a line or another label. text-anchor="middle" for centred text.
+    - Every curve, coloured line, shaded area and highlighted mark (a red bar, a yellow dot, a shifted curve) has its own \
+    short label right beside it: a curve at its end ("S", "D₁", "D₂"), an area or bar inside or just above it. A coloured \
+    mark without a label is a mistake.
     - Arrows end 4 short of the shape they point at, and point at the thing the label says. Use straight lines when \
     both ends share x or y, otherwise a right-angle elbow path; no diagonals except physical vectors.
     - One <marker> per arrow colour in <defs> (id "arrow-blue" …), used as marker-end="url(#arrow-blue)". \
@@ -95,7 +98,8 @@ enum TeachBriefs {
     ```
 
     # Before you answer
-    - Does the title state this answer's idea, and does every label use the answer's own words and values?
+    - Does the title state this answer's idea, and does every label use the answer's own words and values? Does every \
+    curve, coloured line, shaded area and highlighted mark have its own label beside it?
     - Is any text smaller than 16, outside the viewBox, wider than its box or panel, or touching another text? Is anything yellow except the focus?
     - Can anything be removed? Is the reply exactly one ```svg block?
     """
@@ -299,12 +303,19 @@ enum TeachBriefs {
         return """
         LESSON: make this a mini lesson of exactly \(scenes) short scenes instead of one scene. This section replaces the \
         brief's "exactly one fenced block" and its "10–18 seconds"; every other rule still applies to each scene.
-        - Scenes in order: \(roles). Each shows something new; never repeat the previous scene's animation.
-        - Each scene: 7–12 seconds, at most 6 self.play calls, about 25–45 lines thanks to the kit. Each is a complete \
-        script of its own: its imports, one class TeachScene(Scene), kit_setup(self) first. Scenes share no objects or \
-        variables: each rebuilds what it needs with the kit.
-        - One look for the whole lesson: scene N starts exactly where scene N−1 ended (the same axes ranges, labels, names, \
-        colours and positions), built with self.add and no animation, then it animates only what is new.
+        - Write scene 1 FIRST and keep it SHORT: 7–9 seconds, at most 4 self.play calls, about 25–35 lines. It starts \
+        rendering while you write the rest, so the student sees it sooner. Start your reply with "### SCENE 1" (no words before it).
+        - Scenes 2 and later: 7–12 seconds, at most 6 self.play calls, about 25–45 lines thanks to the kit.
+        - Scenes in order: \(roles).
+        - Every scene shows a DIFFERENT view or step: new parts, new labels, a new layout. Never the same picture again with \
+        only a highlight, a colour or an arrow moved. For example, a cycle: scene 1 the whole ring; scene 2 a zoom on the key \
+        step, drawn large with what goes in and what comes out; scene 3 a consequence or a chart. Forces: scene 1 the force \
+        diagram; scene 2 the resultant and a = F/m; scene 3 the velocity–time graph. A demand shift: scene 1 the starting \
+        equilibrium; scene 2 the shift with the new equilibrium; scene 3 the before-and-after numbers side by side.
+        - Each scene is a complete script of its own: its imports, one class TeachScene(Scene), kit_setup(self) first. Scenes \
+        share no objects or variables: each rebuilds what it needs with the kit.
+        - One look for the whole lesson: the same names, colours, units and axes ranges for the same things in every scene. \
+        When a scene continues the previous picture, add the old parts with self.add (no animation) and animate only what is new.
         - Each caption: at most 10 words, says what that scene shows.
         - Reply with exactly this and nothing else (no prose before, between or after):
         \(blocks.joined(separator: "\n"))
