@@ -41,16 +41,38 @@ enum AgentTaughtRules {
             .filter { !$0.isEmpty }
     }
 
+    /// Repair 2, finding 6: words a name may not consist of alone: common verbs, tool cue words and small words.
+    static let blockedNameWords: Set<String> = [
+        "a", "an", "the", "my", "me", "to", "it", "this", "that", "and", "or", "of", "for", "in", "on", "at", "please",
+        "send", "open", "read", "check", "find", "write", "make", "call", "play", "stop", "start", "run", "do", "go", "get",
+        "set", "add", "delete", "remove", "cancel", "remember", "forget", "schedule", "ask", "reply", "email", "mail",
+        "message", "text", "search", "note", "buy", "pay", "click", "type", "copy", "save", "show", "tell", "list", "help",
+        "every", "each", "daily", "weekday", "weekdays", "tomorrow", "routine", "routines", "remind", "always", "never",
+        "when", "whenever", "task", "agent", "quit", "close", "now", "today",
+    ]
+
+    /// Why a name can't be used to start a replay (nil: it can): at least 2 words or 6 letters, and not made only of
+    /// common verbs, cue words and small words ("send", "a", "check mail").
+    static func nameProblem(_ name: String) -> String? {
+        let words = cleanName(name).lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let letters = words.joined().count
+        if words.count < 2 && letters < 6 { return "The name needs at least 2 words or 6 letters, like “weekly report”." }
+        if words.allSatisfy(blockedNameWords.contains) { return "The name can't be only a common word like “send” or “check”. Name the task, like “weekly report”." }
+        return nil
+    }
+
     /// Why a task can't be kept (nil: it can). `others`: the agent's other taught tasks (the name must be new among them).
-    static func problem(name: String, steps: [String], others: [AgentTaught]) -> String? {
+    /// `strictName` false on load: a task saved before the name rule is kept (it only can't start a replay).
+    static func problem(name: String, steps: [String], others: [AgentTaught], strictName: Bool = true) -> String? {
         let n = cleanName(name)
         if n.isEmpty || n.count > maxName { return "The name must be 1 to \(maxName) characters." }
+        if strictName, let why = nameProblem(n) { return why }
         if others.contains(where: { $0.name.lowercased() == n.lowercased() }) { return "This agent has a taught task with that name already." }
         if steps.isEmpty || steps.count > maxSteps { return "Write 1 to \(maxSteps) steps, one on each line." }
         if steps.contains(where: { $0.count > maxStep }) { return "Each step can have at most \(maxStep) characters." }
         if steps.reduce(0, { $0 + $1.count }) > maxTotal { return "All the steps together can have at most \(maxTotal) characters." }
         if AgentMemory.holdsSecret(n) || steps.contains(where: AgentMemory.holdsSecret) {
-            return "A step can't hold a password, a code, a card number or 6 or more digits. Write “ask me for it” instead."
+            return "A step can't hold a password, a code or a card number. Write “ask me for it” instead."
         }
         return nil
     }
@@ -59,8 +81,10 @@ enum AgentTaughtRules {
     static func validated(_ list: [AgentTaught]?) -> [AgentTaught]? {
         guard let list, !list.isEmpty else { return list }
         var kept: [AgentTaught] = []
-        for t in list where kept.count < maxTasks {
-            guard cleanName(t.name) == t.name, problem(name: t.name, steps: t.steps, others: kept) == nil,
+        for var t in list where kept.count < maxTasks {
+            // Repair 2: the name is cleaned, not checked for equality (a later, stricter `inline` never drops a task).
+            t.name = cleanName(t.name)
+            guard problem(name: t.name, steps: t.steps, others: kept, strictName: false) == nil,
                   !kept.contains(where: { $0.id == t.id }) else { continue }
             kept.append(t)
         }
@@ -79,8 +103,8 @@ enum AgentTaughtRules {
     static func match(_ words: String, in list: [AgentTaught]) -> AgentTaught? {
         let w = AgentEvents.inline(words).lowercased()
         return list.sorted { $0.name.count > $1.name.count }.first { t in
-            let n = t.name.lowercased()
-            guard !n.isEmpty else { return false }
+            let n = AgentEvents.inline(t.name).lowercased()
+            guard !n.isEmpty, nameProblem(t.name) == nil else { return false }
             return w.range(of: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: n) + "(?![\\p{L}\\p{N}])", options: .regularExpression) != nil
         }
     }
@@ -88,7 +112,7 @@ enum AgentTaughtRules {
     /// The task by its name (any case, spaces folded): the `taught_task` tool.
     static func find(_ name: String, in list: [AgentTaught]) -> AgentTaught? {
         let n = cleanName(name).lowercased()
-        return list.first { $0.name.lowercased() == n }
+        return list.first { $0.name.lowercased() == n && nameProblem($0.name) == nil }
     }
 
     /// The prompt block: an app-written header, every step escaped as data (no step can forge a marker or the end line).

@@ -27,13 +27,35 @@ enum AgentMemory {
         }
     }
 
-    /// True when the text holds a secret: a password, PIN or code word, a run of 6 or more digits, or a card-like
-    /// number in groups (12 or more digits with spaces or dashes between them).
+    /// True when the text holds a secret: a password, PIN or code word, a digit run of 4 or more with a secret cue next
+    /// to it (password, passcode, code, PIN, OTP, CVV, card), or a card-like number (13 to 19 digits, spaces or dashes
+    /// allowed) that passes the Luhn check. Repair 2, finding 4: a phone number or a plain long number is no secret.
     static func holdsSecret(_ text: String) -> Bool {
         let t = text.lowercased()
-        let patterns = [#"\b(password|passwords|passcode|passcodes|passphrase|passphrases|pin|pins|cvv|cvc)\b"#,
-                        #"security code"#, #"verification code"#, #"\d{6,}"#, #"(?:\d[ \-]?){12,}"#]
-        return patterns.contains { t.range(of: $0, options: .regularExpression) != nil }
+        let words = [#"\b(password|passwords|passcode|passcodes|passphrase|passphrases|pin|pins|cvv|cvc)\b"#,
+                     #"security code"#, #"verification code"#]
+        if words.contains(where: { t.range(of: $0, options: .regularExpression) != nil }) { return true }
+        let cue = #"\b(password|passcode|code|pin|otp|cvv|cvc|card)\b"#
+        let near = [cue + #"\W{0,3}(\w+\W{1,3}){0,2}\d[\d \-]{2,}\d"#, #"\d[\d \-]{2,}\d\W{0,3}(\w+\W{1,3}){0,1}"# + cue + #"\b"#]
+        for p in near {
+            guard let re = try? NSRegularExpression(pattern: p) else { continue }
+            let ns = t as NSString
+            for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+                if ns.substring(with: m.range).filter(\.isNumber).count >= 4 { return true }
+            }
+        }
+        guard let card = try? NSRegularExpression(pattern: #"(?<![\d])\d(?:[ \-]?\d){12,18}(?![\d])"#) else { return false }
+        let ns = t as NSString
+        return card.matches(in: t, range: NSRange(location: 0, length: ns.length)).contains { luhn(ns.substring(with: $0.range)) }
+    }
+
+    /// The Luhn check of a number's digits (card numbers pass it).
+    static func luhn(_ s: String) -> Bool {
+        let digits = s.compactMap(\.wholeNumberValue)
+        guard (13...19).contains(digits.count) else { return false }
+        var sum = 0
+        for (i, d) in digits.reversed().enumerated() { sum += i % 2 == 1 ? (d * 2 > 9 ? d * 2 - 9 : d * 2) : d }
+        return sum % 10 == 0
     }
 
     /// Adds a fact to a list: (the new list, the line for the model). The text is cleaned; a text that is empty, too

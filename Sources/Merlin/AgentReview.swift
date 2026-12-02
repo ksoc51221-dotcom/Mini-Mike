@@ -78,6 +78,16 @@ enum AgentRules {
         return out.isEmpty ? nil : out
     }
 
+    /// Repair 2, R1: the rules of a chain (the caller's, the starter's or the routine creator's, then the agent's own):
+    /// each list checked like a file's (`validated`), joined in order, a line that is there already (any case) once.
+    static func merged(_ lists: [[String]]) -> [String] {
+        var out: [String] = []
+        for l in lists {
+            for r in validated(l) ?? [] where !out.contains(where: { $0.lowercased() == r.lowercased() }) { out.append(r) }
+        }
+        return out
+    }
+
     /// The agent's own prompt part: its rules as Merlin's rules, escaped like every data block.
     static func promptPart(_ rules: [String]) -> String {
         guard !rules.isEmpty else { return "" }
@@ -152,6 +162,13 @@ enum AgentRules {
     // MARK: Lines Merlin sees
 
     static func ruleLine(_ rule: String) -> String { "Your rule: " + AgentEvents.inline(rule) }
+    /// Repair 2, R5: under a rule's line the agent's own text is labelled, so a detail that starts "Your rule: …"
+    /// never looks like one of Merlin's rules.
+    static let stepLabel = "The agent's step:"
+    static func stepDetail(_ detail: String, rule: String?) -> String {
+        guard rule != nil, !detail.isEmpty, !detail.hasPrefix(stepLabel + "\n") else { return detail }
+        return stepLabel + "\n" + detail
+    }
     static let uncheckedLine = "Your rules: Merlin couldn't check this step against them, so it asks you."
     static let capLine = "Your rules: this task used its \(maxReviews) rule checks, so each step asks you."
 

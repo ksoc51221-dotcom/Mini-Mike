@@ -75,14 +75,17 @@ enum AgentEvents {
     static func inline(_ text: String) -> String {
         var t = text.precomposedStringWithCompatibilityMapping
         t = String(String.UnicodeScalarView(t.unicodeScalars.filter { u in
+            // Repair 2, finding 7: default-ignorable code points too (U+3164 Hangul filler, U+034F, variation selectors).
+            if u.properties.isDefaultIgnorableCodePoint { return false }
             switch u.properties.generalCategory {
             case .format, .control: return u == "\n" || u == "\t" || u == "\r" || u.value == 0x0B || u.value == 0x0C || u.value == 0x85
             default: return true
             }
         }))
         t = t.replacingOccurrences(of: #"[\s\p{Z}\u0085\u2028\u2029]+"#, with: " ", options: .regularExpression)
-        t = t.replacingOccurrences(of: #"\[\s*from(?![a-z])"#, with: "(From", options: [.regularExpression, .caseInsensitive])
-        t = t.replacingOccurrences(of: #"[\[\]](?=\s*(from|end)(?![a-z]))"#, with: "(", options: [.regularExpression, .caseInsensitive])
+        // Square brackets and their look-alikes that NFKC keeps (【 】 ⟦ ⟧ 〚 〛 〔 〕 ⁅ ⁆).
+        t = t.replacingOccurrences(of: #"[\[【⟦〚〔⁅]\s*from(?![a-z])"#, with: "(From", options: [.regularExpression, .caseInsensitive])
+        t = t.replacingOccurrences(of: #"[\[\]【】⟦⟧〚〛〔〕⁅⁆](?=\s*(from|end)(?![a-z]))"#, with: "(", options: [.regularExpression, .caseInsensitive])
         for m in markers {
             guard let re = try? NSRegularExpression(pattern: m, options: [.caseInsensitive]) else { continue }
             let ns = t as NSString
@@ -116,6 +119,16 @@ enum AgentEvents {
         var checked: Bool
         var seen: [String]?
         var data: String?
+    }
+
+    /// A calendar check sees events that started in the last 3 minutes, or since `pendingSince` (events a busy agent
+    /// or the sleep window held back), at most 12 hours back (repair 2, finding 2).
+    static let eventWindow: TimeInterval = 180
+    static let maxLookBack: TimeInterval = 12 * 60 * 60
+    static func eventFrom(_ s: AgentSchedule, now: Date) -> Date {
+        let recent = now.addingTimeInterval(-eventWindow)
+        guard let p = s.pendingSince else { return recent }
+        return max(min(p, recent), now.addingTimeInterval(-maxLookBack))
     }
 
     static func check(_ s: AgentSchedule, now: Date, backends b: AgentEventBackends) -> Check {
@@ -164,12 +177,13 @@ enum AgentEvents {
             return Check(checked: true, seen: seen,
                          data: "New file\(new.count == 1 ? "" : "s") in \((folder as NSString).abbreviatingWithTildeInPath) (names only):\n" + shown)
         case .eventStart(let words):
-            guard let list = b.events(now.addingTimeInterval(-180), now.addingTimeInterval(60)) else {
+            let from = eventFrom(s, now: now)
+            guard let list = b.events(from, now.addingTimeInterval(60)) else {
                 return Check(checked: true, seen: s.seen, data: nil)
             }
             let want = words == "any" ? [] : words.lowercased().split(separator: " ").map(String.init)
             let started = list.filter { e in
-                e.start <= now && e.start > now.addingTimeInterval(-180) && want.allSatisfy { e.title.lowercased().contains($0) }
+                e.start <= now && e.start > from && want.allSatisfy { e.title.lowercased().contains($0) }
             }.sorted { $0.start < $1.start }
             let key: (Event) -> String = { "\($0.id)@\(Int($0.start.timeIntervalSince1970))" }
             let (seen, new) = diff(started.map(key))

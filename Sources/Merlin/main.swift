@@ -265,6 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tools = AgentTools(runner: runner, confirmScript: AgentTools.liveConfirmScript)
         tools.onStep = { line in report(line + "…") }
         tools.saveNote = AgentPool.liveSaveNote
+        AgentBots.applyQuickRules(tools, bots: AgentBots.shared) // repair 2, R1: the default agent's rules
         // A long task with no agent named goes to the default agent "Merlin" (its chat in the Agents window).
         // The job is attended: Merlin's own words and this run's marks go with it (`AgentBots.handoff`).
         tools.startAgent = { [weak self, weak tools] task in

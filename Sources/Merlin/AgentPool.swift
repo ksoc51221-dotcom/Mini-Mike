@@ -27,6 +27,8 @@ enum AgentOrigin: Codable, Equatable {
     var isUser: Bool { self == .user }
     /// An event run starts as if it read private data (its payload is mail, a file name or an event).
     var startsPrivate: Bool { if case .event = self { return true }; return false }
+    /// A routine on a time (not an event): its stored task may replay a taught task (repair 2, finding 5).
+    var isTimeRoutine: Bool { if case .schedule = self { return true }; return false }
     /// The routine behind a schedule or event run.
     var scheduleID: UUID? {
         switch self { case .schedule(let id), .event(let id): return id; default: return nil }
@@ -92,6 +94,10 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     /// Round 13, slice 3: the taught tasks this run read in full (the matched block or `taught_task`), each with the
     /// SHA-256 of its text then. Optional: older files lack it.
     var taughtRead: [AgentTaughtRead]? = nil
+    /// Repair 2: the app's fixed lines for the chat (`AgentTools.notices`), and whether THIS run read private data
+    /// (`AgentTools.personalReadInRun`). Optional: older files lack them.
+    var notices: [String]? = nil
+    var readPrivate: Bool? = nil
 
     static let maxSteps = 12
 
@@ -329,11 +335,13 @@ final class AgentPool: ObservableObject {
         tools.chatFlagOnly = origin.isUser && opts.chatFlagOnly
         tools.chatFlagTexts = tools.chatFlagOnly ? opts.chatFlagTexts : []
         tools.taughtLookup = opts.taughtLookup
-        if let r = opts.taughtStart, origin.isUser { tools.noteTaught(r) }
+        // Repair 2, finding 5: a user run Merlin typed, or a routine whose stored task names it (`.schedule`, never an event).
+        if let r = opts.taughtStart, origin.isUser || origin.isTimeRoutine { tools.noteTaught(r) }
         // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
         // unattended run has none: nothing in it is "in your words".
         tools.userWords = origin.isUser ? (opts.userWords ?? task) : nil
-        tools.rules = AgentRules.validated(opts.rules) ?? []
+        // Repair 2, R1: the rules of the whole chain (each list checked on its own; together they may pass 10 lines).
+        tools.rules = AgentRules.merged(opts.rules.map { [$0] })
         tools.reviewer = tools.rules.isEmpty ? nil : opts.reviewer
     }
 
@@ -363,7 +371,7 @@ final class AgentPool: ObservableObject {
         if let t = opts.timeCap { limit = min(limit, t) }
         let time = limit - (loops[caller]?.elapsed ?? 0)
         return AgentAskCaller(origin: opts.origin ?? .user, botID: job.botID, chain: opts.chain, busy: callees[caller] != nil,
-                              moneyLeft: money, timeLeft: time, name: job.name)
+                              moneyLeft: money, timeLeft: time, name: job.name, rules: opts.rules)
     }
 
     /// The marks of a job that ended (once): its caller takes them.
@@ -449,6 +457,8 @@ final class AgentPool: ObservableObject {
         if !tools.taughtRead.isEmpty { update(id) { $0.taughtRead = tools.taughtRead } }
         tools.onTaught = { [weak self] list in DispatchQueue.main.async { self?.update(id) { $0.taughtRead = list } } }
         tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line; $0.addStep(line) } } }
+        // Repair 2, R2: a third blocked step stops the run; R6: what is left for a rule check.
+        tools.onRuleStop = { [weak self] line in DispatchQueue.main.async { self?.loops[id]?.stop(force: false, reason: line) } }
         tools.onCard = { [weak self] card in
             DispatchQueue.main.async { self?.update(id) { $0.cards = ($0.cards ?? []) + [card] } }
         }
@@ -480,6 +490,12 @@ final class AgentPool: ObservableObject {
             if moneyUnattended { unattendedReserves[parent] = (unattendedReserves[parent] ?? 0) - budget }
         }
         reserves[id] = budget
+        if profile.budgetUSD != nil {
+            let cap = budget
+            tools.reviewBudgetLeft = { [weak loop, weak tools] in
+                cap - (loop?.liveCostUSD ?? 0) - (loop?.extraSpentUSD ?? 0) - (tools?.reviewSpentUSD ?? 0)
+            }
+        }
         if moneyUnattended { unattendedReserves[id] = budget }
         loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile) { [weak self] outcome in
             guard let self else { return }
@@ -511,8 +527,11 @@ final class AgentPool: ObservableObject {
             self.jobTools[id] = nil
             self.unattendedMoney[id] = nil
             let readList = tools.taughtRead
+            let notices = tools.notices, readPrivate = tools.personalReadInRun
             self.update(id) {
                 if !readList.isEmpty { $0.taughtRead = readList }
+                if !notices.isEmpty { $0.notices = notices }
+                if readPrivate { $0.readPrivate = true }
                 $0.costUSD = cost.map { $0 + asked + reviewed }
                 $0.tokens = loop.lastTokens
             }

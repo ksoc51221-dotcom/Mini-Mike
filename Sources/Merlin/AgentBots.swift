@@ -26,6 +26,57 @@ struct AgentBot: Identifiable, Codable, Equatable {
     static let models = ["sonnet", "haiku"]
 }
 
+/// Repair 2, finding 1: an agent is read field by field, so one bad taught task or a bad "rules" value drops only that
+/// part (counted in `AgentFileDrops`), never the agent or the whole file.
+extension AgentBot {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let drops = decoder.userInfo[AgentFileDrops.key] as? AgentFileDrops
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? ""
+        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "sonnet"
+        created = (try? c.decodeIfPresent(Date.self, forKey: .created)) ?? Date(timeIntervalSinceReferenceDate: 0)
+        if c.contains(.taught), (try? c.decodeNil(forKey: .taught)) != true {
+            if let list = try? c.decode([AgentLossy<AgentTaught>].self, forKey: .taught) {
+                let kept = list.compactMap(\.value)
+                if kept.count < list.count { drops?.count += list.count - kept.count }
+                taught = kept
+            } else { drops?.count += 1; taught = nil }
+        } else { taught = nil }
+        if c.contains(.rules), (try? c.decodeNil(forKey: .rules)) != true {
+            if let r = try? c.decode([String].self, forKey: .rules) { rules = r } else { drops?.count += 1; rules = nil }
+        } else { rules = nil }
+    }
+}
+
+/// One entry of a list that may fail on its own (nil: dropped).
+struct AgentLossy<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+}
+
+/// How many parts of a file a load dropped (repair 2, finding 1), and the copy kept before the next save.
+final class AgentFileDrops {
+    static let key = CodingUserInfoKey(rawValue: "merlin.agentFileDrops")!
+    var count = 0
+
+    /// Copies `file` to "<name>.bad-<date and time>" beside it; an existing copy is never written over. The copy's URL.
+    @discardableResult
+    static func keepBadCopy(of file: URL, now: Date = Date()) -> URL? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd-HHmmss"
+        let base = file.lastPathComponent + ".bad-" + f.string(from: now)
+        let fm = FileManager.default
+        for n in 0..<100 {
+            let u = file.deletingLastPathComponent().appendingPathComponent(n == 0 ? base : base + "-\(n + 1)")
+            if fm.fileExists(atPath: u.path) { continue }
+            return (try? fm.copyItem(at: file, to: u)) != nil ? u : nil
+        }
+        return nil
+    }
+}
+
 struct AgentMessage: Identifiable, Codable, Equatable {
     enum Role: String, Codable { case user, agent }
     let id: UUID
@@ -134,8 +185,6 @@ final class AgentBots: ObservableObject {
         return b
     }
 
-    /// False for an empty name or one another agent has.
-    @discardableResult
     /// Merlin's rules for an agent (empty: none).
     func rules(_ bot: UUID) -> [String] { bots.first { $0.id == bot }?.rules ?? [] }
 
@@ -153,6 +202,8 @@ final class AgentBots: ObservableObject {
     /// The reviewer of the rules (tests: a fake).
     var reviewer: AgentReviewer = AgentHaikuReviewer()
 
+    /// False for an empty name or one another agent has.
+    @discardableResult
     func update(_ id: UUID, name: String? = nil, role: String? = nil, model: String? = nil) -> Bool {
         guard let i = bots.firstIndex(where: { $0.id == id }) else { return false }
         if let name {
@@ -215,6 +266,8 @@ final class AgentBots: ObservableObject {
         var marks: AgentMarks
         var budget: Double
         var time: TimeInterval
+        /// Repair 2, R1: the caller's rules (its whole chain's).
+        var rules: [String] = []
         var onEnd: (AgentJobView) -> Void
     }
 
@@ -241,6 +294,14 @@ final class AgentBots: ObservableObject {
         return pool.start(task, name: nil, botID: nil, options: o)
     }
 
+    /// Repair 2, R1: the quick loop (no agent) runs its own risky steps under the default agent "Merlin"'s rules (the
+    /// agent a handoff goes to). No agents or no rules: no reviewer.
+    static func applyQuickRules(_ tools: AgentTools, bots: AgentBots?) {
+        guard let bots, let b = bots.defaultBot else { return }
+        tools.rules = AgentRules.merged([b.rules ?? []])
+        tools.reviewer = tools.rules.isEmpty ? nil : bots.reviewer
+    }
+
     /// Posts one macOS notification for a held yes (a notification, never a dialog). Tests replace it.
     nonisolated(unsafe) static var notifyHeld: (String) -> Void = { agent in
         TimerStore.systemSchedule(UUID(), "\(agent) waits for your yes", "Open the Agents window to answer it.", 1)
@@ -261,15 +322,28 @@ final class AgentBots: ObservableObject {
         }
         // Round 13, slice 3: Merlin's own words of this run name a taught task: its steps go to the prompt in the
         // app's block (never into the task, the user's words or the chat). Only a user run that Merlin typed.
+        // Repair 2, finding 5: only Merlin's typed words (an attended run) or a time routine's stored task (the app
+        // matches it, never the model) can start a replay. Event runs and asked agents get no names and no tool.
         let taughtList = taught(id)
-        let replay: AgentTaught? = (origin == .user && ask == nil) ? AgentTaughtRules.match(handoff?.words ?? task, in: taughtList) : nil
+        let attended = origin == .user && ask == nil
+        let typedWords = handoff?.words ?? task
+        let replay: AgentTaught? = attended ? AgentTaughtRules.match(typedWords, in: taughtList)
+            : (origin.isTimeRoutine && ask == nil ? AgentTaughtRules.match(task, in: taughtList) : nil)
         let mayAsk: Bool = { switch origin { case .user: return handoff == nil; case .agent(let c, let d): return c != nil && d <= 1; default: return false } }()
-        // The chat in the prompt: a message flagged private makes this run start private (any run: user, routine, asked).
-        let chatPrivate = Self.promptChat(messages(id)).contains { $0.privateData == true }
-        let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: messages(id), facts: facts(id), data: data,
+        // Repair 2, finding 3: a routine or event run gets no chat history (task, memory facts and event data only).
+        let routineRun = origin.scheduleID != nil
+        let chatShown = routineRun ? [] : messages(id)
+        // The chat in the prompt: a message flagged private makes this run start private (user and asked runs).
+        let chatPrivate = Self.promptChat(chatShown).contains { $0.privateData == true }
+        // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
+        // routine under the rules of the agent whose chat made it, read now; a handoff goes to "Merlin", the starter.
+        let creatorRules: [String] = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
+            .map { s in rules(s.creator ?? s.botID) } ?? []
+        let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, b.rules ?? []])
+        let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: chatShown, facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
-                                 taught: taughtList, replay: replay, rules: b.rules ?? [])
+                                 taught: attended ? taughtList : [], replay: replay, rules: runRules)
         let taskPrivate = (ask?.marks.personal ?? false) || (handoff?.marks.personal ?? false)
         append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
                             privateData: taskPrivate ? true : nil), to: id)
@@ -292,14 +366,19 @@ final class AgentBots: ObservableObject {
         }
         if let replay { opts.taughtStart = AgentTaughtRules.read(replay) }
         // Round 13, slice 4: Merlin's rules (a copy) and the reviewer; no rules, no reviewer call.
-        opts.rules = b.rules ?? []
+        opts.rules = runRules
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer
-        opts.taughtLookup = { [weak self] name in self.flatMap { AgentTaughtRules.find(name, in: $0.taught(id)) } }
+        // The tool only in an attended run, and only for a task Merlin's typed words of this run name.
+        if attended {
+            opts.taughtLookup = { [weak self] name in
+                self.flatMap { me in AgentTaughtRules.find(name, in: me.taught(id).filter { AgentTaughtRules.match(typedWords, in: [$0]) != nil }) }
+            }
+        }
         // Coordinator item A: the only private reason is flagged messages of the chat (no caller's or quick run's
         // marks): a user run may still keep a fact or set up a routine from Merlin's typed words, after a yes.
         if chatPrivate && ask == nil && !(handoff.map { $0.marks.personal || $0.marks.web } ?? false) {
             opts.chatFlagOnly = true
-            opts.chatFlagTexts = Self.promptChat(messages(id)).filter { $0.privateData == true }.map(\.text)
+            opts.chatFlagTexts = Self.promptChat(chatShown).filter { $0.privateData == true }.map(\.text)
         }
         if chatPrivate {
             var m = opts.startMarks ?? AgentMarks()
@@ -321,14 +400,25 @@ final class AgentBots: ObservableObject {
             let text = job.result ?? job.step
             // An asked agent's marks stay for its caller to take; any other job's are taken here.
             let marks = ask != nil ? self.pool.peekMarks(job.id) : self.pool.takeMarks(job.id)
+            // Repair 2, finding 3: which answers are flagged private. An asked agent: its marks (it started with its
+            // caller's). A routine: only what THIS run read (an event run read its event). Merlin's run: what it read,
+            // a flagged message in the history its prompt held, or a private task (a handoff's marks).
+            let readPrivate = job.readPrivate == true
+            let flagged: Bool
+            if ask != nil { flagged = marks?.personal == true }
+            else if routineRun { flagged = readPrivate || origin.startsPrivate }
+            else { flagged = readPrivate || chatPrivate || taskPrivate }
+            // Repair 2: the app's own lines (a refused copy, Chrome off for a taught task, a rule that stopped it),
+            // just above the answer.
+            for n in job.notices ?? [] { self.append(AgentMessage(id: UUID(), role: .agent, text: n, date: Date()), to: id) }
             self.append(AgentMessage(id: UUID(), role: .agent, text: text, date: Date(), state: job.state,
                                      costUSD: job.costUSD, jobID: job.id, cards: job.cards, steps: job.steps,
-                                     privateData: marks?.personal == true ? true : nil), to: id)
+                                     privateData: flagged ? true : nil), to: id)
             if origin.isUnattended { self.markUnread(id) }
             if let schedule {
                 self.schedules.recordEnd(schedule, state: job.state, line: AgentPool.firstLine(text),
                                          userStopped: job.state == .stopped && job.step.lowercased().contains("you stopped it"), at: Date(),
-                                         privateRun: marks?.personal == true)
+                                         privateRun: flagged)
             }
             ask?.onEnd(job)
         }
@@ -373,7 +463,8 @@ final class AgentBots: ObservableObject {
             self.holds[id] = waiter
             self.liveHolds.insert(id)
             self.append(AgentMessage(id: id, role: .agent, text: q.title, date: Date(), jobID: job,
-                                     approval: AgentApproval(title: q.title, detail: q.detail, warning: q.warning, details: q.details,
+                                     approval: AgentApproval(title: q.title, detail: AgentRules.stepDetail(q.detail, rule: q.rule ?? AgentRuleNote.current),
+                                                             warning: q.warning, details: q.details,
                                                              yes: q.yes, no: q.no, deadline: waiter.deadline,
                                                              rule: q.rule ?? AgentRuleNote.current)), to: bot)
             self.markUnread(bot)
@@ -540,9 +631,9 @@ final class AgentBots: ObservableObject {
 
     /// Pictures only (`--agentsshot`): a message in a chat without a job.
     func debugAppend(_ role: AgentMessage.Role, _ text: String, cost: Double? = nil, cards: [AgentCard]? = nil, steps: [String]? = nil,
-                     routine: String? = nil, fromAgent: String? = nil, to id: UUID) {
+                     routine: String? = nil, fromAgent: String? = nil, privateData: Bool? = nil, to id: UUID) {
         append(AgentMessage(id: UUID(), role: role, text: text, date: Date(), state: role == .agent ? .done : nil, costUSD: cost,
-                            cards: cards, steps: steps, routine: routine, fromAgent: fromAgent), to: id)
+                            cards: cards, steps: steps, routine: routine, fromAgent: fromAgent, privateData: privateData), to: id)
     }
 
     /// Pictures only: a held question that waits (live buttons, no run behind it).
@@ -585,9 +676,33 @@ final class AgentBots: ObservableObject {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: botsFile), let saved = try? JSONDecoder().decode([AgentBot].self, from: data) else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: botsFile.path) else { return }
+        // Repair 2, finding 1: each agent on its own; a bad one (or a bad part of one) is dropped, and the file is
+        // copied to agents.json.bad-<date> before anything can write over it. A file that can't be read at all is
+        // copied the same way, so the new default agent never costs the old file.
+        guard let data = try? Data(contentsOf: botsFile), let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            AgentFileDrops.keepBadCopy(of: botsFile)
+            return
+        }
+        let drops = AgentFileDrops()
+        let decoder = JSONDecoder()
+        decoder.userInfo[AgentFileDrops.key] = drops
+        var saved: [AgentBot] = []
+        for item in raw {
+            // Only an object can be an agent (a number or a string would make JSONSerialization raise).
+            guard item is [String: Any], let d = try? JSONSerialization.data(withJSONObject: item), let b = try? decoder.decode(AgentBot.self, from: d),
+                  !saved.contains(where: { $0.id == b.id }) else { drops.count += 1; continue }
+            saved.append(b)
+        }
         // A hand-edited file: every taught task is checked again (bad ones dropped, at most 20 an agent).
         bots = saved.map { b in var c = b; c.taught = AgentTaughtRules.validated(b.taught); c.rules = AgentRules.validated(b.rules); return c }
+        for (a, b) in zip(saved, bots) where (a.taught?.count ?? 0) != (b.taught?.count ?? 0) || (a.rules ?? []) != (b.rules ?? []) {
+            drops.count += 1
+        }
+        // The copy first; then the cleaned file once, so the next launch finds nothing to drop (no copy each launch).
+        // A copy that failed: the file stays as it is.
+        if drops.count > 0, AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() }
         for b in saved {
             if let d = try? Data(contentsOf: chatFile(b.id)), let list = try? JSONDecoder().decode([AgentMessage].self, from: d) {
                 chats[b.id] = list

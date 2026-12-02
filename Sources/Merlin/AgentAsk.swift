@@ -31,6 +31,8 @@ struct AgentAskCaller {
     var moneyLeft: Double
     var timeLeft: TimeInterval
     var name: String
+    /// Repair 2, R1: the rules the caller runs under (its chain's and its own): the asked agent runs under them too.
+    var rules: [String] = []
 }
 
 enum AgentAsk {
@@ -107,7 +109,7 @@ extension AgentBots {
             guard info.timeLeft - AgentAsk.margin >= AgentAsk.minTime else { return no("This task has too little time left to ask another agent.") }
             let from = info.botID.flatMap { id in bots.first { $0.id == id }?.name } ?? info.name
             let setup = AskSetup(from: from, parent: caller, chain: info.chain + [info.botID].compactMap { $0 }, marks: marks,
-                                 budget: info.moneyLeft, time: info.timeLeft - AgentAsk.margin,
+                                 budget: info.moneyLeft, time: info.timeLeft - AgentAsk.margin, rules: info.rules,
                                  onEnd: { job in w.lock.lock(); w.job = job; w.lock.unlock(); w.sem.signal() })
             w.bot = b
             w.limit = info.timeLeft + AgentAsk.waitSlack

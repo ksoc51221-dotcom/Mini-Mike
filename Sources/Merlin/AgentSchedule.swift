@@ -132,6 +132,13 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     /// Back-off after failed runs: how many failed in a row, and the time before which it doesn't fire.
     var failStreak: Int?
     var waitUntil: Date?
+    /// Repair 2, R1: the agent whose chat created this routine (its rules apply to each run, read at run time). Nil
+    /// on older files: the target agent.
+    var creator: UUID? = nil
+    /// Repair 2, finding 2: a calendar routine's events found but not run yet (a busy agent, a fire deferred by the
+    /// sleep window): the next check looks back to here (at most `AgentEvents.maxLookBack`), so they are the one
+    /// catch-up, never lost. Nil: none waits.
+    var pendingSince: Date? = nil
 
     init(id: UUID = UUID(), botID: UUID, task: String, when: AgentWhen, created: Date) {
         self.id = id; self.botID = botID; self.task = task; self.when = when; self.created = created
@@ -246,9 +253,13 @@ final class AgentScheduleStore: ObservableObject {
 
     func load() {
         guard FileManager.default.fileExists(atPath: file.path) else { schedules = []; unreadable = false; return }
-        if let data = try? Data(contentsOf: file), let list = try? Self.decoder.decode([AgentSchedule].self, from: data) {
+        if let data = try? Data(contentsOf: file), let lossy = try? Self.decoder.decode([AgentLossy<AgentSchedule>].self, from: data) {
+            // Repair 2, finding 9: an entry that fails to decode or that `sanitized` drops is kept in a copy of the
+            // file (schedules.json.bad-<date>) before the next save can write over it.
+            let list = lossy.compactMap(\.value)
             schedules = Self.sanitized(list)
             unreadable = false
+            if schedules.count < lossy.count, AgentFileDrops.keepBadCopy(of: file) != nil { save(schedules) }
         } else {
             schedules = []
             unreadable = true
@@ -349,6 +360,7 @@ final class AgentScheduleStore: ObservableObject {
             if case .once = s.when { s.active = false }
             if let seen { s.seen = seen }
             if let polled { s.lastPoll = polled }
+            s.pendingSince = nil
             s.lastResult = "Running…"
             s.lastPrivate = false
         }
@@ -364,6 +376,11 @@ final class AgentScheduleStore: ObservableObject {
     func unfire(_ id: UUID) -> Bool {
         guard let before = preFire.removeValue(forKey: id) else { return false }
         return change(id) { s in
+            // The calendar check looks back to the deferred fire's events at 12:00 (finding 2).
+            if case .eventStart = s.when, let fired = s.lastFire {
+                let from = fired.addingTimeInterval(-AgentEvents.eventWindow)
+                s.pendingSince = min(before.pendingSince ?? from, from)
+            }
             s.lastFire = before.lastFire
             s.firesDay = before.firesDay
             s.firesThatDay = before.firesThatDay
@@ -373,6 +390,19 @@ final class AgentScheduleStore: ObservableObject {
             s.lastResult = Self.sleepDeferLine
             s.lastPrivate = false
         }
+    }
+
+    /// A calendar check found events its busy agent couldn't run: the next check looks back to `from` (finding 2).
+    func recordPending(_ id: UUID, from: Date) {
+        guard let s = schedules.first(where: { $0.id == id }), case .eventStart = s.when else { return }
+        let since = min(s.pendingSince ?? from, from)
+        guard since != s.pendingSince else { return }
+        change(id) { $0.pendingSince = since }
+    }
+
+    func clearPending(_ id: UUID) {
+        guard schedules.first(where: { $0.id == id })?.pendingSince != nil else { return }
+        change(id) { $0.pendingSince = nil }
     }
 
     /// An event check that fired nothing: what it saw, and when.
@@ -520,8 +550,14 @@ final class AgentScheduler {
             for (s, c) in results where c.checked {
                 if let data = c.data {
                     // A busy agent: the cursor stays, the next check (after the interval) finds the items again.
-                    if !self.fireOne(s.id, at: t, data: data, catchUp: false, seen: c.seen, polled: t) { self.store.recordPoll(s.id, at: t, seen: nil) }
-                } else { self.store.recordPoll(s.id, at: t, seen: c.seen) }
+                    if !self.fireOne(s.id, at: t, data: data, catchUp: false, seen: c.seen, polled: t) {
+                        self.store.recordPoll(s.id, at: t, seen: nil)
+                        self.store.recordPending(s.id, from: AgentEvents.eventFrom(s, now: t))
+                    }
+                } else {
+                    self.store.recordPoll(s.id, at: t, seen: c.seen)
+                    self.store.clearPending(s.id) // a full check found nothing new: no old look-back stays (finding 2)
+                }
             }
         }
         checking = true

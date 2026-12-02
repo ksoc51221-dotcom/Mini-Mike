@@ -178,7 +178,7 @@ final class AgentDialogController: NSObject, NSWindowDelegate {
         if let w = question.warning { rows.append(label("⚠︎ " + w, size: 12, weight: .medium, color: .systemOrange)) }
         if let r = question.rule { rows.append(label(r, size: 12, weight: .medium, color: .systemPurple)) }
         if !question.detail.isEmpty {
-            let d = label(question.detail, size: 13, color: .secondaryLabelColor)
+            let d = label(AgentRules.stepDetail(question.detail, rule: question.rule), size: 13, color: .secondaryLabelColor)
             d.isSelectable = true
             rows.append(d)
         }
