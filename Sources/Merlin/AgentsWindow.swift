@@ -653,10 +653,14 @@ private struct AgentChatView: View {
                         // A task a routine started (not typed now).
                         Label(r, systemImage: "clock").font(Font.geist(10.5)).foregroundStyle(Ink.onVariant).lineLimit(1)
                     }
+                    if let from = m.fromAgent {
+                        // A question another agent asked (ask_agent): not Merlin's words, so not in the accent bubble.
+                        Label("Asked by \(from)", systemImage: "person.2").font(Font.geist(10.5)).foregroundStyle(Ink.onVariant).lineLimit(1)
+                    }
                     Text(AttributedString(m.text)).font(Font.geist(14)).lineSpacing(2)
-                        .foregroundStyle(Ink.onAccent).textSelection(.enabled)
+                        .foregroundStyle(m.fromAgent == nil ? Ink.onAccent : Ink.onSurface).textSelection(.enabled)
                         .padding(.horizontal, 13).padding(.vertical, 9)
-                        .background(Ink.accent, in: UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16,
+                        .background(m.fromAgent == nil ? Ink.accent : Ink.high, in: UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16,
                                                                          bottomTrailingRadius: 4, topTrailingRadius: 16, style: .continuous))
                 }
             }
@@ -848,6 +852,7 @@ private struct AgentCardView: View {
         case "link": return ("link", p[1])
         case "contact": return ("person.crop.circle.fill", p[3])
         case "reminder": return ("checklist", p[2])
+        case "agent": return ("person.2.fill", p[1])
         default: return ("square.fill", p[0])
         }
     }
@@ -981,7 +986,7 @@ extension AgentsWindow {
         let store = AgentBots(pool: pool, folder: dir)
         Motion.still = true // every effect at its final frame: the picture never waits for a clock
         let tutor = store.create(name: "Physics tutor", role: "explains physics step by step", model: "sonnet")
-        _ = store.create(name: "Email helper", role: "drafts my emails", model: "haiku")
+        let helper = store.create(name: "Email helper", role: "drafts my emails", model: "haiku")
         let essay = store.create(name: "Essay coach", role: "reads my essay drafts", model: "sonnet")
         if let m = store.defaultBot {
             store.debugAppend(.user, "what do I have this week for physics?", to: m.id)
@@ -989,7 +994,8 @@ extension AgentsWindow {
                               cost: 0.04,
                               cards: [AgentCard(kind: "email", title: "Homework for Monday", subtitle: "Ms Patel · Monday 1 December",
                                                 detail: "Please read chapter 4 (forces) and do questions 1 to 6 before the lesson."),
-                                      AgentCard(kind: "event", title: "Physics test", subtitle: "Thursday 4 December, 10:00", detail: "Room 12")],
+                                      AgentCard(kind: "event", title: "Physics test", subtitle: "Thursday 4 December, 10:00", detail: "Room 12"),
+                                      AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4 is about forces and Newton's laws.", detail: "")],
                               steps: ["Reading your inbox", "Reading your calendar", "Writing in Physics"], to: m.id)
             store.debugAppend(.user, "find two sources on price ceilings and put them in my economics note", to: m.id)
             var work = AgentPool.fixtures[0]
@@ -1011,6 +1017,13 @@ extension AgentsWindow {
                                           detail: "Subject: Chapter 4 questions\n\nHello Ms Patel, I have done questions 1 to 6. Thank you.",
                                           yes: "Send", no: "Don't send"), seconds: 222, to: m.id)
             if let tutor { store.markUnread(tutor.id); store.markUnread(tutor.id) }
+            // Round 13, slice 2: a question another agent asked (not Merlin's words), and its answer.
+            if let helper {
+                store.debugAppend(.user, "What is chapter 4 of the physics book about, in one line?", fromAgent: "Merlin", to: helper.id)
+                store.debugAppend(.agent, "Chapter 4 is about forces and Newton's laws. I asked the tutor to be sure.", cost: 0.01,
+                                  cards: [AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4: forces and Newton's three laws.", detail: "")],
+                                  to: helper.id)
+            }
         }
         func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
             let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
@@ -1032,6 +1045,7 @@ extension AgentsWindow {
         draw(nil, dark: false, routines: true, to: url)
         draw(tutor?.id, dark: false, to: URL(fileURLWithPath: base + "-empty.png"))
         draw(nil, dark: true, to: URL(fileURLWithPath: base + "-dark.png"))
+        draw(helper?.id, dark: false, to: URL(fileURLWithPath: base + "-ask.png"))
         try? FileManager.default.removeItem(at: dir)
         d.removePersistentDomain(forName: "merlin.agents.shot")
         exit(0)

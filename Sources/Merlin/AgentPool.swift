@@ -35,6 +35,23 @@ enum AgentOrigin: Codable, Equatable {
     nonisolated(unsafe) static var callerOrigin: AgentOrigin?
 }
 
+/// One job's run: the real `AgentLoop`, or a test's fake (`AgentPool.makeRunner`).
+protocol AgentJobRunner: AnyObject {
+    func run(_ request: String, tools: AgentTools, model: String?, profile: AgentLoop.Profile, finish: @escaping (AgentLoop.Outcome) -> Void)
+    func stop(force: Bool, reason: String)
+    var onProgress: ((String?, Int) -> Void)? { get set }
+    var lastCostUSD: Double? { get }
+    var lastTokens: Int { get }
+    /// The run's own spend so far (an estimate while it works).
+    var liveCostUSD: Double { get }
+    /// Seconds on the run's clock (a dialog stops it).
+    var elapsed: TimeInterval { get }
+    /// What the agents it asked spent: it counts against the run's own cap.
+    var extraSpentUSD: Double { get set }
+}
+
+extension AgentLoop: AgentJobRunner {}
+
 /// One agent job as a view shows it.
 struct AgentJobView: Identifiable, Equatable, Codable {
     enum State: String, Equatable, Codable {
@@ -134,7 +151,19 @@ final class AgentPool: ObservableObject {
     private let spend: AgentSpend
     private let store: UserDefaults
     static let historyKey = "agentHistory"
-    private var loops: [UUID: AgentLoop] = [:]
+    private var loops: [UUID: AgentJobRunner] = [:]
+    /// Makes the run of one job (tests: a fake). Nil: the real `AgentLoop`.
+    var makeRunner: ((AgentJobView) -> AgentJobRunner)?
+    /// The chat agents (set by `AgentBots`): a run that may ask agents gets `ask_agent` and `read_agent_messages`.
+    weak var bots: AgentBots?
+    /// Round 13, slice 2. The tools of each running job; the agent each caller waits for (one at a time); what its
+    /// asked agents spent (part of its own cap); whose share (unattended or not) each job's money is; and the
+    /// private-data marks of a job that ended (the caller takes them).
+    private var jobTools: [UUID: AgentTools] = [:]
+    private(set) var callees: [UUID: UUID] = [:]
+    private var calleeSpent: [UUID: Double] = [:]
+    private var unattendedMoney: [UUID: Bool] = [:]
+    private var endMarks: [UUID: AgentMarks] = [:]
     /// The money each running job may still spend (its own cap): kept free in the day's total.
     private var reserves: [UUID: Double] = [:]
     /// The same, for the unattended jobs only (their own $1.50 share).
@@ -153,6 +182,13 @@ final class AgentPool: ObservableObject {
         var hold: ((AgentQuestion) -> Bool)? = nil
         /// The schedule tools of a user run (`schedule_task`, `list_schedules`, `cancel_schedule`). Nil: none.
         var schedules: AgentScheduleAccess? = nil
+        /// Round 13, slice 2 (an asked agent): the job that asked (it waits), the chat agents above it (no loops), the
+        /// marks it starts with, and its money and time (at most what the caller has left).
+        var parent: UUID? = nil
+        var chain: [UUID] = []
+        var startMarks: AgentMarks? = nil
+        var budgetCap: Double? = nil
+        var timeCap: TimeInterval? = nil
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -189,6 +225,19 @@ final class AgentPool: ObservableObject {
         opts.origin = origin
         let task = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else { return "Give the agent a task." }
+        if let parent = opts.parent {
+            // An asked agent: its money comes out of the caller's (checked in `askInfo`), and it never waits in the
+            // queue behind the caller that waits for it (no deadlock): no free place, no run.
+            guard running < Self.size else { return "All agents are busy, try later." }
+            guard jobs.contains(where: { $0.id == parent && $0.state != .queued }), callees[parent] == nil else { return "The agent that asked has ended." }
+            let job = AgentJobView(id: UUID(), name: name ?? Self.name(for: task), task: task, state: .queued, step: "Starting",
+                                   started: nil, ended: nil, tokens: 0, costUSD: nil, resultNote: nil, result: nil, botID: botID, origin: origin)
+            options[job.id] = opts
+            jobs.append(job)
+            callees[parent] = job.id
+            launch(job.id)
+            return "Agent “\(job.name)” started."
+        }
         guard Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) != nil else {
             return String(format: "The agents can spend $%.2f a day, and the rest of today's money is taken. Try again tomorrow, or stop a running agent first.", Self.dailyCapUSD)
         }
@@ -221,8 +270,10 @@ final class AgentPool: ObservableObject {
             options.removeValue(forKey: id)?.onEnd?(j)
             remember(j)
         } else {
-            loops[id]?.stop()
+            loops[id]?.stop(force: false, reason: "you stopped it")
         }
+        // A caller's Stop stops the agent it asked.
+        if let c = callees[id] { loops[c]?.stop(force: false, reason: "the agent that asked was stopped") }
     }
 
     func stopAll() { jobs.map(\.id).forEach(stop) }
@@ -230,7 +281,7 @@ final class AgentPool: ObservableObject {
     /// Merlin quits: every agent ends now (no 3 s grace after the app is gone).
     func stopAllNow() {
         jobs.removeAll { $0.state == .queued }
-        loops.values.forEach { $0.stop(force: true) }
+        loops.values.forEach { $0.stop(force: true, reason: "you stopped it") }
     }
 
     /// A job's tools by its origin: the dialogs (panel or chat hold), the tools (no `remember` or routine tools
@@ -243,6 +294,7 @@ final class AgentPool: ObservableObject {
         tools.remember = origin.isUser ? opts.remember : nil
         tools.schedules = origin.isUser ? opts.schedules : nil
         if !origin.isUser { tools.startAgent = nil }
+        if let m = opts.startMarks { tools.inheritMarks(m) }
         // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
         // unattended run has none: nothing in it is "in your words".
         tools.userWords = origin.isUser ? task : nil
@@ -260,6 +312,31 @@ final class AgentPool: ObservableObject {
         guard left >= 0.10 else { return nil }
         return min(task, left)
     }
+
+    // MARK: Asking an agent (round 13, slice 2)
+
+    /// What a caller may give an agent it asks, now (main thread): its origin, its chat agent and the ones above it,
+    /// whether it waits for one already, and the money and seconds it has left. Nil: it is not running.
+    func askInfo(_ caller: UUID) -> AgentAskCaller? {
+        guard let job = jobs.first(where: { $0.id == caller && $0.state != .queued }), let opts = options[caller] else { return nil }
+        let own = loops[caller]?.liveCostUSD ?? 0
+        let cap = profile.budgetUSD.map { min($0, (reserves[caller] ?? 0) + (calleeSpent[caller] ?? 0)) } ?? 0
+        let money = cap - own - (calleeSpent[caller] ?? 0)
+        var limit = profile.timeLimit
+        if let t = opts.timeCap { limit = min(limit, t) }
+        let time = limit - (loops[caller]?.elapsed ?? 0)
+        return AgentAskCaller(origin: opts.origin ?? .user, botID: job.botID, chain: opts.chain, busy: callees[caller] != nil,
+                              moneyLeft: money, timeLeft: time, name: job.name)
+    }
+
+    /// The marks of a job that ended (once): its caller takes them.
+    func takeMarks(_ id: UUID) -> AgentMarks? { endMarks.removeValue(forKey: id) }
+
+    /// True while this job runs (or waits for a free place).
+    func isActive(_ id: UUID) -> Bool { jobs.contains { $0.id == id } }
+
+    /// Tests only: the tools of a running job.
+    func debugTools(_ id: UUID) -> AgentTools? { jobTools[id] }
 
     /// Opens a Merlin note by name (a note card's click).
     func open(note: String) { openNote(note) }
@@ -279,11 +356,15 @@ final class AgentPool: ObservableObject {
         guard let job = jobs.first(where: { $0.id == id }) else { return }
         let opts = options[id] ?? JobOptions()
         let origin = opts.origin ?? .user
-        guard var budget = Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) else {
+        // An asked agent's money is moved out of its caller's reserve (it counts in the caller's share, once).
+        let parent = opts.parent
+        let moneyUnattended = parent.flatMap { unattendedMoney[$0] } ?? origin.isUnattended
+        guard var budget = parent != nil ? min(opts.budgetCap ?? 0, profile.budgetUSD ?? 0)
+                : Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) else {
             finish(id, state: .failed, line: String(format: "The agents' $%.2f for today is used up. Try again tomorrow.", Self.dailyCapUSD))
             return
         }
-        if origin.isUnattended {
+        if origin.isUnattended && parent == nil {
             guard let share = unattendedBudget() else {
                 finish(id, state: .failed, line: String(format: "The $%.2f a day for routines and agent-started tasks is used up. Nothing ran.", Self.unattendedCapUSD))
                 return
@@ -301,14 +382,30 @@ final class AgentPool: ObservableObject {
         }
         tools.startAgent = nil // an agent doesn't start agents
         Self.configure(tools, task: job.task, options: opts)
+        if let bots, tools.mayAskAgents {
+            tools.askAgent = { [weak bots, weak tools] name, task, marks in
+                guard let bots else { return AgentAskReply(text: "No agents are ready.", isError: true) }
+                return bots.ask(name, task: task, caller: id, marks: marks, cancelled: { tools?.cancelled ?? true })
+            }
+            tools.readAgentChat = { [weak bots] name, last in
+                let read = { bots?.readChat(name, last: last) ?? AgentToolResult(text: "No agents are ready.", isError: true) }
+                return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+            }
+        }
+        jobTools[id] = tools
+        unattendedMoney[id] = moneyUnattended
         tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line; $0.addStep(line) } } }
         tools.onCard = { [weak self] card in
             DispatchQueue.main.async { self?.update(id) { $0.cards = ($0.cards ?? []) + [card] } }
         }
         tools.onAsk = { [weak self] asking in
-            DispatchQueue.main.async { self?.update(id) { $0.state = asking ? .waiting : .working } }
+            DispatchQueue.main.async {
+                self?.update(id) { $0.state = asking ? .waiting : .working }
+                // An asked agent waits for Merlin's yes: the caller's clock stops too.
+                if let parent { self?.jobTools[parent]?.heldElsewhere = asking }
+            }
         }
-        let loop = AgentLoop()
+        let loop: AgentJobRunner = makeRunner?(job) ?? AgentLoop()
         loops[id] = loop
         loop.onProgress = { [weak self] now, tokens in
             self?.update(id) {
@@ -323,17 +420,39 @@ final class AgentPool: ObservableObject {
         }
         var jobProfile = profile
         if profile.budgetUSD != nil { jobProfile.budgetUSD = budget }
+        if let cap = opts.timeCap { jobProfile.timeLimit = min(jobProfile.timeLimit, cap) }
+        if let parent {
+            reserves[parent] = (reserves[parent] ?? 0) - budget
+            if moneyUnattended { unattendedReserves[parent] = (unattendedReserves[parent] ?? 0) - budget }
+        }
         reserves[id] = budget
-        if origin.isUnattended { unattendedReserves[id] = budget }
+        if moneyUnattended { unattendedReserves[id] = budget }
         loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile) { [weak self] outcome in
             guard let self else { return }
             let cost = loop.lastCostUSD
-            // A stopped or capped run reports no cost: count all of its cap, so the day's limit holds.
-            self.spend.add(cost ?? budget, unattended: origin.isUnattended)
+            // A stopped or capped run reports no cost: count all of its cap, so the day's limit holds. A caller's
+            // cap already lost what its asked agents spent (they count it themselves, once).
+            let asked = self.calleeSpent.removeValue(forKey: id) ?? 0
+            let own = cost ?? max(0, budget - asked)
+            self.spend.add(own, unattended: moneyUnattended)
             self.reserves[id] = nil
             self.unattendedReserves[id] = nil
+            if let parent {
+                // The caller's reserve gets back what its asked agent didn't spend; its cap counts what it did.
+                // Its own spend and what the agents it asked spent (A→B→C: C's cost reaches A too).
+                let total = own + asked
+                self.calleeSpent[parent, default: 0] += total
+                self.reserves[parent] = (self.reserves[parent] ?? 0) + max(0, budget - total)
+                if moneyUnattended { self.unattendedReserves[parent] = (self.unattendedReserves[parent] ?? 0) + max(0, budget - total) }
+                self.loops[parent]?.extraSpentUSD = self.calleeSpent[parent] ?? 0
+                if self.callees[parent] == id { self.callees[parent] = nil }
+                self.jobTools[parent]?.heldElsewhere = false
+            }
+            self.endMarks[id] = tools.marks
+            self.jobTools[id] = nil
+            self.unattendedMoney[id] = nil
             self.update(id) {
-                $0.costUSD = cost
+                $0.costUSD = cost.map { $0 + asked }
                 $0.tokens = loop.lastTokens
             }
             switch outcome {
@@ -366,6 +485,9 @@ final class AgentPool: ObservableObject {
         j.ended = Date()
         j.resultNote = note
         j.result = result
+        if let parent = options[id]?.parent, callees[parent] == id { callees[parent] = nil }
+        // A caller that ended stops the agent it asked.
+        if let c = callees[id] { loops[c]?.stop(force: false, reason: "the agent that asked has ended") }
         options.removeValue(forKey: id)?.onEnd?(j)
         loops[id] = nil
         wroteNote[id] = nil
