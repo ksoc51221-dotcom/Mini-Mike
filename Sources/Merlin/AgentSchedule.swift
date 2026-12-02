@@ -135,6 +135,9 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     /// Repair 2, R1: the agent whose chat created this routine (its rules apply to each run, read at run time). Nil
     /// on older files: the target agent.
     var creator: UUID? = nil
+    /// Pre-install review 5: the creator agent was deleted: a frozen copy of its rules then (used instead of the
+    /// live lookup). Nil: the creator lives (or none).
+    var creatorRules: [String]? = nil
     /// Repair 2, finding 2: a calendar routine's events found but not run yet (a busy agent, a fire deferred by the
     /// sleep window): the next check looks back to here (at most `AgentEvents.maxLookBack`), so they are the one
     /// catch-up, never lost. Nil: none waits.
@@ -333,6 +336,18 @@ final class AgentScheduleStore: ObservableObject {
     func cancel(_ id: UUID) -> Bool {
         guard schedules.contains(where: { $0.id == id }) else { return false }
         return save(schedules.filter { $0.id != id })
+    }
+
+    /// The routines an agent created for other agents (the delete dialog counts them).
+    func createdForOthers(by bot: UUID) -> [AgentSchedule] { schedules.filter { $0.creator == bot && $0.botID != bot } }
+
+    /// Pre-install review 5: the creator agent is deleted: its routines for other agents keep its rules as they are now.
+    func freezeCreator(_ bot: UUID, rules: [String]) {
+        guard !createdForOthers(by: bot).isEmpty else { return }
+        _ = save(schedules.map { s in
+            guard s.creator == bot && s.botID != bot else { return s }
+            var c = s; c.creatorRules = rules; return c
+        })
     }
 
     /// An agent was deleted: its routines go too.

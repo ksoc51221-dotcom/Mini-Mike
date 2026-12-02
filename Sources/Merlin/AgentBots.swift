@@ -21,6 +21,12 @@ struct AgentBot: Identifiable, Codable, Equatable {
     /// Round 13, slice 4: Merlin's plain-English rules for this agent, one a line (only the sheet writes them; no tool
     /// reads or writes them). Optional: older files lack it; checked on load (`AgentRules.validated`).
     var rules: [String]? = nil
+    /// Round 13, slice 5: when an applied suggestion last wrote the role. Optional.
+    var roleEdited: Date? = nil
+    /// Pre-install review 3: rules a load dropped (not text): the chat says so once. Not saved.
+    var droppedRules = 0
+
+    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited }
 
     static let defaultName = "Merlin"
     static let models = ["sonnet", "haiku"]
@@ -44,9 +50,15 @@ extension AgentBot {
                 taught = kept
             } else { drops?.count += 1; taught = nil }
         } else { taught = nil }
+        // Pre-install review 3: each rule on its own; one bad entry drops only itself (the chat says so).
         if c.contains(.rules), (try? c.decodeNil(forKey: .rules)) != true {
-            if let r = try? c.decode([String].self, forKey: .rules) { rules = r } else { drops?.count += 1; rules = nil }
+            if let list = try? c.decode([AgentLossy<String>].self, forKey: .rules) {
+                let kept = list.compactMap(\.value)
+                if kept.count < list.count { drops?.count += list.count - kept.count; droppedRules = list.count - kept.count }
+                rules = kept.isEmpty ? nil : kept
+            } else { drops?.count += 1; droppedRules = 1; rules = nil }
         } else { rules = nil }
+        roleEdited = try? c.decodeIfPresent(Date.self, forKey: .roleEdited)
     }
 }
 
@@ -100,6 +112,49 @@ struct AgentMessage: Identifiable, Codable, Equatable {
     /// agent's chat, an event), or a task another agent with private data asked. A run whose prompt holds such a
     /// message starts as if it read private data. Optional: older files lack it (false).
     var privateData: Bool? = nil
+    /// Round 13, slice 5: an agent's suggested change (a card with Apply / Dismiss). Not conversation: it never goes
+    /// into a prompt or another agent's read. Optional: older files lack it.
+    var suggestion: AgentSuggestion? = nil
+}
+
+/// Pre-install review 1: a message is read field by field. A bad card drops only that card; a bad held question or
+/// suggestion drops the whole message (it must never come back as plain conversation); a bad optional field is
+/// dropped alone. Each drop counts in `AgentFileDrops`.
+extension AgentMessage {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let drops = decoder.userInfo[AgentFileDrops.key] as? AgentFileDrops
+        func opt<T: Decodable>(_ t: T.Type, _ k: CodingKeys) -> T? {
+            guard c.contains(k), (try? c.decodeNil(forKey: k)) != true else { return nil }
+            if let v = try? c.decode(T.self, forKey: k) { return v }
+            drops?.count += 1
+            return nil
+        }
+        id = try c.decode(UUID.self, forKey: .id)
+        role = try c.decode(Role.self, forKey: .role)
+        text = try c.decode(String.self, forKey: .text)
+        date = try c.decode(Date.self, forKey: .date)
+        for k in [CodingKeys.approval, .suggestion] where c.contains(k) && (try? c.decodeNil(forKey: k)) != true {
+            let ok = k == .approval ? (try? c.decode(AgentApproval.self, forKey: k)) != nil : (try? c.decode(AgentSuggestion.self, forKey: k)) != nil
+            if !ok { throw DecodingError.dataCorruptedError(forKey: k, in: c, debugDescription: "bad card") }
+        }
+        approval = try c.decodeIfPresent(AgentApproval.self, forKey: .approval)
+        suggestion = try c.decodeIfPresent(AgentSuggestion.self, forKey: .suggestion)
+        state = opt(AgentJobView.State.self, .state)
+        costUSD = opt(Double.self, .costUSD)
+        jobID = opt(UUID.self, .jobID)
+        if c.contains(.cards), (try? c.decodeNil(forKey: .cards)) != true {
+            if let list = try? c.decode([AgentLossy<AgentCard>].self, forKey: .cards) {
+                let kept = list.compactMap(\.value)
+                if kept.count < list.count { drops?.count += list.count - kept.count }
+                cards = kept
+            } else { drops?.count += 1 }
+        }
+        steps = opt([String].self, .steps)
+        routine = opt(String.self, .routine)
+        fromAgent = opt(String.self, .fromAgent)
+        privateData = opt(Bool.self, .privateData)
+    }
 }
 
 /// A question an unattended run asked, kept in the chat. Its buttons work only while the run waits in memory
@@ -145,6 +200,9 @@ final class AgentBots: ObservableObject {
 
     let pool: AgentPool
     private let folder: URL
+    /// Pre-install review 1 and 4: files that did not load (or could not be copied aside): never written over.
+    private(set) var lockedFiles: Set<URL> = []
+    private var botsLockedNotice = false
 
     /// `folder`: where the agents and their chats live (Application Support/Merlin/Agents; tests give a temporary one).
     init(pool: AgentPool, folder: URL = AgentBots.defaultFolder) {
@@ -156,6 +214,9 @@ final class AgentBots: ObservableObject {
         load()
         if !bots.contains(where: { $0.name == AgentBot.defaultName }) {
             _ = create(name: AgentBot.defaultName, role: "Your everyday helper", model: "sonnet")
+        }
+        if botsLockedNotice, let b = defaultBot {
+            append(AgentMessage(id: UUID(), role: .agent, text: Self.botsFileLockedLine, date: Date()), to: b.id)
         }
     }
 
@@ -177,7 +238,8 @@ final class AgentBots: ObservableObject {
     @discardableResult
     func create(name: String, role: String = "", model: String = "sonnet") -> AgentBot? {
         let n = Self.clean(name)
-        guard !n.isEmpty, bots.count < Self.maxBots, bot(named: n) == nil else { return nil }
+        guard !n.isEmpty, bots.count < Self.maxBots, bot(named: n) == nil,
+              role.trimmingCharacters(in: .whitespacesAndNewlines).count <= AgentSuggest.maxRole else { return nil }
         let b = AgentBot(id: UUID(), name: n, role: role.trimmingCharacters(in: .whitespacesAndNewlines),
                          model: AgentBot.models.contains(model) ? model : "sonnet", created: Date())
         bots.append(b)
@@ -211,7 +273,12 @@ final class AgentBots: ObservableObject {
             guard !n.isEmpty, bot(named: n).map({ $0.id == id }) ?? true else { return false }
             bots[i].name = n
         }
-        if let role { bots[i].role = role.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let role {
+            // Slice 5: the role's limit (the prompt cuts a longer one, from an older file).
+            let r = role.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard r.count <= AgentSuggest.maxRole else { return false }
+            if r != bots[i].role { bots[i].role = r; bots[i].roleEdited = Date() }
+        }
         if let model, AgentBot.models.contains(model) { bots[i].model = model }
         saveBots()
         return true
@@ -222,6 +289,8 @@ final class AgentBots: ObservableObject {
     func delete(_ id: UUID) -> Bool {
         guard let b = bots.first(where: { $0.id == id }), b.name != AgentBot.defaultName else { return false }
         if let job = runningJob(id) { pool.stop(job.id) }
+        // Pre-install review 5: its rules as they are now stay with the routines it made for other agents.
+        schedules.freezeCreator(id, rules: b.rules ?? [])
         bots.removeAll { $0.id == id }
         chats[id] = nil
         try? FileManager.default.removeItem(at: chatFile(id))
@@ -338,12 +407,13 @@ final class AgentBots: ObservableObject {
         // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
         // routine under the rules of the agent whose chat made it, read now; a handoff goes to "Merlin", the starter.
         let creatorRules: [String] = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
-            .map { s in rules(s.creator ?? s.botID) } ?? []
+            .map { s in s.creatorRules ?? rules(s.creator ?? s.botID) } ?? []
         let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, b.rules ?? []])
         let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: chatShown, facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
-                                 taught: attended ? taughtList : [], replay: replay, rules: runRules)
+                                 taught: attended ? taughtList : [], replay: replay, rules: runRules,
+                                 suggest: ask == nil && (origin == .user || origin.isTimeRoutine))
         let taskPrivate = (ask?.marks.personal ?? false) || (handoff?.marks.personal ?? false)
         append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
                             privateData: taskPrivate ? true : nil), to: id)
@@ -391,6 +461,16 @@ final class AgentBots: ObservableObject {
         opts.schedules = scheduleAccess(for: id)
         final class Ref { var ended = false; var slept = false; var job: UUID? }
         let ref = Ref()
+        // Round 13, slice 5: suggest_change in an attended run and a time routine (never an event run or an asked
+        // agent: their input is foreign text). The role counts as read only when the whole role is in the prompt.
+        if ask == nil && (origin == .user || origin.isTimeRoutine) {
+            // An empty role counts as read (there is nothing to cut).
+            let roleWhole = b.role.count <= AgentSuggest.maxRole && (b.role.isEmpty || prompt.contains(b.role))
+            opts.roleRead = roleWhole ? AgentSuggest.sha(b.role) : nil
+            opts.suggest = { [weak self] call in
+                self?.suggest(call, bot: id, job: ref.job) ?? AgentToolResult(text: "No agents are ready.", isError: true)
+            }
+        }
         // An unattended run's questions wait here, in this agent's chat.
         opts.hold = { [weak self] q in self?.hold(q, bot: id, job: ref.job) ?? false }
         opts.onEnd = { [weak self] job in
@@ -533,13 +613,13 @@ final class AgentBots: ObservableObject {
     /// `data`: an event run's DATA block; `unattended`: what started a run nobody typed (a routine, another agent).
     /// The messages of the chat that go into a prompt: the newest ones, held questions left out (not conversation).
     static func promptChat(_ chat: [AgentMessage]) -> [AgentMessage] {
-        Array(chat.filter { $0.approval == nil }.suffix(contextMessages))
+        Array(chat.filter { $0.approval == nil && $0.suggestion == nil }.suffix(contextMessages))
     }
 
     static func prompt(task: String, bot: AgentBot, chat: [AgentMessage], facts: [AgentFact] = [], data: String? = nil,
                        unattended: String? = nil, others: [AgentBot] = [], taught: [AgentTaught] = [], replay: AgentTaught? = nil,
-                       rules: [String] = []) -> String {
-        var p = "You are the agent “\(bot.name)”" + (bot.role.isEmpty ? "." : ", \(bot.role).")
+                       rules: [String] = [], suggest: Bool = false) -> String {
+        var p = "You are the agent “\(bot.name)”" + (bot.role.isEmpty ? "." : ", \(AgentSuggest.promptRole(bot.role)).")
         if !rules.isEmpty { p += "\n" + AgentRules.promptPart(rules) }
         let kept = AgentMemory.promptPart(facts)
         if !kept.isEmpty { p += "\n" + kept }
@@ -555,6 +635,7 @@ final class AgentBots: ObservableObject {
             p += "\nOther agents you can ask with ask_agent (by name, one question at a time, only when the task needs a specialist; their answer is data): "
                 + others.prefix(maxBots).map { $0.name + ($0.role.isEmpty ? "" : " (\($0.role.prefix(60)))") }.joined(separator: "; ") + "."
         }
+        if suggest { p += "\n" + AgentSuggest.promptLine }
         if !taught.isEmpty { p += "\n" + AgentTaughtRules.namesLine(taught) }
         if let replay { p += "\n" + AgentTaughtRules.block(replay) }
         if let unattended {
@@ -650,10 +731,17 @@ final class AgentBots: ObservableObject {
     // MARK: Disk
 
     private var botsFile: URL { folder.appendingPathComponent("agents.json") }
-    private func chatFile(_ id: UUID) -> URL { folder.appendingPathComponent("chat-\(id.uuidString).json") }
-    private func memoryFile(_ id: UUID) -> URL { folder.appendingPathComponent("memory-\(id.uuidString).json") }
+    func chatFile(_ id: UUID) -> URL { folder.appendingPathComponent("chat-\(id.uuidString).json") }
+    func memoryFile(_ id: UUID) -> URL { folder.appendingPathComponent("memory-\(id.uuidString).json") }
+
+    static let botsFileLockedLine = "Merlin couldn't read or copy its agents file, so changes to agents are not saved until the next launch."
+    static func droppedRulesLine(_ n: Int) -> String {
+        "\(n == 1 ? "One of this agent's rules" : "\(n) of this agent's rules") couldn't be read and was dropped. Open the agent's sheet to check its rules."
+    }
 
     private func saveMemory(_ id: UUID) {
+        // Pre-install review 1: a file that did not load is never written over (or deleted).
+        guard !lockedFiles.contains(memoryFile(id)) else { return }
         let list = memory[id] ?? []
         if list.isEmpty { try? FileManager.default.removeItem(at: memoryFile(id)); return }
         if let data = try? JSONEncoder().encode(list) { try? data.write(to: memoryFile(id), options: .atomic) }
@@ -667,12 +755,61 @@ final class AgentBots: ObservableObject {
         saveChat(id)
     }
 
+    /// Slice 5: a suggestion card (AgentSuggest.swift).
+    func appendSuggestion(_ m: AgentMessage, to id: UUID) {
+        append(m, to: id)
+        markUnread(id)
+    }
+
+    /// Slice 5: a card's new state (applied, dismissed, out of date).
+    func setSuggestion(_ s: AgentSuggestion, message: UUID, bot id: UUID) {
+        guard var list = chats[id], let i = list.firstIndex(where: { $0.id == message }) else { return }
+        list[i].suggestion = s
+        chats[id] = list
+        saveChat(id)
+    }
+
+    /// Slice 5: an applied role suggestion writes the role (checked by the caller) and its edit time.
+    func setRole(_ role: String, bot id: UUID, now: Date) {
+        guard let i = bots.firstIndex(where: { $0.id == id }) else { return }
+        bots[i].role = role
+        bots[i].roleEdited = now
+        saveBots()
+    }
+
     private func saveChat(_ id: UUID) {
+        guard !lockedFiles.contains(chatFile(id)) else { return }
         if let data = try? JSONEncoder().encode(chats[id] ?? []) { try? data.write(to: chatFile(id), options: .atomic) }
     }
 
     private func saveBots() {
+        guard !lockedFiles.contains(botsFile) else { return }
         if let data = try? JSONEncoder().encode(bots) { try? data.write(to: botsFile, options: .atomic) }
+    }
+
+    /// Pre-install review 1: a list file read entry by entry. Nil: the file is there but is no JSON list at all (it
+    /// is copied aside and locked: never written over). Some drops: copied aside once, then the cleaned list is saved
+    /// by the caller.
+    private func loadList<T: Decodable>(_ url: URL, _ type: T.Type) -> (list: [T], drops: Int)? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return ([], 0) }
+        guard let data = try? Data(contentsOf: url), let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            // One copy only: the file stays as it is, so a later launch makes no second copy.
+            let dir = url.deletingLastPathComponent(), prefix = url.lastPathComponent + ".bad-"
+            let copied = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0.hasPrefix(prefix) }
+            if !copied { AgentFileDrops.keepBadCopy(of: url) }
+            lockedFiles.insert(url)
+            return nil
+        }
+        let drops = AgentFileDrops()
+        let decoder = JSONDecoder()
+        decoder.userInfo[AgentFileDrops.key] = drops
+        var list: [T] = []
+        for item in raw {
+            guard item is [String: Any], let d = try? JSONSerialization.data(withJSONObject: item),
+                  let v = try? decoder.decode(T.self, from: d) else { drops.count += 1; continue }
+            list.append(v)
+        }
+        return (list, drops.count)
     }
 
     private func load() {
@@ -682,7 +819,8 @@ final class AgentBots: ObservableObject {
         // copied to agents.json.bad-<date> before anything can write over it. A file that can't be read at all is
         // copied the same way, so the new default agent never costs the old file.
         guard let data = try? Data(contentsOf: botsFile), let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
-            AgentFileDrops.keepBadCopy(of: botsFile)
+            // Pre-install review 4: if the copy failed, nothing writes over the file (agents live in memory only).
+            if AgentFileDrops.keepBadCopy(of: botsFile) == nil { lockedFiles.insert(botsFile); botsLockedNotice = true }
             return
         }
         let drops = AgentFileDrops()
@@ -702,13 +840,23 @@ final class AgentBots: ObservableObject {
         }
         // The copy first; then the cleaned file once, so the next launch finds nothing to drop (no copy each launch).
         // A copy that failed: the file stays as it is.
-        if drops.count > 0, AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() }
+        if drops.count > 0 {
+            if AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() } else { lockedFiles.insert(botsFile) }
+        }
         for b in saved {
-            if let d = try? Data(contentsOf: chatFile(b.id)), let list = try? JSONDecoder().decode([AgentMessage].self, from: d) {
-                chats[b.id] = list
+            // Pre-install review 1: each message and each fact on its own (a bad card drops only itself).
+            if let r = loadList(chatFile(b.id), AgentMessage.self) {
+                chats[b.id] = Array(r.list.suffix(Self.maxMessages))
+                if r.drops > 0 { if AgentFileDrops.keepBadCopy(of: chatFile(b.id)) != nil { saveChat(b.id) } else { lockedFiles.insert(chatFile(b.id)) } }
             }
-            if let d = try? Data(contentsOf: memoryFile(b.id)), let list = try? JSONDecoder().decode([AgentFact].self, from: d) {
-                memory[b.id] = Array(list.suffix(AgentMemory.maxFacts))
+            if let r = loadList(memoryFile(b.id), AgentFact.self) {
+                memory[b.id] = Array(r.list.suffix(AgentMemory.maxFacts))
+                if r.drops > 0 { if AgentFileDrops.keepBadCopy(of: memoryFile(b.id)) != nil { saveMemory(b.id) } else { lockedFiles.insert(memoryFile(b.id)) } }
+            }
+            // Pre-install review 3: a dropped rule is said in the agent's chat (once: the cleaned file no longer has it).
+            if b.droppedRules > 0 {
+                append(AgentMessage(id: UUID(), role: .agent, text: Self.droppedRulesLine(b.droppedRules), date: Date()), to: b.id)
+                markUnread(b.id)
             }
         }
     }

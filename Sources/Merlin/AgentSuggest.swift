@@ -1,0 +1,207 @@
+import CryptoKit
+import Foundation
+
+// Round 13, slice 5: "Self-improvement cards". An agent may suggest a better text for its own role, or for one of its
+// taught tasks, with `suggest_change`. The suggestion is only a card in the agent's chat: the exact change as a line
+// diff, with Apply and Dismiss. Nothing changes until Merlin clicks Apply (`AgentBots.applySuggestion`, called only by
+// that button); no tool and no text can apply it. The agent may suggest only for a text it read in full in this run
+// (the whole role in its prompt, or a taught task in `taughtRead`), and on Apply the card refuses as out of date when
+// that text changed after the suggestion (design 8d). Rules are never a target: they stay Merlin's typed words.
+
+/// A suggestion card, kept on its chat message (`AgentMessage.suggestion`).
+struct AgentSuggestion: Codable, Equatable {
+    enum Status: String, Codable { case open, applied, dismissed, outOfDate }
+    /// "role" or "taught:<name>".
+    var target: String
+    /// The taught task's id (nil for the role): a rename or a delete makes the card out of date.
+    var taughtID: UUID?
+    var reason: String
+    /// The text the agent read (for a taught task: its steps, one a line) and its hash then.
+    var baseText: String
+    var baseHash: String
+    /// Exactly what Apply writes.
+    var newText: String
+    /// The run read web pages / private data (one line on the card).
+    var readWeb: Bool
+    var readPrivate: Bool
+    var status: Status
+    var decided: Date? = nil
+
+    var isRole: Bool { target == "role" }
+    var taughtName: String? { target.hasPrefix("taught:") ? String(target.dropFirst(7)) : nil }
+    /// "role" or "taught task Weekly report".
+    var title: String { "Suggested change to " + (taughtName.map { "taught task \($0)" } ?? "role") }
+    var diff: [AgentSuggest.Line] { AgentSuggest.diff(baseText, newText) }
+}
+
+/// What the tool hands to the store (`AgentBots.suggest`): the call's text and what this run read.
+struct AgentSuggestCall {
+    var target: String
+    var newText: String
+    var reason: String
+    /// The role's hash when the whole role was in this run's prompt (nil: the prompt cut it, or no role read).
+    var roleRead: String?
+    var taughtRead: [AgentTaughtRead]
+    var web: Bool
+    var personal: Bool
+}
+
+enum AgentSuggest {
+    /// The role's limit (the sheet, the prompt and Apply). A longer role (an older file) is cut in the prompt, so it
+    /// was never read in full and can't be a target.
+    static let maxRole = 1000
+    static let maxTaught = AgentTaughtRules.maxTotal
+    static let maxReason = 300
+    static let maxOpen = 5
+
+    static let outOfDateLine = "This text changed after the suggestion. Nothing was changed."
+    static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
+
+    static func sha(_ s: String) -> String { SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined() }
+
+    /// The text of a taught task as the card shows and writes it: its steps, one a line.
+    static func text(_ t: AgentTaught) -> String { t.steps.joined(separator: "\n") }
+
+    /// The role as the prompt shows it (cut past `maxRole`).
+    static func promptRole(_ role: String) -> String { role.count > maxRole ? String(role.prefix(maxRole)) + "…" : role }
+
+    /// Why a role can't be written (nil: it can): the sheet's limit, one line, no hidden characters, no secret.
+    static func roleProblem(_ role: String) -> String? {
+        if role.count > maxRole { return "The role can have at most \(maxRole) characters." }
+        if role != role.trimmingCharacters(in: .whitespacesAndNewlines) || AgentEvents.inline(role) != role {
+            return "The role must be one line of plain text."
+        }
+        if AgentMemory.holdsSecret(role) { return AgentMemory.secretLine }
+        return nil
+    }
+
+    /// Why a taught task's new steps can't be written (nil: they can): the sheet's rules (step limits, the secret
+    /// check), and the text must be exactly the steps the sheet would keep (so what shows is what is written).
+    static func taughtProblem(_ text: String, task: AgentTaught, others: [AgentTaught]) -> String? {
+        if text.count > maxTaught { return "The new steps can have at most \(maxTaught) characters." }
+        let steps = AgentTaughtRules.steps(from: text)
+        if let why = AgentTaughtRules.problem(name: task.name, steps: steps, others: others, strictName: false) { return why }
+        if steps.joined(separator: "\n") != text || steps.contains(where: { AgentEvents.inline($0) != $0 }) {
+            return "Write the steps one a line, with no empty lines, extra spaces or hidden characters."
+        }
+        return nil
+    }
+
+    /// One line of the diff.
+    struct Line: Equatable {
+        enum Kind: Equatable { case same, removed, added }
+        var kind: Kind
+        var text: String
+    }
+
+    /// The line diff old → new (longest common subsequence): every line once, removed before added at each change.
+    static func diff(_ old: String, _ new: String) -> [Line] {
+        let a = old.isEmpty ? [] : old.components(separatedBy: "\n"), b = new.isEmpty ? [] : new.components(separatedBy: "\n")
+        var l = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            for j in stride(from: b.count - 1, through: 0, by: -1) {
+                l[i][j] = a[i] == b[j] ? l[i + 1][j + 1] + 1 : max(l[i + 1][j], l[i][j + 1])
+            }
+        }
+        var out: [Line] = [], i = 0, j = 0
+        while i < a.count || j < b.count {
+            if i < a.count, j < b.count, a[i] == b[j] { out.append(Line(kind: .same, text: a[i])); i += 1; j += 1 }
+            else if i < a.count, j == b.count || l[i + 1][j] >= l[i][j + 1] { out.append(Line(kind: .removed, text: a[i])); i += 1 }
+            else { out.append(Line(kind: .added, text: b[j])); j += 1 }
+        }
+        return out
+    }
+
+    /// The card's one line about what the run read (nil: neither).
+    static func readLine(web: Bool, personal: Bool) -> String? {
+        switch (web, personal) {
+        case (true, true): return "This run read web pages and private data."
+        case (true, false): return "This run read web pages."
+        case (false, true): return "This run read private data."
+        default: return nil
+        }
+    }
+}
+
+// MARK: The store
+
+extension AgentBots {
+    /// The open suggestion cards of an agent.
+    func openSuggestions(_ bot: UUID) -> Int { messages(bot).filter { $0.suggestion?.status == .open }.count }
+
+    /// The current text and hash of a suggestion's target (nil: the taught task is gone or renamed).
+    private func current(_ s: AgentSuggestion, bot: AgentBot) -> (text: String, hash: String)? {
+        if s.isRole { return (bot.role, AgentSuggest.sha(bot.role)) }
+        guard let t = (bot.taught ?? []).first(where: { $0.id == s.taughtID }), t.name == s.taughtName else { return nil }
+        return (AgentSuggest.text(t), AgentTaughtRules.hash(t))
+    }
+
+    /// The tool's call (main thread): checks everything, then posts the card in this agent's chat ONLY. The line is
+    /// for the model. It never changes the role or a taught task.
+    func suggest(_ c: AgentSuggestCall, bot id: UUID, job: UUID?) -> AgentToolResult {
+        func no(_ why: String) -> AgentToolResult { AgentToolResult(text: "Not suggested: " + why, isError: true) }
+        guard let b = bots.first(where: { $0.id == id }) else { return no("this agent is gone.") }
+        let target = c.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = AgentEvents.inline(c.reason).trimmingCharacters(in: .whitespaces)
+        guard !reason.isEmpty else { return no("give a short reason.") }
+        guard reason.count <= AgentSuggest.maxReason else { return no("the reason can have at most \(AgentSuggest.maxReason) characters.") }
+        guard !AgentMemory.holdsSecret(c.newText), !AgentMemory.holdsSecret(reason) else { return no("the text can't hold a password, a code or a card number.") }
+        guard openSuggestions(id) < AgentSuggest.maxOpen else { return no("\(AgentSuggest.maxOpen) suggestions already wait for the user. Wait until the user answers them.") }
+        var s = AgentSuggestion(target: "role", taughtID: nil, reason: reason, baseText: "", baseHash: "", newText: c.newText,
+                                readWeb: c.web, readPrivate: c.personal, status: .open)
+        if target.lowercased() == "role" {
+            guard let read = c.roleRead, read == AgentSuggest.sha(b.role) else {
+                return no("you can suggest a change only to a role you read in full in this run.")
+            }
+            if let why = AgentSuggest.roleProblem(c.newText) { return no(why) }
+            s.baseText = b.role; s.baseHash = read
+        } else if target.lowercased().hasPrefix("taught:") {
+            let name = AgentTaughtRules.cleanName(String(target.dropFirst(7)))
+            let list = b.taught ?? []
+            guard let t = list.first(where: { $0.name.lowercased() == name.lowercased() }),
+                  c.taughtRead.contains(where: { $0.name == t.name && $0.hash == AgentTaughtRules.hash(t) }) else {
+                return no("you can suggest a change only to a taught task you read in full in this run.")
+            }
+            if let why = AgentSuggest.taughtProblem(c.newText, task: t, others: list.filter { $0.id != t.id }) { return no(why) }
+            s.target = "taught:" + t.name; s.taughtID = t.id
+            s.baseText = AgentSuggest.text(t); s.baseHash = AgentTaughtRules.hash(t)
+        } else {
+            return no("the target is “role” or “taught:<name>”. Rules can't be suggested; the user types them.")
+        }
+        guard s.newText != s.baseText else { return no("the new text is the same as the old one.") }
+        appendSuggestion(AgentMessage(id: UUID(), role: .agent, text: s.title, date: Date(), jobID: job, suggestion: s), to: id)
+        return AgentToolResult(text: "Suggested. A card in your chat shows the change; only the user can apply it.", isError: false)
+    }
+
+    /// Merlin's click on Apply (only the card's button calls this): nil when written, else the card's line. If the
+    /// text changed after the suggestion, the card becomes out of date and nothing is written.
+    @discardableResult
+    func applySuggestion(_ message: UUID, bot id: UUID, now: Date = Date()) -> String? {
+        guard let m = messages(id).first(where: { $0.id == message }), var s = m.suggestion, s.status == .open,
+              let b = bots.first(where: { $0.id == id }) else { return "This suggestion is closed." }
+        guard let cur = current(s, bot: b), cur.hash == s.baseHash else {
+            s.status = .outOfDate; s.decided = now
+            setSuggestion(s, message: message, bot: id)
+            return AgentSuggest.outOfDateLine
+        }
+        if s.isRole {
+            if let why = AgentSuggest.roleProblem(s.newText) { return why }
+            setRole(s.newText, bot: id, now: now)
+        } else {
+            let list = b.taught ?? []
+            guard let t = list.first(where: { $0.id == s.taughtID }) else { return AgentSuggest.outOfDateLine }
+            if let why = AgentSuggest.taughtProblem(s.newText, task: t, others: list.filter { $0.id != t.id }) { return why }
+            if let why = teach(name: t.name, steps: s.newText, bot: id, editing: t.id, now: now) { return why }
+        }
+        s.status = .applied; s.decided = now
+        setSuggestion(s, message: message, bot: id)
+        return nil
+    }
+
+    /// Merlin's click on Dismiss.
+    func dismissSuggestion(_ message: UUID, bot id: UUID, now: Date = Date()) {
+        guard var s = messages(id).first(where: { $0.id == message })?.suggestion, s.status == .open else { return }
+        s.status = .dismissed; s.decided = now
+        setSuggestion(s, message: message, bot: id)
+    }
+}

@@ -171,7 +171,7 @@ extension AgentBots {
         guard let b = bot(named: name) else {
             return AgentToolResult(text: "No agent called “\(AgentAsk.clean(name))”. The agents: " + bots.map(\.name).joined(separator: ", ") + ".", isError: true)
         }
-        let list = messages(b.id).filter { $0.approval == nil }.suffix(min(max(last, 1), AgentAsk.maxChat))
+        let list = messages(b.id).filter { $0.approval == nil && $0.suggestion == nil }.suffix(min(max(last, 1), AgentAsk.maxChat))
         let lines = list.map { m -> String in
             let who = m.role == .user ? (m.fromAgent.map { "Agent \($0) asked" } ?? "User") : b.name
             let t = m.text.replacingOccurrences(of: "\n", with: " ")

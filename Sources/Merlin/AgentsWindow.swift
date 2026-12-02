@@ -199,7 +199,11 @@ struct AgentsView: View {
                 deleting = nil
             }
             Button("Cancel", role: .cancel) { deleting = nil }
-        } message: { Text("This can't be undone.") }
+        } message: {
+            // Pre-install review 5: routines this agent made for other agents stay, with its rules as they are now.
+            let made = deleting.map { store.schedules.createdForOthers(by: $0.id).count } ?? 0
+            Text(made == 0 ? "This can't be undone." : "This can't be undone. It created \(made) routine\(made == 1 ? "" : "s") for other agents: \(made == 1 ? "it stays" : "they stay"), with this agent's rules as they are now.")
+        }
     }
 
     private var working: Int { store.bots.filter { store.runningJob($0.id) != nil }.count }
@@ -351,7 +355,9 @@ private struct AgentChatView: View {
                         ForEach(messages) { m in
                             let play = AgentsWindow.isOpen && !ledger.played(m.id)
                             Group {
-                                if let a = m.approval { approvalCard(m, a) } else { message(m, play: play) }
+                                if let a = m.approval { approvalCard(m, a) }
+                                else if let sg = m.suggestion { AgentSuggestionCard(store: store, bot: bot, message: m.id, suggestion: sg) }
+                                else { message(m, play: play) }
                             }
                             .id(m.id)
                                 .merlinArrival(play: play)
@@ -870,6 +876,114 @@ private struct RoutinesPanel: View {
 }
 
 /// One result card. With `open` it's a button (lift and tilt); without, a plain card.
+/// Round 13, slice 5: an agent's suggested change: the reason, the exact change as a line diff (removed lines red,
+/// added lines green, unchanged lines plain; monospaced, scrolls, all of it reachable), and Apply / Dismiss. Only
+/// Apply's click changes anything (`AgentBots.applySuggestion`); it refuses as out of date if the text changed since.
+private struct AgentSuggestionCard: View {
+    @ObservedObject var store: AgentBots
+    let bot: AgentBot
+    let message: UUID
+    let suggestion: AgentSuggestion
+    @State private var problem: String?
+    /// The tick draws only when Apply was clicked in this view (never again when the row comes back).
+    @State private var justApplied = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var status: (String, String) {
+        switch suggestion.status {
+        case .open: return ("Suggestion", "sparkles")
+        case .applied: return ("Applied", "")
+        case .dismissed: return ("Dismissed", "xmark")
+        case .outOfDate: return ("Out of date", "clock.arrow.circlepath")
+        }
+    }
+
+    var body: some View {
+        let s = suggestion, open = s.status == .open
+        HStack(alignment: .top, spacing: 10) {
+            AgentMark(bot: bot, job: nil, size: 24).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    if s.status == .applied { DrawnTick(color: Ink.accent, size: 11, play: justApplied) }
+                    else { Image(systemName: status.1).font(.system(size: 10, weight: .semibold)) }
+                    Text(status.0).font(Font.geist(11, .medium)).contentTransition(.opacity)
+                }
+                .foregroundStyle(open ? Ink.accent : Ink.onVariant)
+                Text(s.title).font(Font.geist(14, .semibold)).foregroundStyle(open ? Ink.onSurface : Ink.onVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(s.reason).font(Font.geist(12.5)).lineSpacing(1.5).foregroundStyle(Ink.onVariant)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                if let line = AgentSuggest.readLine(web: s.readWeb, personal: s.readPrivate) {
+                    Text(line).font(Font.geist(11.5)).foregroundStyle(Color.orange)
+                }
+                diffView(s)
+                if s.status == .outOfDate || problem != nil {
+                    Text(s.status == .outOfDate ? AgentSuggest.outOfDateLine : problem ?? "").font(Font.geist(11.5)).foregroundStyle(Ink.onVariant)
+                        .transition(Motion.reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
+                }
+                if open {
+                    HStack(spacing: 8) {
+                        // No key answers it: only a click.
+                        Button { withAnimation(AgentMotion.arriveOrFade) { store.dismissSuggestion(message, bot: bot.id) } } label: {
+                            Text("Dismiss").font(Font.geist(12.5, .medium)).padding(.horizontal, 12).padding(.vertical, 5)
+                                .background(Ink.high, in: Capsule())
+                        }
+                        .buttonStyle(PressStyle()).foregroundStyle(Ink.onSurface)
+                        Button { withAnimation(AgentMotion.arriveOrFade) { problem = store.applySuggestion(message, bot: bot.id); justApplied = problem == nil } } label: {
+                            Text("Apply").font(Font.geist(12.5, .semibold)).padding(.horizontal, 14).padding(.vertical, 5)
+                                .background(Ink.accent, in: Capsule()).foregroundStyle(Ink.onAccent)
+                        }
+                        .buttonStyle(LiftTiltButtonStyle(cornerRadius: 14))
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 11)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(open ? Ink.accent.opacity(0.35) : Ink.outline.opacity(0.14), lineWidth: 1))
+            .frame(maxWidth: 540, alignment: .leading)
+            .animation(AgentMotion.arriveOrFade, value: s.status)
+            Spacer(minLength: 40)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(status.0): \(s.title)")
+    }
+
+    /// The diff: every line once, so the full new text is reachable by scrolling.
+    private func diffView(_ s: AgentSuggestion) -> some View {
+        let dark = scheme == .dark
+        let red = Color(red: 0.86, green: 0.2, blue: 0.2), green = Color(red: 0.15, green: 0.62, blue: 0.3)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(s.diff.enumerated()), id: \.offset) { _, line in
+                    let mark = line.kind == .removed ? "−" : (line.kind == .added ? "+" : " ")
+                    let tint: Color = line.kind == .removed ? red : (line.kind == .added ? green : .clear)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(mark).foregroundStyle(line.kind == .same ? Ink.onVariant : tint)
+                        Text(line.text.isEmpty ? " " : line.text)
+                            .foregroundStyle(line.kind == .same ? Ink.onVariant : Ink.onSurface)
+                            .strikethrough(line.kind == .removed, color: tint.opacity(0.5))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .padding(.horizontal, 8).padding(.vertical, 2)
+                    .background(tint.opacity(line.kind == .same ? 0 : (dark ? 0.22 : 0.12)))
+                    .accessibilityLabel((line.kind == .removed ? "Removed: " : (line.kind == .added ? "Added: " : "")) + line.text)
+                }
+            }
+            .padding(.vertical, 4)
+            .textSelection(.enabled)
+        }
+        .frame(maxHeight: 200)
+        .fixedSize(horizontal: false, vertical: s.diff.count <= 8)
+        .background(Ink.high.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
 private struct AgentCardView: View {
     let card: AgentCard
     let open: (() -> Void)?
@@ -959,7 +1073,8 @@ private struct AgentEditSheet: View {
                 AgentTaughtSection(store: store, bot: bot.id)
             }
             if problem {
-                Text(AgentRules.problem(rules) ?? "That name is empty or another agent has it.").font(Font.geist(12)).foregroundStyle(Ink.error)
+                Text(AgentRules.problem(rules) ?? (role.trimmingCharacters(in: .whitespacesAndNewlines).count > AgentSuggest.maxRole
+                    ? "The role can have at most \(AgentSuggest.maxRole) characters." : "That name is empty or another agent has it.")).font(Font.geist(12)).foregroundStyle(Ink.error)
             }
             HStack {
                 Spacer()
@@ -1265,6 +1380,22 @@ extension AgentsWindow {
             _ = store.teach(name: "Revision plan", steps: "Read my calendar for the week\nPlan 30 minutes of physics each free evening", bot: tutor.id)
             _ = store.setRules("Never message anyone but my teacher\nAsk before any spend\nDon't read my mail", bot: tutor.id)
         }
+        // Round 13, slice 5: three suggestion cards (open, applied, out of date) in the essay coach's chat.
+        if let essay {
+            func card(_ target: String, _ old: String, _ new: String, _ reason: String, web: Bool = false, _ status: AgentSuggestion.Status) {
+                let sg = AgentSuggestion(target: target, taughtID: nil, reason: reason, baseText: old, baseHash: AgentSuggest.sha(old), newText: new,
+                                         readWeb: web, readPrivate: false, status: status, decided: status == .open ? nil : Date())
+                store.appendSuggestion(AgentMessage(id: UUID(), role: .agent, text: sg.title, date: Date(), suggestion: sg), to: essay.id)
+            }
+            store.debugAppend(.user, "check the structure of my essay draft", to: essay.id)
+            store.debugAppend(.agent, "The argument is clear. Paragraph 3 needs a source for its main claim.", cost: 0.02, to: essay.id)
+            card("role", "reads my essay drafts", "reads my essay drafts and checks each claim has a source",
+                 "Most of your questions are about sources.", .applied)
+            card("role", "reads my essay drafts", "reads my essay drafts aloud", "Shorter answers.", .outOfDate)
+            card("taught:Draft check", "Read the draft\nList weak paragraphs\nWrite the list in my Essay note",
+                 "Read the draft\nList weak paragraphs, with the reason for each\nCheck each claim has a source\nWrite the list in my Essay note",
+                 "Each time I list a weak paragraph you ask why, and claims without a source were the main problem today.", web: true, .open)
+        }
         func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
             let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: view)
@@ -1286,6 +1417,8 @@ extension AgentsWindow {
         draw(tutor?.id, dark: false, to: URL(fileURLWithPath: base + "-empty.png"))
         draw(nil, dark: true, to: URL(fileURLWithPath: base + "-dark.png"))
         draw(helper?.id, dark: false, to: URL(fileURLWithPath: base + "-ask.png"))
+        draw(essay?.id, dark: false, to: URL(fileURLWithPath: base + "-suggest.png"))
+        draw(essay?.id, dark: true, to: URL(fileURLWithPath: base + "-suggest-dark.png"))
         if let tutor {
             drawTeach(store: store, bot: tutor, to: URL(fileURLWithPath: base + "-teach.png"))
             drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))

@@ -13,6 +13,8 @@ struct AgentFact: Codable, Equatable, Identifiable {
 enum AgentMemory {
     static let maxFacts = 30
     static let maxChars = 200
+    /// Pre-install review 2: the app's one line when a fact or a step holds a password or a code.
+    static let secretLine = "I do not save passwords or codes."
     /// Words in the user's own request that ask to keep something.
     static let cues = ["remember", "from now on", "always", "never", "don't forget", "keep in mind", "note that", "call me",
                        "my name is", " is my "]
@@ -30,12 +32,21 @@ enum AgentMemory {
     /// True when the text holds a secret: a password, PIN or code word, a digit run of 4 or more with a secret cue next
     /// to it (password, passcode, code, PIN, OTP, CVV, card), or a card-like number (13 to 19 digits, spaces or dashes
     /// allowed) that passes the Luhn check. Repair 2, finding 4: a phone number or a plain long number is no secret.
-    static func holdsSecret(_ text: String) -> Bool {
+    /// `strict` false: the rule as 381d81c had it (Chrome typing, and taught tasks loaded from a file).
+    static func holdsSecret(_ text: String, strict: Bool = true) -> Bool {
         let t = text.lowercased()
         let words = [#"\b(password|passwords|passcode|passcodes|passphrase|passphrases|pin|pins|cvv|cvc)\b"#,
                      #"security code"#, #"verification code"#]
         if words.contains(where: { t.range(of: $0, options: .regularExpression) != nil }) { return true }
         let cue = #"\b(password|passcode|code|pin|otp|cvv|cvc|card)\b"#
+        // Pre-install review 2: a cue word anywhere in the same sentence as a run of 4 to 8 digits, or a text that is
+        // only such a run (spaces and marks aside). A phone number (9 or more digits, no cue word) still passes.
+        let compact = t.filter { $0.isLetter || $0.isNumber }
+        if strict, (4...8).contains(compact.count), compact.allSatisfy(\.isASCII), compact.allSatisfy(\.isNumber) { return true }
+        let run = #"(?<!\d)\d{4,8}(?!\d)"#
+        for sentence in strict ? t.components(separatedBy: CharacterSet(charactersIn: ".!?;\n\r\u{2028}\u{2029}")) : [] {
+            if sentence.range(of: cue, options: .regularExpression) != nil, sentence.range(of: run, options: .regularExpression) != nil { return true }
+        }
         let near = [cue + #"\W{0,3}(\w+\W{1,3}){0,2}\d[\d \-]{2,}\d"#, #"\d[\d \-]{2,}\d\W{0,3}(\w+\W{1,3}){0,1}"# + cue + #"\b"#]
         for p in near {
             guard let re = try? NSRegularExpression(pattern: p) else { continue }

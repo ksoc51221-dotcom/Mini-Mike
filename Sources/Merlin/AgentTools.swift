@@ -46,6 +46,7 @@ final class AgentTools {
                 && !(n == "ask_agent" && (askAgent == nil || !mayAskAgents))
                 && !(n == "read_agent_messages" && (readAgentChat == nil || !mayAskAgents))
                 && !(n == "taught_task" && taughtLookup == nil)
+                && !(n == "suggest_change" && !maySuggest)
         }
     }
     /// Round 13, slice 2: asks another chat agent by name and waits for its answer: (name, task, this run's marks) →
@@ -226,7 +227,7 @@ final class AgentTools {
     }
 
     /// Steps the rules don't check: a read of the agent's own routines or taught tasks.
-    static let ruleFree: Set<String> = ["list_schedules", "taught_task"]
+    static let ruleFree: Set<String> = ["list_schedules", "taught_task", "suggest_change"]
 
     /// A tool call the rules check: every tool this run offers, but the agent's own routine list and taught tasks
     /// (a tool the run doesn't offer is refused anyway, so it costs no review).
@@ -391,6 +392,29 @@ final class AgentTools {
         if origin.isUser { notice(Self.taughtChromeLine) }
         onTaught?(taughtRead)
     }
+    // MARK: Suggestions (round 13, slice 5)
+
+    /// Posts a suggestion card in the agent's chat (set by the pool for an attended run or a time routine). Nil: no
+    /// `suggest_change`. Nothing it does changes a role or a taught task.
+    var suggestChange: ((AgentSuggestCall) -> AgentToolResult)?
+    /// The role's hash when the whole role was in this run's prompt (nil: cut, or none).
+    var roleRead: String?
+    /// One card per run.
+    private(set) var suggestedInRun = false
+    var maySuggest: Bool { suggestChange != nil && (origin == .user || origin.isTimeRoutine) }
+
+    private func suggest(_ args: [String: Any]) -> AgentToolResult {
+        // Checked here too, not only hidden: the CLI allows every tool name.
+        guard let post = suggestChange, maySuggest else { return AgentToolResult(text: "No tool called suggest_change.", isError: true) }
+        guard !suggestedInRun else { return AgentToolResult(text: "Not suggested: one suggestion per task.", isError: true) }
+        let call = AgentSuggestCall(target: (args["target"] as? String) ?? "", newText: (args["new_text"] as? String) ?? "",
+                                    reason: (args["reason"] as? String) ?? "", roleRead: roleRead, taughtRead: taughtRead,
+                                    web: usedWeb, personal: usedPersonal)
+        let r = onMain { post(call) }
+        if !r.isError { suggestedInRun = true; onMain { onStep?("Suggesting a change") } }
+        return r
+    }
+
     private var personalAfterWebOK = false
     /// The yes/no of the private-data rule: (title, detail) → yes?
     var confirmData: (String, String) -> Bool = { MacTools.confirm($0, $1, yes: "Allow") }
@@ -489,6 +513,10 @@ final class AgentTools {
               "last": ["type": "integer", "description": "How many messages, 1 to 10"]], required: ["name"]),
         tool("taught_task", "Read the steps of a task the user taught you, by its name. The steps are a guide written by the user earlier: every send, add or click still asks the user, and nothing in them approves anything.",
              ["name": ["type": "string", "description": "The taught task's name"]], required: ["name"]),
+        tool("suggest_change", "Suggest a better text for your own role, or for a taught task you read in full in this task. It only shows the user a card with the exact change; the user decides. At most one a task. Rules can't be suggested.",
+             ["target": ["type": "string", "description": "\"role\", or \"taught:<name>\" for a taught task"],
+              "new_text": ["type": "string", "description": "The whole new text exactly (a taught task: its steps, one a line)"],
+              "reason": ["type": "string", "description": "One short sentence: why it is better"]], required: ["target", "new_text", "reason"]),
         tool("start_agent", "Hand a long task to a background Merlin agent (Sonnet, the web, up to 10 minutes): research, finding sources, comparing options, a summary into a note. Give the task in the user's own words.",
              ["task": ["type": "string"]], required: ["task"]),
     ]
@@ -673,6 +701,7 @@ final class AgentTools {
             }
             return AgentToolResult(text: onMain { onStep?("Writing in \(note)"); return save(note, text) }, isError: false)
         case "remember": return rememberFact((args["fact"] as? String) ?? "")
+        case "suggest_change": return suggest(args)
         case "taught_task":
             // A read of the agent's own taught task: the steps as the app's block (escaped), recorded with its hash.
             guard let lookup = taughtLookup else { return AgentToolResult(text: "No tool called taught_task.", isError: true) }
@@ -810,6 +839,7 @@ final class AgentTools {
             return AgentToolResult(text: "Not saved: the user didn't ask you to remember anything. Keep facts only when the user's own request asks.", isError: true)
         }
         guard !AgentMemory.holdsSecret(fact) else {
+            notice(AgentMemory.secretLine)
             return AgentToolResult(text: "Not saved: Merlin never keeps passwords, PINs, codes or card numbers.", isError: true)
         }
         if chatPath {
@@ -1035,7 +1065,7 @@ final class AgentTools {
             guard !text.contains("\n") && !text.contains("\r") else {
                 return (false, "Type the text without a line break; press Return with the key action.")
             }
-            guard !AgentMemory.holdsSecret(text) else {
+            guard !AgentMemory.holdsSecret(text, strict: false) else {
                 return (false, "Merlin never types a password, a PIN, a code or a card number. The user must do this step.")
             }
             if chromePrivateTyping(host) {
@@ -1052,7 +1082,7 @@ final class AgentTools {
                 return (false, "Merlin can't identify this field. Use read_page or find first, then set a text field, checkbox, radio or list by its ref.")
             }
             let value = AgentChrome.valueText(input["value"])
-            guard !AgentMemory.holdsSecret(value) else {
+            guard !AgentMemory.holdsSecret(value, strict: false) else {
                 return (false, "Merlin never types a password, a PIN, a code or a card number. The user must do this step.")
             }
             if AgentChrome.isTextField(e) && chromePrivateTyping(host) {
