@@ -195,6 +195,8 @@ final class AgentBots: ObservableObject {
     private var holds: [UUID: AgentHoldWaiter] = [:]
     /// The routines of all agents (schedules.json in the same folder).
     let schedules: AgentScheduleStore
+    /// Round 13, slice 6: the group chats (groups.json in the same folder). Only the Agents window changes them.
+    let groups: AgentGroupStore
     /// Checks an event routine's source at creation (tests replace it).
     nonisolated(unsafe) static var schedulePrepare: (AgentWhen) -> String? = AgentEvents.livePrepare
 
@@ -210,6 +212,7 @@ final class AgentBots: ObservableObject {
         self.folder = folder
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         schedules = AgentScheduleStore(folder: folder)
+        groups = AgentGroupStore(folder: folder)
         pool.bots = self
         load()
         if !bots.contains(where: { $0.name == AgentBot.defaultName }) {
@@ -297,6 +300,7 @@ final class AgentBots: ObservableObject {
         memory[id] = nil
         try? FileManager.default.removeItem(at: memoryFile(id))
         schedules.removeAll(bot: id)
+        groups.removeMember(id)
         unread[id] = nil
         saveBots()
         return true
@@ -377,7 +381,7 @@ final class AgentBots: ObservableObject {
     }
 
     func dispatch(_ text: String, to id: UUID, origin given: AgentOrigin?, data: String? = nil, routine: String? = nil,
-                  schedule: UUID? = nil, ask: AskSetup? = nil, handoff: Handoff? = nil) -> (started: Bool, line: String) {
+                  schedule: UUID? = nil, ask: AskSetup? = nil, handoff: Handoff? = nil, group: GroupSetup? = nil) -> (started: Bool, line: String) {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, let b = bots.first(where: { $0.id == id }) else { return (false, "Give the agent a task.") }
         let origin = given ?? AgentOrigin.callerOrigin ?? .user
@@ -401,9 +405,13 @@ final class AgentBots: ObservableObject {
         let mayAsk: Bool = { switch origin { case .user: return handoff == nil; case .agent(let c, let d): return c != nil && d <= 1; default: return false } }()
         // Repair 2, finding 3: a routine or event run gets no chat history (task, memory facts and event data only).
         let routineRun = origin.scheduleID != nil
-        let chatShown = routineRun ? [] : messages(id)
-        // The chat in the prompt: a message flagged private makes this run start private (user and asked runs).
-        let chatPrivate = Self.promptChat(chatShown).contains { $0.privateData == true }
+        // Slice 6: a group run's history is the group's (its own block below), never this agent's chat.
+        let chatShown = routineRun || group != nil ? [] : messages(id)
+        // The chat in the prompt: a message flagged private makes this run start private (user and asked runs). A group
+        // run: a flagged message in the group history its prompt holds, the same way.
+        let flaggedTexts = group?.history.filter { $0.privateData == true }.map(\.text)
+            ?? Self.promptChat(chatShown).filter { $0.privateData == true }.map(\.text)
+        let chatPrivate = !flaggedTexts.isEmpty
         // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
         // routine under the rules of the agent whose chat made it, read now; a handoff goes to "Merlin", the starter.
         let creatorRules: [String] = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
@@ -413,10 +421,14 @@ final class AgentBots: ObservableObject {
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
                                  taught: attended ? taughtList : [], replay: replay, rules: runRules,
-                                 suggest: ask == nil && (origin == .user || origin.isTimeRoutine))
+                                 suggest: ask == nil && (origin == .user || origin.isTimeRoutine),
+                                 group: group.map { AgentGroupRouting.promptBlock($0, me: id) })
         let taskPrivate = (ask?.marks.personal ?? false) || (handoff?.marks.personal ?? false)
-        append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
-                            privateData: taskPrivate ? true : nil), to: id)
+        // Slice 6: Merlin's group message stays in the group (not in this agent's chat).
+        if group == nil {
+            append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
+                                privateData: taskPrivate ? true : nil), to: id)
+        }
         var opts = AgentPool.JobOptions()
         opts.model = b.model
         opts.prompt = prompt
@@ -448,7 +460,7 @@ final class AgentBots: ObservableObject {
         // marks): a user run may still keep a fact or set up a routine from Merlin's typed words, after a yes.
         if chatPrivate && ask == nil && !(handoff.map { $0.marks.personal || $0.marks.web } ?? false) {
             opts.chatFlagOnly = true
-            opts.chatFlagTexts = Self.promptChat(chatShown).filter { $0.privateData == true }.map(\.text)
+            opts.chatFlagTexts = flaggedTexts
         }
         if chatPrivate {
             var m = opts.startMarks ?? AgentMarks()
@@ -488,6 +500,11 @@ final class AgentBots: ObservableObject {
             if ask != nil { flagged = marks?.personal == true }
             else if routineRun { flagged = readPrivate || origin.startsPrivate }
             else { flagged = readPrivate || chatPrivate || taskPrivate }
+            // Slice 6: a group run's lines and answer go to the group, with this agent's mark (not to its chat).
+            if let group {
+                self.groups.finish(group.group, bot: id, name: b.name, job: job, text: text, notices: job.notices ?? [], privateData: flagged)
+                return
+            }
             // Repair 2: the app's own lines (a refused copy, Chrome off for a taught task, a rule that stopped it),
             // just above the answer.
             for n in job.notices ?? [] { self.append(AgentMessage(id: UUID(), role: .agent, text: n, date: Date()), to: id) }
@@ -514,6 +531,11 @@ final class AgentBots: ObservableObject {
         let line = pool.start(task, name: b.name, botID: id, options: opts)
         ref.job = runningJob(id)?.id
         let started = ref.ended || runningJob(id) != nil
+        if let group {
+            // The group's thinking orb for this member while its run lives; a refusal is the group's one line (the caller's).
+            if !ref.ended, let job = ref.job { groups.setRunning(group.group, bot: id, job: job) }
+            return (started, line)
+        }
         if !started && !ref.slept {
             // Refused before it started (the day's money, a full queue): say so in the chat too.
             append(AgentMessage(id: UUID(), role: .agent, text: line, date: Date(), state: .failed), to: id)
@@ -618,7 +640,7 @@ final class AgentBots: ObservableObject {
 
     static func prompt(task: String, bot: AgentBot, chat: [AgentMessage], facts: [AgentFact] = [], data: String? = nil,
                        unattended: String? = nil, others: [AgentBot] = [], taught: [AgentTaught] = [], replay: AgentTaught? = nil,
-                       rules: [String] = [], suggest: Bool = false) -> String {
+                       rules: [String] = [], suggest: Bool = false, group: String? = nil) -> String {
         var p = "You are the agent “\(bot.name)”" + (bot.role.isEmpty ? "." : ", \(AgentSuggest.promptRole(bot.role)).")
         if !rules.isEmpty { p += "\n" + AgentRules.promptPart(rules) }
         let kept = AgentMemory.promptPart(facts)
@@ -638,6 +660,7 @@ final class AgentBots: ObservableObject {
         if suggest { p += "\n" + AgentSuggest.promptLine }
         if !taught.isEmpty { p += "\n" + AgentTaughtRules.namesLine(taught) }
         if let replay { p += "\n" + AgentTaughtRules.block(replay) }
+        if let group { p += "\n" + group }
         if let unattended {
             p += "\nThis run started by itself (\(unattended)); the user may not be watching. Each send or add waits for the user's yes in this chat; a no or no answer is final."
         }

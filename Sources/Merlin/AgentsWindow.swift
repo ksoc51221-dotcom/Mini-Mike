@@ -108,7 +108,7 @@ struct AgentLook: Equatable {
 }
 
 /// The agent's mark: its symbol on a soft tile, or its thinking orb while it works.
-private struct AgentMark: View {
+struct AgentMark: View {
     let bot: AgentBot
     let job: AgentJobView?
     var size: CGFloat = 30
@@ -135,13 +135,15 @@ private struct AgentMark: View {
 }
 
 /// Pressable rows and chips: a small press (0.98), fast in and out; no movement under Reduce Motion.
-private struct PressStyle: ButtonStyle {
+struct AgentPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !Motion.reduceMotion ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
+
+private typealias PressStyle = AgentPressStyle
 
 // MARK: Window
 
@@ -153,17 +155,22 @@ struct AgentsView: View {
     @State private var renaming: AgentBot?
     @State private var deleting: AgentBot?
     @State private var hovered: UUID?
+    /// Slice 6: the open group chat (nil: an agent's chat).
+    @State private var selectedGroup: UUID?
+    @State private var groupSheet: AgentGroupDraft?
+    @State private var deletingGroup: AgentGroup?
     /// Chrome stage 2: agents may click and type in Chrome (off unless the user turns it on).
     @AppStorage("agentChromeActs") private var chromeActs = false
     @Namespace private var rows
     /// Pictures only: the Routines list opens at once.
     private let showRoutines: Bool
 
-    init(store: AgentBots, pool: AgentPool, selected: UUID? = nil, showRoutines: Bool = false) {
+    init(store: AgentBots, pool: AgentPool, selected: UUID? = nil, showRoutines: Bool = false, group: UUID? = nil) {
         self.store = store
         self.pool = pool
         self.showRoutines = showRoutines
         _selected = State(initialValue: selected)
+        _selectedGroup = State(initialValue: group)
     }
 
     var body: some View {
@@ -172,7 +179,10 @@ struct AgentsView: View {
                 .frame(width: AgentsWindow.sidebarWidth)
                 .background(Ink.low)
             Rectangle().fill(Ink.outline.opacity(0.25)).frame(width: 1)
-            if let bot = store.bots.first(where: { $0.id == (selected ?? store.defaultBot?.id) }) {
+            if let gid = selectedGroup, store.groups.group(gid) != nil {
+                AgentGroupChatView(store: store, pool: pool, groups: store.groups, groupID: gid)
+                    .id(gid)
+            } else if let bot = store.bots.first(where: { $0.id == (selected ?? store.defaultBot?.id) }) {
                 AgentChatView(store: store, pool: pool, schedules: store.schedules, bot: bot, routinesOpen: showRoutines)
                     .id(bot.id)
             } else {
@@ -182,7 +192,19 @@ struct AgentsView: View {
         }
         .background(Ink.lowest)
         .onExitCommand { AgentsWindow.close() }
-        .onReceive(NotificationCenter.default.publisher(for: .agentsSelect)) { n in selected = n.object as? UUID }
+        .onReceive(NotificationCenter.default.publisher(for: .agentsSelect)) { n in selected = n.object as? UUID; selectedGroup = nil }
+        .sheet(item: $groupSheet) { draft in
+            AgentGroupSheet(store: store, draft: draft) { id in selectedGroup = id }
+        }
+        .confirmationDialog("Delete the group “\(deletingGroup?.name ?? "")” and its messages?", isPresented: Binding(get: { deletingGroup != nil }, set: { if !$0 { deletingGroup = nil } })) {
+            Button("Delete", role: .destructive) {
+                if let g = deletingGroup { store.groups.delete(g.id); if selectedGroup == g.id { selectedGroup = nil } }
+                deletingGroup = nil
+            }
+            Button("Cancel", role: .cancel) { deletingGroup = nil }
+        } message: {
+            Text("The agents and their own chats stay. This can't be undone.")
+        }
         .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, rules in
             guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
             _ = store.setRules(rules, bot: b.id)
@@ -234,6 +256,7 @@ struct AgentsView: View {
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(store.bots) { b in row(b) }
+                    groupsSection
                 }
                 .padding(.horizontal, 6)
             }
@@ -264,13 +287,81 @@ struct AgentsView: View {
         }
     }
 
+    /// Slice 6: the Groups list under the agents (only Merlin's clicks make, change or delete a group).
+    private var groupsSection: some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text("Groups").font(Font.geist(11, .semibold)).foregroundStyle(Ink.onVariant)
+                Spacer()
+                Button { groupSheet = AgentGroupDraft(editing: nil) } label: {
+                    Image(systemName: "plus").font(.system(size: 9, weight: .bold))
+                        .frame(width: 20, height: 20)
+                        .background(Ink.high, in: Circle())
+                }
+                .buttonStyle(PressStyle())
+                .foregroundStyle(Ink.onSurface)
+                .help("New group")
+                .accessibilityLabel("New group")
+                .disabled(store.groups.groups.count >= AgentGroupStore.maxGroups || store.bots.count < AgentGroupStore.minMembers)
+            }
+            .padding(.horizontal, 8).padding(.top, 14).padding(.bottom, 2)
+            if store.groups.groups.isEmpty {
+                Text("Ask several agents at once with @.").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8).padding(.bottom, 4)
+            }
+            ForEach(store.groups.groups) { g in groupRow(g) }
+        }
+    }
+
+    private func groupRow(_ g: AgentGroup) -> some View {
+        let isSel = selectedGroup == g.id
+        let members = g.members.compactMap { id in store.bots.first { $0.id == id } }
+        let busy = store.groups.running[g.id]?.count ?? 0
+        let subtitle = busy > 0 ? "\(busy) working" : members.map(\.name).joined(separator: ", ")
+        return Button {
+            withAnimation(AgentMotion.arriveOrFade) { selectedGroup = g.id }
+        } label: {
+            HStack(spacing: 9) {
+                AgentGroupMarks(bots: members, size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(g.name).font(Font.geist(13, .medium)).foregroundStyle(Ink.onSurface).lineLimit(1)
+                    Text(subtitle).font(Font.geist(11)).foregroundStyle(busy > 0 ? Ink.accent : Ink.onVariant).lineLimit(1)
+                        .contentTransition(.numericText())
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background {
+                if isSel {
+                    if Motion.reduceMotion {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high).transition(.opacity)
+                    } else {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high)
+                            .matchedGeometryEffect(id: "selected", in: rows)
+                    }
+                } else if hovered == g.id {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Ink.high.opacity(0.5))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .onHover { hovered = $0 ? g.id : (hovered == g.id ? nil : hovered) }
+        .contextMenu {
+            Button("Edit…") { groupSheet = AgentGroupDraft(editing: g.id) }
+            Button("Delete…", role: .destructive) { deletingGroup = g }
+        }
+        .accessibilityLabel("Group \(g.name), \(subtitle)")
+    }
+
     private func row(_ b: AgentBot) -> some View {
-        let isSel = b.id == (selected ?? store.defaultBot?.id)
+        let isSel = selectedGroup == nil && b.id == (selected ?? store.defaultBot?.id)
         let job = store.runningJob(b.id)
         let subtitle = job.map { $0.state == .waiting ? "Waiting for your yes" : $0.step } ?? (b.role.isEmpty ? b.model.capitalized : b.role)
         let unread = isSel ? 0 : (store.unread[b.id] ?? 0)
         return Button {
-            withAnimation(AgentMotion.arriveOrFade) { selected = b.id }
+            withAnimation(AgentMotion.arriveOrFade) { selected = b.id; selectedGroup = nil }
         } label: {
             HStack(spacing: 9) {
                 AgentMark(bot: b, job: job, size: 28)
@@ -318,7 +409,7 @@ struct AgentsView: View {
     }
 }
 
-private struct AgentChatView: View {
+struct AgentChatView: View {
     @ObservedObject var store: AgentBots
     @ObservedObject var pool: AgentPool
     @ObservedObject var schedules: AgentScheduleStore
@@ -774,7 +865,9 @@ private struct AgentChatView: View {
     }
 
     /// What a click on a card does: a note opens in Merlin; a web page (http or https) or a file that exists opens. Else nothing.
-    private func action(for c: AgentCard) -> (() -> Void)? {
+    private func action(for c: AgentCard) -> (() -> Void)? { Self.cardAction(c, pool: pool) }
+
+    static func cardAction(_ c: AgentCard, pool: AgentPool) -> (() -> Void)? {
         if c.kind == "note", let note = c.note, !note.isEmpty { return { pool.open(note: note) } }
         guard let s = c.url, !s.isEmpty else { return nil }
         if let u = URL(string: s), ["http", "https"].contains(u.scheme?.lowercased() ?? ""), u.host != nil {
@@ -984,7 +1077,7 @@ private struct AgentSuggestionCard: View {
     }
 }
 
-private struct AgentCardView: View {
+struct AgentCardView: View {
     let card: AgentCard
     let open: (() -> Void)?
 
@@ -1396,8 +1489,33 @@ extension AgentsWindow {
                  "Read the draft\nList weak paragraphs, with the reason for each\nCheck each claim has a source\nWrite the list in my Essay note",
                  "Each time I list a weak paragraph you ask why, and claims without a source were the main problem today.", web: true, .open)
         }
-        func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
-            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
+        // Round 13, slice 6: a group chat (mention chips, answers with marks, the hint, a refusal, one member thinking)
+        // and an empty group.
+        var groupID: UUID?, emptyGroupID: UUID?
+        if let tutor, let helper, let essay {
+            let g = store.groups.create(name: "Study team", members: [tutor.id, helper.id, essay.id])
+            emptyGroupID = store.groups.create(name: "Revision", members: [tutor.id, essay.id])?.id
+            if let g {
+                groupID = g.id
+                func add(_ role: AgentGroupMessage.Role, _ text: String, _ bot: AgentBot? = nil, cost: Double? = nil, mentions: [UUID]? = nil) {
+                    store.groups.debugAppend(AgentGroupMessage(id: UUID(), role: role, text: text, date: Date(), botID: bot?.id, botName: bot?.name,
+                                                               state: role == .agent ? .done : nil, costUSD: cost, mentions: mentions), to: g.id)
+                }
+                add(.user, "@Physics tutor and @Essay coach: what should I revise first for Thursday?", mentions: [tutor.id, essay.id])
+                add(.agent, "Start with **Newton's second law**: it is half of chapter 4. Then do questions 1 to 6.", tutor, cost: 0.03)
+                add(.agent, "Your essay can wait until Friday. Ask @Email helper to tell Ms Patel if you need more time.", essay, cost: 0.02)
+                add(.user, "thanks both")
+                add(.app, AgentGroupRouting.hint)
+                add(.user, "@Email helper draft a note to Ms Patel asking for one more day", mentions: [helper.id])
+                let tj = AgentJobView(id: UUID(), name: helper.name, task: "draft a note", state: .working, step: "Writing a draft",
+                                      started: Date().addingTimeInterval(-12), ended: nil, tokens: 0, costUSD: nil, resultNote: nil, result: nil,
+                                      botID: helper.id, origin: .user)
+                pool.debugShow(pool.jobs + [tj])
+                store.groups.debugRunning(g.id, bot: helper.id, job: tj.id)
+            }
+        }
+        func draw(_ select: UUID?, dark: Bool, routines: Bool = false, group: UUID? = nil, to out: URL) {
+            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines, group: group) }.frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(origin: .zero, size: size)
             host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -1419,6 +1537,9 @@ extension AgentsWindow {
         draw(helper?.id, dark: false, to: URL(fileURLWithPath: base + "-ask.png"))
         draw(essay?.id, dark: false, to: URL(fileURLWithPath: base + "-suggest.png"))
         draw(essay?.id, dark: true, to: URL(fileURLWithPath: base + "-suggest-dark.png"))
+        draw(nil, dark: false, group: groupID, to: URL(fileURLWithPath: base + "-group.png"))
+        draw(nil, dark: true, group: groupID, to: URL(fileURLWithPath: base + "-group-dark.png"))
+        draw(nil, dark: false, group: emptyGroupID, to: URL(fileURLWithPath: base + "-group-empty.png"))
         if let tutor {
             drawTeach(store: store, bot: tutor, to: URL(fileURLWithPath: base + "-teach.png"))
             drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))
