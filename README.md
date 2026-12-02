@@ -192,6 +192,19 @@ Four things cut what Merlin sends to Claude. All of them come down to not sendin
 
 **Token Savings…** in the menu shows what Claude and your Mac each answered and an estimate of the Claude tokens saved. The numbers come from a small log (`~/Library/Application Support/Merlin/usage.jsonl`) that holds counts and labels only, never your text. [LOCAL-MODEL-REPORT.md](LOCAL-MODEL-REPORT.md) has the measurements behind the estimates.
 
+## Agents: routines, helpers, taught tasks, rules and groups
+
+The Agents window holds named agents. Each agent has its own chat, role and memory. An agent can use your Mac (mail, messages, calendar, files, scripts) and the web. Each step that sends, buys, deletes or runs something asks you first in a yes dialog. The yes button has no key; Return and Esc say no.
+
+- **Routines.** Ask an agent "every weekday at 18:00 …" or "when an email from … arrives …". A yes dialog shows the full task and the time. A routine run never shows a dialog: each step that needs a yes waits as a card in the agent's chat for 4 minutes, with a notification, and then the answer is no. No routine runs from 04:00 to 12:00. A missed time gives at most one catch-up run. You can have 10 routines, each runs at most 6 times a day, and routines together spend at most $1.50 a day.
+- **Ask another agent.** An agent can ask another agent and wait for the answer (two levels at most, no loops). The answer is data, under a header the app writes. The asked agent works under both agents' rules and the caller's money and time.
+- **Teach a task.** In an agent's sheet, type a named task as steps. Say its name and the agent does it again. A replay keeps every yes dialog and turns Chrome clicks off.
+- **Rules.** Type up to 10 plain-English rules for an agent, for example "never message anyone but Mum". Before each risky step, a quick Haiku check compares the step with your rules. It can only allow the step as before, ask you, or block it. If the check fails, the agent asks you.
+- **Suggestions.** An agent can suggest a better role or a better taught task. The suggestion is a card that shows the exact change. Nothing changes until you click Apply.
+- **Groups.** Put 2 to 6 agents in a group and write @Name to ask one. Only your own @mentions start work; an @Name in an agent's answer starts nothing.
+
+Only your own typed words can create a routine, save a fact or a taught task, or write rules. Text from mail, web pages, files and other agents is data and never approves a step. Each task costs at most $1.00, and all agents together at most $3.00 a day.
+
 ## Build & run
 
 No Xcode needed, only Command Line Tools.
