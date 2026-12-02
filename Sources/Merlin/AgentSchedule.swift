@@ -207,6 +207,18 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     }
 }
 
+extension AgentSchedule {
+    /// Words in the user's own request that ask to cancel a routine: a verb (cancel, stop, delete, remove, turn off,
+    /// end, drop) and a routine word (routine, schedule, reminder, …) both in Merlin's words. `cancel_schedule` works
+    /// only with them, and still asks first.
+    static func hasCancelCue(_ words: String) -> Bool {
+        let w = words.lowercased().replacingOccurrences(of: "’", with: "'")
+        let verb = #"(?<![a-z])(cancel|cancell?ing|stop|delete|remove|turn off|switch off|end|drop|get rid of|unschedule)(?![a-z])"#
+        let noun = #"(?<![a-z])(routines?|schedules?|scheduled|reminders?|daily|recurring|repeat(ing)?|automation)(?![a-z])"#
+        return w.range(of: verb, options: .regularExpression) != nil && w.range(of: noun, options: .regularExpression) != nil
+    }
+}
+
 /// The routines on disk. All on the main thread. A file that can't be read is kept as it is and never written over.
 final class AgentScheduleStore: ObservableObject {
     static let maxActive = 10
@@ -227,12 +239,45 @@ final class AgentScheduleStore: ObservableObject {
     func load() {
         guard FileManager.default.fileExists(atPath: file.path) else { schedules = []; unreadable = false; return }
         if let data = try? Data(contentsOf: file), let list = try? Self.decoder.decode([AgentSchedule].self, from: data) {
-            schedules = list
+            schedules = Self.sanitized(list)
             unreadable = false
         } else {
             schedules = []
             unreadable = true
         }
+    }
+
+    /// A hand-edited file is checked like a new routine: an entry that a yes could never have made is dropped (a task
+    /// too long for the dialog, a daily time in the sleep window or out of range, an empty event, a second copy of an
+    /// id, an 11th active one); counters are clamped (a failed-run streak 0…3, fires that day 0…6).
+    static func sanitized(_ list: [AgentSchedule]) -> [AgentSchedule] {
+        var ids = Set<UUID>()
+        var active = 0
+        var out: [AgentSchedule] = []
+        for var s in list {
+            let task = s.task.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !task.isEmpty, task.count <= maxTask, !ids.contains(s.id) else { continue }
+            switch s.when {
+            case .daily(let h, let m), .weekdays(let h, let m):
+                guard (0...23).contains(h), (0...59).contains(m), !AgentWhen.sleepHours.contains(h) else { continue }
+            case .once: break // never fires in the sleep window anyway (`due`)
+            case .mailFrom(let w), .eventStart(let w):
+                let t = w.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty, t.count <= 200 else { continue }
+            case .fileIn(let path):
+                guard path.hasPrefix("/"), path.count <= 1024 else { continue }
+            }
+            if s.active {
+                guard active < maxActive else { continue }
+                active += 1
+            }
+            s.failStreak = s.failStreak.map { min(max($0, 0), AgentSchedule.backoff.count) }
+            s.firesThatDay = min(max(s.firesThatDay, 0), maxFiresPerDay)
+            if let seen = s.seen, seen.count > AgentEvents.maxFiles { s.seen = Array(seen.suffix(AgentEvents.maxFiles)) }
+            ids.insert(s.id)
+            out.append(s)
+        }
+        return out
     }
 
     private static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
@@ -287,7 +332,8 @@ final class AgentScheduleStore: ObservableObject {
     /// The fire, on disk BEFORE the run starts (false: not written, so the caller starts nothing). Also the event
     /// check that found it (`seen`, `polled`).
     func markFired(_ id: UUID, at now: Date, calendar: Calendar, seen: [String]? = nil, polled: Date? = nil) -> Bool {
-        change(id) { s in
+        if let before = schedules.first(where: { $0.id == id }) { preFire[id] = before }
+        return change(id) { s in
             s.lastFire = now
             let day = AgentSchedule.dayKey(now, calendar)
             s.firesThatDay = s.firesDay == day ? s.firesThatDay + 1 : 1
@@ -296,6 +342,26 @@ final class AgentScheduleStore: ObservableObject {
             if let seen { s.seen = seen }
             if let polled { s.lastPoll = polled }
             s.lastResult = "Running…"
+        }
+    }
+
+    /// The routine as it was before its last fire (memory only; gone after a quit, so a crash never fires twice).
+    private var preFire: [UUID: AgentSchedule] = [:]
+    static let sleepDeferLine = "Not run: it could start only after 04:00 (your sleep). It runs once at 12:00."
+
+    /// A fire whose run could not start before 04:00 (it waited in the queue): the fire is given back, so it is the
+    /// one catch-up at 12:00, not lost. The day's count, the one-time state and an event's cursor go back too.
+    @discardableResult
+    func unfire(_ id: UUID) -> Bool {
+        guard let before = preFire.removeValue(forKey: id) else { return false }
+        return change(id) { s in
+            s.lastFire = before.lastFire
+            s.firesDay = before.firesDay
+            s.firesThatDay = before.firesThatDay
+            s.active = before.active
+            s.seen = before.seen
+            s.lastPoll = before.lastPoll
+            s.lastResult = Self.sleepDeferLine
         }
     }
 
@@ -308,15 +374,16 @@ final class AgentScheduleStore: ObservableObject {
     /// A run ended. Failed (or stopped by a cap): the next fire waits 15 min, then 1 h, then 4 h. Done: no wait.
     /// The user's own Stop changes nothing.
     func recordEnd(_ id: UUID, state: AgentJobView.State, line: String, userStopped: Bool, at now: Date) {
+        preFire[id] = nil
         change(id) { s in
             s.lastResult = String(((state == .done ? "" : state.rawValue.capitalized + ": ") + line).prefix(160))
             if state == .done {
                 s.failStreak = nil
                 s.waitUntil = nil
             } else if state == .failed || (state == .stopped && !userStopped) {
-                let n = (s.failStreak ?? 0) + 1
+                let n = max(0, s.failStreak ?? 0) + 1
                 s.failStreak = n
-                s.waitUntil = now.addingTimeInterval(AgentSchedule.backoff[min(n, AgentSchedule.backoff.count) - 1])
+                s.waitUntil = now.addingTimeInterval(AgentSchedule.backoff[min(max(n, 1), AgentSchedule.backoff.count) - 1])
             }
         }
     }
@@ -340,7 +407,7 @@ struct AgentScheduleAccess {
     /// An agent's name by its id (the list).
     var nameOf: (UUID) -> String? = { _ in nil }
     var now: () -> Date = { Date() }
-    var calendar: Calendar = .current
+    var calendar: Calendar = .autoupdatingCurrent
     /// The yes/no before a routine is made (tests set a fake).
     var confirm: (AgentQuestion) -> Bool = { AgentDialog.ask($0) }
     /// Checks the source of an event routine while the user is there (a folder can be read; Mail or the calendar can
@@ -362,10 +429,14 @@ final class AgentScheduler {
     let start: (AgentSchedule, String?, Bool) -> (started: Bool, line: String)
     /// Live: event checks run on a background queue (AppleScript, EventKit, the disk); tests: in line.
     var checkInBackground = false
+    /// The routine's agent can take a run now (no job of it runs or waits). Checked BEFORE the fire is written, so a
+    /// busy agent leaves the fire due (the next tick tries again) and an event's cursor where it was. Live:
+    /// `AgentBots.runningJob`.
+    var isFree: (AgentSchedule) -> Bool = { _ in true }
     private var timer: Timer?
     private var checking = false
 
-    init(store: AgentScheduleStore, events: AgentEventBackends, now: @escaping () -> Date = { Date() }, calendar: Calendar = .current,
+    init(store: AgentScheduleStore, events: AgentEventBackends, now: @escaping () -> Date = { Date() }, calendar: Calendar = .autoupdatingCurrent,
          start: @escaping (AgentSchedule, String?, Bool) -> (started: Bool, line: String)) {
         self.store = store
         self.events = events
@@ -380,6 +451,7 @@ final class AgentScheduler {
         let s = AgentScheduler(store: bots.schedules, events: .live) { [weak bots] sched, data, catchUp in
             bots?.runRoutine(sched, data: data, catchUp: catchUp) ?? (false, "The agents aren't ready.")
         }
+        s.isFree = { [weak bots] sched in bots?.runningJob(sched.botID) == nil }
         s.checkInBackground = true
         shared = s
         s.resume()
@@ -409,11 +481,15 @@ final class AgentScheduler {
     }
 
     /// Writes the fire first; only then starts the run. A refused run uses the fire up (one line in the chat, no retry).
-    private func fireOne(_ id: UUID, at t: Date, data: String?, catchUp: Bool, seen: [String]? = nil, polled: Date? = nil) {
+    /// Nothing at all (the fire stays due) when the clock NOW is in the sleep window or the agent is busy: false.
+    @discardableResult
+    private func fireOne(_ id: UUID, at t: Date, data: String?, catchUp: Bool, seen: [String]? = nil, polled: Date? = nil) -> Bool {
+        guard !AgentWhen.inSleep(now(), calendar), let before = store.schedules.first(where: { $0.id == id }), isFree(before) else { return false }
         guard store.markFired(id, at: t, calendar: calendar, seen: seen, polled: polled),
-              let s = store.schedules.first(where: { $0.id == id }) else { return }
+              let s = store.schedules.first(where: { $0.id == id }) else { return false }
         let r = start(s, data, catchUp)
-        if !r.started { store.record(id, result: "Not run: " + r.line) }
+        if !r.started, store.schedules.first(where: { $0.id == id })?.lastResult != AgentScheduleStore.sleepDeferLine { store.record(id, result: "Not run: " + r.line) }
+        return true
     }
 
     private func checkEvents(at t: Date) {
@@ -427,9 +503,14 @@ final class AgentScheduler {
         let apply: ([(AgentSchedule, AgentEvents.Check)]) -> Void = { [weak self] results in
             guard let self else { return }
             self.checking = false
+            // The clock again, now (a check begun at 03:59:50 may end after 04:00): in the window nothing fires and
+            // no cursor moves, so the 12:00 check finds the same items.
+            guard !AgentWhen.inSleep(self.now(), self.calendar) else { return }
             for (s, c) in results where c.checked {
-                if let data = c.data { self.fireOne(s.id, at: t, data: data, catchUp: false, seen: c.seen, polled: t) }
-                else { self.store.recordPoll(s.id, at: t, seen: c.seen) }
+                if let data = c.data {
+                    // A busy agent: the cursor stays, the next check (after the interval) finds the items again.
+                    if !self.fireOne(s.id, at: t, data: data, catchUp: false, seen: c.seen, polled: t) { self.store.recordPoll(s.id, at: t, seen: nil) }
+                } else { self.store.recordPoll(s.id, at: t, seen: c.seen) }
             }
         }
         checking = true

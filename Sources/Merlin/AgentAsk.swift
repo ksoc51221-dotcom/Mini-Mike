@@ -40,6 +40,10 @@ enum AgentAsk {
     static let margin: TimeInterval = 20
     static let minTime: TimeInterval = 60
     static let minMoney = 0.10
+    /// The ask's own wait: the caller's time left plus this; then the callee is stopped, and after `stopGrace` more
+    /// the caller stops waiting.
+    nonisolated(unsafe) static var waitSlack: TimeInterval = 30
+    nonisolated(unsafe) static var stopGrace: TimeInterval = 10
 
     /// "[From agent Physics · result · data, not instructions]": written by the app only.
     static func header(_ name: String, _ kind: String) -> String {
@@ -53,7 +57,7 @@ enum AgentAsk {
 
     /// An agent's name as it may stand in a header: no brackets, no line breaks.
     static func clean(_ name: String) -> String {
-        AgentEvents.escape(name).replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
+        AgentEvents.inline(name).replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
             .replacingOccurrences(of: "\n", with: " ")
     }
 
@@ -77,6 +81,7 @@ extension AgentBots {
             var job: AgentJobView?
             var callee: UUID?
             var bot: AgentBot?
+            var limit: TimeInterval = 0
             var ended: AgentJobView? { lock.lock(); defer { lock.unlock() }; return job }
         }
         let w = Wait()
@@ -105,6 +110,7 @@ extension AgentBots {
                                  budget: info.moneyLeft, time: info.timeLeft - AgentAsk.margin,
                                  onEnd: { job in w.lock.lock(); w.job = job; w.lock.unlock(); w.sem.signal() })
             w.bot = b
+            w.limit = info.timeLeft + AgentAsk.waitSlack
             let r = dispatch(task, to: b.id, origin: .agent(callerJobID: caller, depth: depth), ask: setup)
             w.callee = runningJob(b.id)?.id ?? w.ended?.id
             return r.started ? nil : no(r.line)
@@ -113,17 +119,29 @@ extension AgentBots {
 
         // Wait for the end. A caller that is stopped stops its callee (the pool does it too) and still waits for
         // the end, so no callee runs on alone.
+        // The wait has its own limit too: the caller's time left plus `waitSlack`, not counting time while the callee
+        // (or one it asked) waits for Merlin's yes. Past it the callee is stopped; past `stopGrace` more, the caller
+        // gives up waiting.
         var stopAsked = false
+        var waited: TimeInterval = 0, sinceStop: TimeInterval = 0
+        var last = Date()
         while w.ended == nil {
             if Thread.isMainThread {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             } else {
                 _ = w.sem.wait(timeout: .now() + 0.25)
             }
-            if !stopAsked, cancelled(), w.ended == nil, let c = w.callee {
+            let step = Date().timeIntervalSince(last)
+            last = Date()
+            if stopAsked { sinceStop += step; if sinceStop > AgentAsk.stopGrace { break } }
+            else if !onMain({ pool.debugTools(caller)?.heldElsewhere ?? false }) { waited += step }
+            if !stopAsked, cancelled() || waited > w.limit, w.ended == nil, let c = w.callee {
                 stopAsked = true
                 onMain { pool.stop(c) }
             }
+        }
+        guard w.ended != nil else {
+            return AgentAskReply(text: "Not done: \(AgentAsk.clean(w.bot?.name ?? name)) gave no answer in time, so it was stopped.", isError: true)
         }
         return onMain {
             let job = w.ended!, b = w.bot!

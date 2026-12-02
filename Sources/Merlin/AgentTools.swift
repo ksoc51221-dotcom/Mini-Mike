@@ -52,17 +52,21 @@ final class AgentTools {
     var askAgent: ((String, String, AgentMarks) -> AgentAskReply)?
     /// The newest messages of an agent's chat: (name, how many) → the text under the app's header. Nil: no tool.
     var readAgentChat: ((String, Int) -> AgentToolResult)?
-    /// Only a user run (depth 0) and an agent that a user run asked (depth 1) may ask agents; a depth-2 run, a
-    /// schedule run and an event run may not (they don't see the tools, and a call is refused).
+    /// Only a user run from Merlin's own words (depth 0) and an agent such a run asked in a real ask chain (depth 1,
+    /// with the caller's job id) may ask agents; a `start_agent` handoff, a depth-2 run, a schedule run and an event
+    /// run may not (they don't see the tools, and a call is refused).
     var mayAskAgents: Bool {
         switch origin {
-        case .user: return true
-        case .agent(_, let depth): return depth <= 1
+        case .user: return !handoff
+        case .agent(let caller, let depth): return caller != nil && depth <= 1
         default: return false
         }
     }
     /// True while the agent this run asked waits for Merlin's yes in its chat: this run's clock stops too (main thread).
     var heldElsewhere = false
+    /// A job the quick loop handed over (`start_agent`): attended, from Merlin's words, but no `ask_agent` or
+    /// `read_agent_messages` (set by the pool from `JobOptions.handoff`).
+    var handoff = false
     /// The private-data marks of this run (an asked agent starts with them, and gives its own back).
     var marks: AgentMarks { AgentMarks(web: usedWeb, personal: usedPersonal) }
 
@@ -416,12 +420,8 @@ final class AgentTools {
             guard let start = startAgent, origin.isUser else { return AgentToolResult(text: "No tool called start_agent.", isError: true) }
             let task = str("task")
             guard !task.isEmpty else { return AgentToolResult(text: "start_agent needs the task.", isError: true) }
-            // The started job is unattended (origin agent): its dialogs wait in the agent's chat.
-            return AgentToolResult(text: onMain { () -> String in
-                AgentOrigin.callerOrigin = .agent(callerJobID: nil, depth: 1)
-                defer { AgentOrigin.callerOrigin = nil }
-                return start(task)
-            }, isError: false)
+            // The started job is attended (Merlin's own words, `AgentBots.handoff`): its dialogs are the normal panel.
+            return AgentToolResult(text: onMain { start(task) }, isError: false)
         case "mail_read":
             let n = (args["count"] as? Double).map { Int($0) } ?? (args["count"] as? Int) ?? 5
             onMain { onStep?("Reading your inbox") }
@@ -878,7 +878,8 @@ final class AgentTools {
         case "ask_agent":
             // "Asked Physics" and the first line of its answer (the app's "Not done" line, if there is one).
             let lines = text.split(separator: "\n").map(String.init)
-            let first = lines.first?.hasPrefix("[From agent ") == true ? (lines.dropFirst().first ?? "") : (lines.first ?? "")
+            var first = lines.first?.hasPrefix("[From agent ") == true ? (lines.dropFirst().first ?? "") : (lines.first ?? "")
+            if first.hasPrefix("│ ") { first = String(first.dropFirst(2)) }
             addCard(AgentCard(kind: "agent", title: "Asked \(str("name"))", subtitle: AgentPool.firstLine(first), detail: ""))
         case "message_send":
             addCard(AgentCard(kind: "message", title: str("to"), subtitle: "Messages", detail: (args["text"] as? String) ?? ""))
@@ -1077,7 +1078,7 @@ final class AgentTools {
         let lines = onMain { () -> [String] in
             access.store.schedules.map { s in
                 let who = access.nameOf(s.botID) ?? "an agent"
-                return "\(s.shortID) · \(who) · \(s.when.label(access.calendar))\(s.active ? "" : " (ran)") · task: \(s.task) · last: \(s.lastResult ?? "not run yet")"
+                return "\(s.shortID) · \(who) · \(s.when.label(access.calendar))\(s.active ? "" : " (ran)") · task: \(AgentEvents.inline(s.task)) · last: \(AgentEvents.inline(s.lastResult ?? "not run yet"))"
             }
         }
         return AgentToolResult(text: lines.isEmpty ? "No routines." : "ROUTINES (data):\n" + lines.joined(separator: "\n"), isError: false)
@@ -1088,11 +1089,20 @@ final class AgentTools {
         guard !usedWeb && !usedPersonal else {
             return AgentToolResult(text: "Not cancelled: this task read web pages or private data. The user can cancel it in the Agents window.", isError: true)
         }
+        // Like creation: only when Merlin's own words ask to cancel a routine, and only after a yes that shows it.
+        guard AgentSchedule.hasCancelCue(ownWords) else {
+            return AgentToolResult(text: "Not cancelled: the user's own words don't ask to cancel a routine. Tell the user they can cancel it in the Agents window.", isError: true)
+        }
         guard let s = onMain({ access.store.find(id) }) else {
             return AgentToolResult(text: "No routine has the id “\(id)”. Call list_schedules for the ids.", isError: true)
         }
-        let ok = onMain { () -> Bool in onStep?("Cancelling a routine"); return access.store.cancel(s.id) }
-        return AgentToolResult(text: ok ? "Cancelled the routine \(s.shortID) (\(s.when.label(access.calendar)))." : "Merlin couldn't change the routines file.", isError: !ok)
+        let who = onMain { access.nameOf(s.botID) } ?? access.botName
+        let q = AgentQuestion(title: "Cancel this routine of \(who)?", detail: s.task + "\n\n" + s.when.label(access.calendar),
+                              yes: "Cancel routine", no: "Keep it", agent: access.botName)
+        return confirmed({ access.confirm(q) }, no: "The user said keep the routine.") {
+            let ok = onMain { () -> Bool in onStep?("Cancelling a routine"); return access.store.cancel(s.id) }
+            return AgentToolResult(text: ok ? "Cancelled the routine \(s.shortID) (\(s.when.label(access.calendar)))." : "Merlin couldn't change the routines file.", isError: !ok)
+        }
     }
 
     // MARK: Live

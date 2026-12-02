@@ -266,9 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tools.onStep = { line in report(line + "…") }
         tools.saveNote = AgentPool.liveSaveNote
         // A long task with no agent named goes to the default agent "Merlin" (its chat in the Agents window).
-        tools.startAgent = { [weak self] task in
-            guard let bots = AgentBots.shared, let b = bots.defaultBot else { return self?.agents.start(task) ?? "Agents aren't ready." }
-            return bots.send(task, to: b.id) + " Open the Agents window to follow it."
+        // The job is attended: Merlin's own words and this run's marks go with it (`AgentBots.handoff`).
+        tools.startAgent = { [weak self, weak tools] task in
+            AgentBots.handoff(task, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: AgentBots.shared, pool: self?.agents)
         }
         report("Working on it…")
         agent.run(text, tools: tools) { [weak self] outcome in

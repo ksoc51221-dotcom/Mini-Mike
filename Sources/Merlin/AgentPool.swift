@@ -11,7 +11,8 @@ import Combine
 // thread; `AgentPool` is an `ObservableObject`.
 
 /// Who started a job (round 13). `user`: Merlin typed or spoke the task. `schedule` and `event`: a routine the user
-/// approved fired. `agent`: another agent's or the quick loop's `start_agent`. Schedule, event and agent runs are
+/// approved fired. `agent`: another agent asked (`ask_agent`). The quick loop's `start_agent` is a `user` run (attended,
+/// `JobOptions.handoff`). Schedule, event and agent runs are
 /// unattended: their dialogs wait in the agent's chat (`AgentHold`), they get no `remember`, `start_agent` or schedule
 /// tools, no Chrome clicks, and no "in your words" pass (`userWords` is nil).
 enum AgentOrigin: Codable, Equatable {
@@ -189,9 +190,23 @@ final class AgentPool: ObservableObject {
         var startMarks: AgentMarks? = nil
         var budgetCap: Double? = nil
         var timeCap: TimeInterval? = nil
+        /// A job the quick loop handed over (`start_agent`, `AgentBots.handoff`): a user run (the panel, Chrome
+        /// clicks, `remember`), with Merlin's own words as `userWords` and the quick run's marks as `startMarks`, but
+        /// no `ask_agent` or `read_agent_messages`.
+        var handoff = false
+        /// Merlin's own words for this run when they differ from the task (a handoff). Nil: the task.
+        var userWords: String? = nil
+        /// A schedule or event run that could start only inside 04:00–12:00 (it waited in the queue): it never
+        /// starts, and this is called instead of `onEnd` (the routine gives its fire back for 12:00).
+        var onSleep: (() -> Void)? = nil
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
+    /// The clock and calendar of the sleep check at the real start (tests: fakes).
+    var now: () -> Date = { Date() }
+    var calendar: Calendar = .autoupdatingCurrent
+    private var slept: Set<UUID> = []
+    static let sleepLine = "Not run now: no routine starts from 04:00 to 12:00 (your sleep). It runs once at 12:00."
 
     init(profile: AgentLoop.Profile = .worker, makeTools: @escaping (String) -> AgentTools?,
          saveNote: @escaping (String, String) -> String, openNote: @escaping (String) -> Void = { _ in },
@@ -254,6 +269,7 @@ final class AgentPool: ObservableObject {
         jobs.append(job)
         if running < Self.size {
             launch(job.id)
+            if slept.remove(job.id) != nil { return Self.sleepLine }
             return "Agent “\(job.name)” started. \(limitsLine)"
         }
         return "Agent “\(job.name)” waits: \(Self.size) agents are busy."
@@ -292,12 +308,13 @@ final class AgentPool: ObservableObject {
         tools.applyOrigin(origin)
         tools.hold = opts.hold
         tools.remember = origin.isUser ? opts.remember : nil
+        tools.handoff = opts.handoff
         tools.schedules = origin.isUser ? opts.schedules : nil
         if !origin.isUser { tools.startAgent = nil }
         if let m = opts.startMarks { tools.inheritMarks(m) }
         // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
         // unattended run has none: nothing in it is "in your words".
-        tools.userWords = origin.isUser ? task : nil
+        tools.userWords = origin.isUser ? (opts.userWords ?? task) : nil
     }
 
     /// What one more unattended job may use of the $1.50 share (nil: the share is used up).
@@ -330,7 +347,12 @@ final class AgentPool: ObservableObject {
     }
 
     /// The marks of a job that ended (once): its caller takes them.
+    /// The money all running jobs keep free in the day's total (tests: nothing is left behind).
+    var reservedUSD: Double { reserves.values.reduce(0, +) + unattendedReserves.values.reduce(0, +) }
+
     func takeMarks(_ id: UUID) -> AgentMarks? { endMarks.removeValue(forKey: id) }
+    /// The same, without taking them (the chat flags an answer of a run that read private data).
+    func peekMarks(_ id: UUID) -> AgentMarks? { endMarks[id] }
 
     /// True while this job runs (or waits for a free place).
     func isActive(_ id: UUID) -> Bool { jobs.contains { $0.id == id } }
@@ -356,6 +378,16 @@ final class AgentPool: ObservableObject {
         guard let job = jobs.first(where: { $0.id == id }) else { return }
         let opts = options[id] ?? JobOptions()
         let origin = opts.origin ?? .user
+        // The sleep window at the REAL start: a routine that waited in the queue past 04:00 doesn't start now. It
+        // leaves quietly (no failure, no back-off, no history line) and its fire goes back for the 12:00 catch-up.
+        if origin.scheduleID != nil, AgentWhen.inSleep(now(), calendar) {
+            jobs.removeAll { $0.id == id }
+            options[id] = nil
+            slept.insert(id)
+            opts.onSleep?()
+            if let next = jobs.first(where: { $0.state == .queued }), running < Self.size { launch(next.id) }
+            return
+        }
         // An asked agent's money is moved out of its caller's reserve (it counts in the caller's share, once).
         let parent = opts.parent
         let moneyUnattended = parent.flatMap { unattendedMoney[$0] } ?? origin.isUnattended
@@ -401,8 +433,8 @@ final class AgentPool: ObservableObject {
         tools.onAsk = { [weak self] asking in
             DispatchQueue.main.async {
                 self?.update(id) { $0.state = asking ? .waiting : .working }
-                // An asked agent waits for Merlin's yes: the caller's clock stops too.
-                if let parent { self?.jobTools[parent]?.heldElsewhere = asking }
+                // An asked agent waits for Merlin's yes: every caller up the chain (A→B→C) stops its clock too.
+                self?.setHeld(above: id, asking)
             }
         }
         let loop: AgentJobRunner = makeRunner?(job) ?? AgentLoop()
@@ -437,16 +469,19 @@ final class AgentPool: ObservableObject {
             self.spend.add(own, unattended: moneyUnattended)
             self.reserves[id] = nil
             self.unattendedReserves[id] = nil
-            if let parent {
+            // A held step that never got its late `onAsk(false)` (the job was stopped while its card waited): every
+            // caller above starts its clock again.
+            self.setHeld(above: id, false)
+            if let parent, self.loops[parent] != nil {
                 // The caller's reserve gets back what its asked agent didn't spend; its cap counts what it did.
-                // Its own spend and what the agents it asked spent (A→B→C: C's cost reaches A too).
+                // Its own spend and what the agents it asked spent (A→B→C: C's cost reaches A too). A caller that
+                // already ended keeps nothing under its id (no reserve left behind).
                 let total = own + asked
                 self.calleeSpent[parent, default: 0] += total
                 self.reserves[parent] = (self.reserves[parent] ?? 0) + max(0, budget - total)
                 if moneyUnattended { self.unattendedReserves[parent] = (self.unattendedReserves[parent] ?? 0) + max(0, budget - total) }
                 self.loops[parent]?.extraSpentUSD = self.calleeSpent[parent] ?? 0
                 if self.callees[parent] == id { self.callees[parent] = nil }
-                self.jobTools[parent]?.heldElsewhere = false
             }
             self.endMarks[id] = tools.marks
             self.jobTools[id] = nil
@@ -474,6 +509,16 @@ final class AgentPool: ObservableObject {
             case .failed(let line):
                 self.finish(id, state: .failed, line: line)
             }
+        }
+    }
+
+    /// Sets `heldElsewhere` on every caller above this job (its parent, the parent's parent, …). Main thread.
+    private func setHeld(above id: UUID, _ held: Bool) {
+        var seen: Set<UUID> = [id]
+        var next = options[id]?.parent
+        while let p = next, seen.insert(p).inserted {
+            jobTools[p]?.heldElsewhere = held
+            next = options[p]?.parent
         }
     }
 
