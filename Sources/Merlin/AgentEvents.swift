@@ -65,6 +65,7 @@ enum AgentEvents {
     static let markers: [String] = [
         #"new\s*task"#, #"event\s*data"#, #"chat\s*so\s*far"#, #"what\s*the\s*user\s*asked\s*you\s*to\s*remember"#,
         #"other\s*agents\s*you\s*can\s*ask"#, #"this\s*run\s*started\s*by\s*itself"#, #"end\s*of\s*data"#,
+        #"taught\s*task"#, #"tasks\s*the\s*user\s*taught\s*you"#,
         #"(?<![a-z])(task|request|question|routines|emails|contacts|events|system|user|assistant)\s*(\([^)\n]{0,80}\))?\s*:"#,
     ]
 

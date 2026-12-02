@@ -114,10 +114,18 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     var active: Bool
     /// When it fired last (written before the run starts).
     var lastFire: Date?
+    /// True when the last result may hold private data (`list_schedules` then marks its caller as private).
+    var lastResultIsPrivate: Bool {
+        guard let r = lastResult, !r.isEmpty else { return false }
+        return lastPrivate ?? when.isEvent
+    }
     /// The day of `firesThatDay` ("2026-12-02").
     var firesDay: String?
     var firesThatDay: Int
     var lastResult: String?
+    /// Item C: the last result comes from a run that read private data. Nil on older files: an event routine's
+    /// non-empty last result counts as private (its run started private).
+    var lastPrivate: Bool? = nil
     /// Events: the last check, and the items known then (nil until the first check, which only records).
     var lastPoll: Date?
     var seen: [String]?
@@ -342,6 +350,7 @@ final class AgentScheduleStore: ObservableObject {
             if let seen { s.seen = seen }
             if let polled { s.lastPoll = polled }
             s.lastResult = "Running…"
+            s.lastPrivate = false
         }
     }
 
@@ -362,6 +371,7 @@ final class AgentScheduleStore: ObservableObject {
             s.seen = before.seen
             s.lastPoll = before.lastPoll
             s.lastResult = Self.sleepDeferLine
+            s.lastPrivate = false
         }
     }
 
@@ -373,10 +383,11 @@ final class AgentScheduleStore: ObservableObject {
 
     /// A run ended. Failed (or stopped by a cap): the next fire waits 15 min, then 1 h, then 4 h. Done: no wait.
     /// The user's own Stop changes nothing.
-    func recordEnd(_ id: UUID, state: AgentJobView.State, line: String, userStopped: Bool, at now: Date) {
+    func recordEnd(_ id: UUID, state: AgentJobView.State, line: String, userStopped: Bool, at now: Date, privateRun: Bool = false) {
         preFire[id] = nil
         change(id) { s in
             s.lastResult = String(((state == .done ? "" : state.rawValue.capitalized + ": ") + line).prefix(160))
+            s.lastPrivate = privateRun
             if state == .done {
                 s.failStreak = nil
                 s.waitUntil = nil
@@ -389,7 +400,7 @@ final class AgentScheduleStore: ObservableObject {
     }
 
     func record(_ id: UUID, result: String) {
-        change(id) { $0.lastResult = String(result.prefix(160)) }
+        change(id) { $0.lastResult = String(result.prefix(160)); $0.lastPrivate = false }
     }
 
     /// Pictures only (`--agentsshot`): a routine shown with a last result.

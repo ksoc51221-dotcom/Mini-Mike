@@ -89,6 +89,9 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     var cards: [AgentCard]? = nil
     /// Who started it (nil on disk: `.user`).
     var origin: AgentOrigin? = nil
+    /// Round 13, slice 3: the taught tasks this run read in full (the matched block or `taught_task`), each with the
+    /// SHA-256 of its text then. Optional: older files lack it.
+    var taughtRead: [AgentTaughtRead]? = nil
 
     static let maxSteps = 12
 
@@ -199,6 +202,13 @@ final class AgentPool: ObservableObject {
         /// A schedule or event run that could start only inside 04:00–12:00 (it waited in the queue): it never
         /// starts, and this is called instead of `onEnd` (the routine gives its fire back for 12:00).
         var onSleep: (() -> Void)? = nil
+        /// Round 13, slice 3: the taught task Merlin's words named (its steps are in `prompt`), and the agent's taught
+        /// tasks by name for the `taught_task` tool (nil: no tool).
+        var taughtStart: AgentTaughtRead? = nil
+        var taughtLookup: ((String) -> AgentTaught?)? = nil
+        /// Coordinator item A: the run starts private ONLY because of flagged messages in its chat, and their texts.
+        var chatFlagOnly = false
+        var chatFlagTexts: [String] = []
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -312,6 +322,10 @@ final class AgentPool: ObservableObject {
         tools.schedules = origin.isUser ? opts.schedules : nil
         if !origin.isUser { tools.startAgent = nil }
         if let m = opts.startMarks { tools.inheritMarks(m) }
+        tools.chatFlagOnly = origin.isUser && opts.chatFlagOnly
+        tools.chatFlagTexts = tools.chatFlagOnly ? opts.chatFlagTexts : []
+        tools.taughtLookup = opts.taughtLookup
+        if let r = opts.taughtStart, origin.isUser { tools.noteTaught(r) }
         // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
         // unattended run has none: nothing in it is "in your words".
         tools.userWords = origin.isUser ? (opts.userWords ?? task) : nil
@@ -426,6 +440,8 @@ final class AgentPool: ObservableObject {
         }
         jobTools[id] = tools
         unattendedMoney[id] = moneyUnattended
+        if !tools.taughtRead.isEmpty { update(id) { $0.taughtRead = tools.taughtRead } }
+        tools.onTaught = { [weak self] list in DispatchQueue.main.async { self?.update(id) { $0.taughtRead = list } } }
         tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line; $0.addStep(line) } } }
         tools.onCard = { [weak self] card in
             DispatchQueue.main.async { self?.update(id) { $0.cards = ($0.cards ?? []) + [card] } }
@@ -486,7 +502,9 @@ final class AgentPool: ObservableObject {
             self.endMarks[id] = tools.marks
             self.jobTools[id] = nil
             self.unattendedMoney[id] = nil
+            let readList = tools.taughtRead
             self.update(id) {
+                if !readList.isEmpty { $0.taughtRead = readList }
                 $0.costUSD = cost.map { $0 + asked }
                 $0.tokens = loop.lastTokens
             }

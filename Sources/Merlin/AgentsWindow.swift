@@ -545,9 +545,38 @@ private struct AgentChatView: View {
             }
             .frame(maxWidth: 540)
             .padding(.top, 6)
+            taughtChips
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 96)
+    }
+
+    /// Round 13, slice 3: one chip a taught task ("Do Weekly report"); a click fills the field, it doesn't send.
+    @ViewBuilder private var taughtChips: some View {
+        let taught = store.taught(bot.id)
+        if !taught.isEmpty {
+            VStack(spacing: 6) {
+                Text("Taught tasks").font(Font.geist(11, .semibold)).foregroundStyle(Ink.onVariant)
+                FlowChips(items: taught.prefix(8).map(\.name)) { name in
+                    Button { draft = "do " + name; focused = true } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "list.number").font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(AgentLook.of(bot).color)
+                            Text(name).font(Font.geist(12)).foregroundStyle(Ink.onSurface).lineLimit(1)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Ink.container, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Ink.outline.opacity(0.14), lineWidth: 1))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressStyle())
+                    .help("Fill in “do \(name)”")
+                }
+            }
+            .frame(maxWidth: 540)
+            .padding(.top, 4)
+            .merlinArrival(index: Self.quickStarts.count + 2)
+        }
     }
 
     static let quickSymbols = ["book.closed.fill", "arrowshape.turn.up.left.fill", "magnifyingglass", "calendar"]
@@ -919,7 +948,10 @@ private struct AgentEditSheet: View {
             }
             Text("The role picks the agent's symbol: physics, email, essay, notes, research, code and more.")
                 .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
-            if let bot, let store { AgentMemorySection(store: store, bot: bot.id) }
+            if let bot, let store {
+                AgentMemorySection(store: store, bot: bot.id)
+                AgentTaughtSection(store: store, bot: bot.id)
+            }
             if problem { Text("That name is empty or another agent has it.").font(Font.geist(12)).foregroundStyle(Ink.error) }
             HStack {
                 Spacer()
@@ -975,9 +1007,195 @@ private struct AgentMemorySection: View {
     }
 }
 
+/// Round 13, slice 3: the edit sheet's "Taught" part: each task Merlin taught (name, step count, Edit, Delete) and
+/// Teach. Only this sheet writes taught tasks.
+private struct AgentTaughtSection: View {
+    @ObservedObject var store: AgentBots
+    let bot: UUID
+    @State private var editing: AgentTaughtDraft?
+
+    var body: some View {
+        let list = store.taught(bot)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Taught").font(Font.geist(12, .semibold)).foregroundStyle(Ink.onSurface)
+                Spacer()
+                Button("Teach") { editing = AgentTaughtDraft(task: nil) }
+                    .controlSize(.small)
+                    .disabled(list.count >= AgentTaughtRules.maxTasks)
+                    .help("Write a task's steps once; then say its name")
+            }
+            if list.isEmpty {
+                Text("Teach a task: give it a name and write its steps. Then say “do <name>”.")
+                    .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(list) { t in
+                            HStack(spacing: 8) {
+                                Text(t.name).font(Font.geist(12)).foregroundStyle(Ink.onSurface).lineLimit(1)
+                                Text(t.steps.count == 1 ? "1 step" : "\(t.steps.count) steps").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+                                Spacer(minLength: 4)
+                                Button("Edit") { editing = AgentTaughtDraft(task: t) }.buttonStyle(.borderless).font(Font.geist(11))
+                                Button { withAnimation(AgentMotion.arriveOrFade) { store.unteach(t.id, bot: bot) } } label: {
+                                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Ink.onVariant)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Delete this taught task")
+                                .accessibilityLabel("Delete: \(t.name)")
+                            }
+                            .transition(Motion.reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -4)))
+                        }
+                    }
+                    .animation(AgentMotion.arriveOrFade, value: list.map(\.id))
+                }
+                .frame(maxHeight: 120)
+            }
+        }
+        .sheet(item: $editing) { d in AgentTeachSheet(store: store, bot: bot, task: d.task) }
+    }
+}
+
+/// Which taught task the Teach sheet edits (nil task: a new one).
+private struct AgentTaughtDraft: Identifiable {
+    let id = UUID()
+    let task: AgentTaught?
+}
+
+/// The compact Teach sheet: Merlin types the name and the steps (one a line). Save checks every rule (length, a name
+/// in use, a secret) and shows the reason in one plain line.
+struct AgentTeachSheet: View {
+    @ObservedObject var store: AgentBots
+    let bot: UUID
+    let task: AgentTaught?
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var steps = ""
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(task == nil ? "Teach a task" : "Edit \(task?.name ?? "")").font(Font.geist(15, .semibold))
+            TextField("Name (for example: Weekly report)", text: $name).textFieldStyle(.roundedBorder)
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $steps)
+                    .font(Font.geist(12.5))
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                if steps.isEmpty {
+                    Text("One step on each line, for example:\nOpen my Physics note\nList what is due this week")
+                        .font(Font.geist(12.5)).foregroundStyle(Ink.onVariant.opacity(0.7))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(height: 150)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Ink.outline.opacity(0.18), lineWidth: 1))
+            Text("Up to \(AgentTaughtRules.maxSteps) steps. The steps are a guide: the agent still asks before it sends, adds or clicks. No passwords or codes.")
+                .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+            if let problem {
+                Text(problem).font(Font.geist(12)).foregroundStyle(Ink.error)
+                    .transition(Motion.reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -3)))
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    let why = store.teach(name: name, steps: steps, bot: bot, editing: task?.id)
+                    withAnimation(AgentMotion.arriveOrFade) { problem = why }
+                    if why == nil { dismiss() }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 400)
+        .onAppear {
+            name = task?.name ?? ""
+            steps = task?.steps.joined(separator: "\n") ?? ""
+        }
+    }
+}
+
+/// Chips in rows that wrap (the taught tasks of the empty chat).
+private struct FlowChips<Content: View>: View {
+    let items: [String]
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View {
+        FlowLayout(spacing: 6) { ForEach(items, id: \.self) { content($0) } }
+    }
+}
+
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(proposal.width ?? 540, subviews)
+        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in arrange(bounds.width, subviews) {
+            var x = bounds.minX + (bounds.width - row.width) / 2
+            for i in row.items {
+                let s = subviews[i].sizeThatFits(.unspecified)
+                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+                x += s.width + spacing
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> [(items: [Int], width: CGFloat, height: CGFloat)] {
+        var rows: [(items: [Int], width: CGFloat, height: CGFloat)] = []
+        var cur: [Int] = [], w: CGFloat = 0, h: CGFloat = 0
+        for i in subviews.indices {
+            let s = subviews[i].sizeThatFits(.unspecified)
+            if !cur.isEmpty && w + spacing + s.width > width {
+                rows.append((cur, w, h)); cur = []; w = 0; h = 0
+            }
+            w += (cur.isEmpty ? 0 : spacing) + s.width
+            h = max(h, s.height)
+            cur.append(i)
+        }
+        if !cur.isEmpty { rows.append((cur, w, h)) }
+        return rows
+    }
+}
+
 extension AgentsWindow {
     /// `Merlin --agentsshot <png>`: the window drawn off screen with sample agents (for review pictures). Writes three
     /// pictures: <png> (an agent at work, with its chat), <png>-empty.png (a new agent) and <png>-dark.png.
+    /// The Teach sheet and the Taught list, drawn side by side (a sheet can't show in an off-screen window).
+    private static func drawTeach(store: AgentBots, bot: AgentBot, dark: Bool = false, to out: URL) {
+        let size = NSSize(width: 860, height: 380)
+        let view = ThemedRoot {
+            HStack(alignment: .top, spacing: 20) {
+                AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
+                AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor)) // a sheet's own background (the picture has no window)
+        }.frame(width: size.width, height: size.height)
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = host.appearance
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out)
+        }
+        print("AGENTSSHOT \(out.path)")
+    }
+
     static func renderShot(to url: URL) -> Never {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("merlin-agents-shot-\(UUID().uuidString)")
         let d = UserDefaults(suiteName: "merlin.agents.shot")!
@@ -1025,6 +1243,11 @@ extension AgentsWindow {
                                   to: helper.id)
             }
         }
+        // Round 13, slice 3: two taught tasks (chips in the empty chat, the Taught list in the teach picture).
+        if let tutor {
+            _ = store.teach(name: "Weekly report", steps: "Open my Physics note\nList what is due this week\nPut the list at the top", bot: tutor.id)
+            _ = store.teach(name: "Revision plan", steps: "Read my calendar for the week\nPlan 30 minutes of physics each free evening", bot: tutor.id)
+        }
         func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
             let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: view)
@@ -1046,6 +1269,10 @@ extension AgentsWindow {
         draw(tutor?.id, dark: false, to: URL(fileURLWithPath: base + "-empty.png"))
         draw(nil, dark: true, to: URL(fileURLWithPath: base + "-dark.png"))
         draw(helper?.id, dark: false, to: URL(fileURLWithPath: base + "-ask.png"))
+        if let tutor {
+            drawTeach(store: store, bot: tutor, to: URL(fileURLWithPath: base + "-teach.png"))
+            drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))
+        }
         try? FileManager.default.removeItem(at: dir)
         d.removePersistentDomain(forName: "merlin.agents.shot")
         exit(0)
