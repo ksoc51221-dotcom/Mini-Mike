@@ -219,6 +219,8 @@ final class AgentPool: ObservableObject {
         /// reviewer call at all.
         var rules: [String] = []
         var reviewer: AgentReviewer? = nil
+        /// Repair 3, finding 4: the agent lost rules Merlin has not checked: every risky step asks (no reviewer call).
+        var rulesUnchecked = false
         /// Round 13, slice 5: the role's hash when the whole role is in the prompt, and the store's suggestion card
         /// (nil: no `suggest_change`; set only for an attended run or a time routine).
         var roleRead: String? = nil
@@ -347,6 +349,7 @@ final class AgentPool: ObservableObject {
         // Repair 2, R1: the rules of the whole chain (each list checked on its own; together they may pass 10 lines).
         tools.rules = AgentRules.merged(opts.rules.map { [$0] })
         tools.reviewer = tools.rules.isEmpty ? nil : opts.reviewer
+        tools.rulesUnchecked = opts.rulesUnchecked
         // Slice 5: never for an event run or an asked agent (their input is foreign text).
         let maySuggest = origin == .user || origin.isTimeRoutine
         tools.suggestChange = maySuggest ? opts.suggest : nil

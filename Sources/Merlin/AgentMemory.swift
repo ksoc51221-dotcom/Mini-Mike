@@ -43,21 +43,58 @@ enum AgentMemory {
         // only such a run (spaces and marks aside). A phone number (9 or more digits, no cue word) still passes.
         let compact = t.filter { $0.isLetter || $0.isNumber }
         if strict, (4...8).contains(compact.count), compact.allSatisfy(\.isASCII), compact.allSatisfy(\.isNumber) { return true }
-        let run = #"(?<!\d)\d{4,8}(?!\d)"#
+        // Repair 3, finding 8: more cue words in this strict sentence rule only (lock, locker, door …); a year next to
+        // a month name or in a date is no code ("code review on 3 March 2027").
         for sentence in strict ? t.components(separatedBy: CharacterSet(charactersIn: ".!?;\n\r\u{2028}\u{2029}")) : [] {
-            if sentence.range(of: cue, options: .regularExpression) != nil, sentence.range(of: run, options: .regularExpression) != nil { return true }
+            if sentence.range(of: strictCue, options: .regularExpression) != nil, hasCodeRun(sentence) { return true }
         }
         let near = [cue + #"\W{0,3}(\w+\W{1,3}){0,2}\d[\d \-]{2,}\d"#, #"\d[\d \-]{2,}\d\W{0,3}(\w+\W{1,3}){0,1}"# + cue + #"\b"#]
+        // Repair 3, finding 8: in the strict check a written date (2027-03-03, 03/03/2027) is no code either.
+        let n = strict ? t.replacingOccurrences(of: #"\b(19|20)\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2}\b|\b\d{1,2}[/.\-]\d{1,2}[/.\-](19|20)\d{2}\b"#,
+                                                with: " date ", options: .regularExpression) : t
         for p in near {
             guard let re = try? NSRegularExpression(pattern: p) else { continue }
-            let ns = t as NSString
-            for m in re.matches(in: t, range: NSRange(location: 0, length: ns.length)) {
+            let ns = n as NSString
+            for m in re.matches(in: n, range: NSRange(location: 0, length: ns.length)) {
                 if ns.substring(with: m.range).filter(\.isNumber).count >= 4 { return true }
             }
         }
         guard let card = try? NSRegularExpression(pattern: #"(?<![\d])\d(?:[ \-]?\d){12,18}(?![\d])"#) else { return false }
         let ns = t as NSString
         return card.matches(in: t, range: NSRange(location: 0, length: ns.length)).contains { luhn(ns.substring(with: $0.range)) }
+    }
+
+    /// The strict sentence rule's cue words: the shared ones plus the words of locks, doors and logins.
+    static let strictCue = #"\b(password|passcode|code|pin|otp|cvv|cvc|card|lock|locks|locker|lockers|combination|combo|safe|alarm|gate|door|login|security)\b"#
+    private static let months = #"(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)"#
+
+    /// A run of 4 to 8 digits that is not a year (1900-2099) next to a month name or inside a date.
+    static func hasCodeRun(_ sentence: String) -> Bool {
+        guard let re = try? NSRegularExpression(pattern: #"(?<!\d)\d{4,8}(?!\d)"#) else { return false }
+        let ns = sentence as NSString
+        for m in re.matches(in: sentence, range: NSRange(location: 0, length: ns.length)) {
+            let digits = ns.substring(with: m.range)
+            guard digits.count == 4, let y = Int(digits), (1900...2099).contains(y) else { return true }
+            let before = ns.substring(to: m.range.location)
+            let after = ns.substring(from: m.range.location + m.range.length)
+            let monthBefore = before.range(of: "\\b" + months + #"\.?(\s+\d{1,2}(st|nd|rd|th)?)?,?\s+$"#, options: .regularExpression) != nil
+            let monthAfter = after.range(of: #"^\s+"# + months + "\\b", options: .regularExpression) != nil
+            let dateBefore = before.range(of: #"\b\d{1,2}[/.\-]\d{1,2}[/.\-]$"#, options: .regularExpression) != nil
+            let dateAfter = after.range(of: #"^[/.\-]\d{1,2}[/.\-]\d{1,2}\b"#, options: .regularExpression) != nil
+            if !(monthBefore || monthAfter || dateBefore || dateAfter) { return true }
+        }
+        return false
+    }
+
+    /// Repair 3, finding 8: the user's typed sentence holds a secret too (the fact the model wrote may hide it, as in
+    /// "Number: 482913"): the strict check, or a sentence that is only "remember" and a run of 4 to 8 digits.
+    static func typedHoldsSecret(_ typed: String) -> Bool {
+        if holdsSecret(typed) { return true }
+        for sentence in typed.lowercased().components(separatedBy: CharacterSet(charactersIn: ".!?;\n\r\u{2028}\u{2029}")) {
+            let letters = String(sentence.filter(\.isLetter)), digits = sentence.filter(\.isNumber)
+            if letters == "remember", (4...8).contains(digits.count), digits.allSatisfy(\.isASCII) { return true }
+        }
+        return false
     }
 
     /// The Luhn check of a number's digits (card numbers pass it).

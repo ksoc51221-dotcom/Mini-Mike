@@ -47,13 +47,15 @@ struct AgentSuggestCall {
 }
 
 enum AgentSuggest {
-    /// The role's limit (the sheet, the prompt and Apply). A longer role (an older file) is cut in the prompt, so it
-    /// was never read in full and can't be a target.
+    /// The role's limit (a changed role in the sheet, and Apply). A longer role (an older file) is used in full until
+    /// Merlin edits it; it can't be a suggestion's target.
     static let maxRole = 1000
     static let maxTaught = AgentTaughtRules.maxTotal
     static let maxReason = 300
     static let maxOpen = 5
 
+    /// Repair 3, finding 6: the fixed refusal of a private run.
+    static let privateRefusal = "Not suggested: this task used private data, so it can't suggest changes. Suggest in a later task that reads no private data."
     static let outOfDateLine = "This text changed after the suggestion. Nothing was changed."
     static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
 
@@ -62,8 +64,21 @@ enum AgentSuggest {
     /// The text of a taught task as the card shows and writes it: its steps, one a line.
     static func text(_ t: AgentTaught) -> String { t.steps.joined(separator: "\n") }
 
-    /// The role as the prompt shows it (cut past `maxRole`).
-    static func promptRole(_ role: String) -> String { role.count > maxRole ? String(role.prefix(maxRole)) + "…" : role }
+    /// The role as the prompt shows it. Repair 3, finding 7: in full, also an older role past `maxRole` (it is used as it
+    /// is until Merlin edits it; only a changed role must fit the limit).
+    static func promptRole(_ role: String) -> String { role }
+
+    /// The edit sheet's one problem line. Repair 3, finding 7: the role limit only for a changed role (an older long
+    /// role that is unchanged never blocks a save of the other fields).
+    static func sheetProblemLine(role: String, rules: String, old: AgentBot?) -> String {
+        if let why = AgentRules.problem(rules) { return why }
+        let r = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if old == nil && r.count > maxRole { return "The role can have at most \(maxRole) characters." }
+        if r != (old?.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines) && r.count > maxRole {
+            return "You changed the role: a changed role can have at most \(maxRole) characters (it has \(r.count))."
+        }
+        return "That name is empty or another agent has it."
+    }
 
     /// Why a role can't be written (nil: it can): the sheet's limit, one line, no hidden characters, no secret.
     static func roleProblem(_ role: String) -> String? {
@@ -146,10 +161,15 @@ extension AgentBots {
         guard !reason.isEmpty else { return no("give a short reason.") }
         guard reason.count <= AgentSuggest.maxReason else { return no("the reason can have at most \(AgentSuggest.maxReason) characters.") }
         guard !AgentMemory.holdsSecret(c.newText), !AgentMemory.holdsSecret(reason) else { return no("the text can't hold a password, a code or a card number.") }
+        guard !c.personal else { return AgentToolResult(text: AgentSuggest.privateRefusal, isError: true) }
         guard openSuggestions(id) < AgentSuggest.maxOpen else { return no("\(AgentSuggest.maxOpen) suggestions already wait for the user. Wait until the user answers them.") }
         var s = AgentSuggestion(target: "role", taughtID: nil, reason: reason, baseText: "", baseHash: "", newText: c.newText,
                                 readWeb: c.web, readPrivate: c.personal, status: .open)
         if target.lowercased() == "role" {
+            // Repair 3, finding 7: an older role over the limit is in the prompt in full, but it is never a target.
+            guard b.role.count <= AgentSuggest.maxRole else {
+                return no("the role is longer than \(AgentSuggest.maxRole) characters, so it can't be suggested. The user edits it in the agent's sheet.")
+            }
             guard let read = c.roleRead, read == AgentSuggest.sha(b.role) else {
                 return no("you can suggest a change only to a role you read in full in this run.")
             }

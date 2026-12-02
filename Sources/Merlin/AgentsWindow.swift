@@ -970,7 +970,7 @@ private struct RoutinesPanel: View {
 
 /// One result card. With `open` it's a button (lift and tilt); without, a plain card.
 /// Round 13, slice 5: an agent's suggested change: the reason, the exact change as a line diff (removed lines red,
-/// added lines green, unchanged lines plain; monospaced, scrolls, all of it reachable), and Apply / Dismiss. Only
+/// added lines green, unchanged lines plain; monospaced, all of it shown: the card grows), and Apply / Dismiss. Only
 /// Apply's click changes anything (`AgentBots.applySuggestion`); it refuses as out of date if the text changed since.
 private struct AgentSuggestionCard: View {
     @ObservedObject var store: AgentBots
@@ -1044,12 +1044,12 @@ private struct AgentSuggestionCard: View {
         .accessibilityLabel("\(status.0): \(s.title)")
     }
 
-    /// The diff: every line once, so the full new text is reachable by scrolling.
+    /// The diff: every line once, all of it shown (the card grows; no scroll area).
     private func diffView(_ s: AgentSuggestion) -> some View {
         let dark = scheme == .dark
         let red = Color(red: 0.86, green: 0.2, blue: 0.2), green = Color(red: 0.15, green: 0.62, blue: 0.3)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+        // Repair 3, finding 5: no scroll area and no height cap: the card grows to show the full new text.
+        return VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(s.diff.enumerated()), id: \.offset) { _, line in
                     let mark = line.kind == .removed ? "−" : (line.kind == .added ? "+" : " ")
                     let tint: Color = line.kind == .removed ? red : (line.kind == .added ? green : .clear)
@@ -1067,11 +1067,9 @@ private struct AgentSuggestionCard: View {
                     .accessibilityLabel((line.kind == .removed ? "Removed: " : (line.kind == .added ? "Added: " : "")) + line.text)
                 }
             }
-            .padding(.vertical, 4)
-            .textSelection(.enabled)
-        }
-        .frame(maxHeight: 200)
-        .fixedSize(horizontal: false, vertical: s.diff.count <= 8)
+        .padding(.vertical, 4)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Ink.high.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
@@ -1166,8 +1164,7 @@ private struct AgentEditSheet: View {
                 AgentTaughtSection(store: store, bot: bot.id)
             }
             if problem {
-                Text(AgentRules.problem(rules) ?? (role.trimmingCharacters(in: .whitespacesAndNewlines).count > AgentSuggest.maxRole
-                    ? "The role can have at most \(AgentSuggest.maxRole) characters." : "That name is empty or another agent has it.")).font(Font.geist(12)).foregroundStyle(Ink.error)
+                Text(AgentSuggest.sheetProblemLine(role: role, rules: rules, old: bot)).font(Font.geist(12)).foregroundStyle(Ink.error)
             }
             HStack {
                 Spacer()
@@ -1384,6 +1381,13 @@ private struct FlowLayout: Layout {
 }
 
 extension AgentsWindow {
+    /// Repair 3, finding 5 (tests): the suggestion card's height, drawn off screen at a fixed width.
+    static func suggestionCardHeight(store: AgentBots, bot: AgentBot, message: UUID, suggestion: AgentSuggestion, width: CGFloat = 600) -> CGFloat {
+        let host = NSHostingView(rootView: AgentSuggestionCard(store: store, bot: bot, message: message, suggestion: suggestion).frame(width: width))
+        host.layoutSubtreeIfNeeded()
+        return host.fittingSize.height
+    }
+
     /// `Merlin --agentsshot <png>`: the window drawn off screen with sample agents (for review pictures). Writes three
     /// pictures: <png> (an agent at work, with its chat), <png>-empty.png (a new agent) and <png>-dark.png.
     /// The Teach sheet and the Taught list, drawn side by side (a sheet can't show in an off-screen window).
@@ -1486,7 +1490,11 @@ extension AgentsWindow {
                  "Most of your questions are about sources.", .applied)
             card("role", "reads my essay drafts", "reads my essay drafts aloud", "Shorter answers.", .outOfDate)
             card("taught:Draft check", "Read the draft\nList weak paragraphs\nWrite the list in my Essay note",
-                 "Read the draft\nList weak paragraphs, with the reason for each\nCheck each claim has a source\nWrite the list in my Essay note",
+                 // Repair 3, finding 5: a long new text, so the picture shows the card grow (no clip, no scroll).
+                 "Read the draft\nList weak paragraphs, with the reason for each\nCheck each claim has a source\nMark each claim with no source\n"
+                 + "Check the introduction states the argument\nCheck each paragraph starts with its point\nCheck the conclusion answers the question\n"
+                 + "Count the words against the limit\nList spelling mistakes\nList the three most important fixes first\nWrite the list in my Essay note\n"
+                 + "Say how long the fixes should take",
                  "Each time I list a weak paragraph you ask why, and claims without a source were the main problem today.", web: true, .open)
         }
         // Round 13, slice 6: a group chat (mention chips, answers with marks, the hint, a refusal, one member thinking)

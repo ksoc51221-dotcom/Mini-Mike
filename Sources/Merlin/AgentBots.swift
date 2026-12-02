@@ -25,8 +25,13 @@ struct AgentBot: Identifiable, Codable, Equatable {
     var roleEdited: Date? = nil
     /// Pre-install review 3: rules a load dropped (not text): the chat says so once. Not saved.
     var droppedRules = 0
+    /// Repair 3, finding 4: the "rules" value was no list at all, so every rule was lost. Not saved.
+    var allRulesLost = false
+    /// Repair 3, finding 4: a load dropped rules that Merlin has not checked since: every risky step of this agent asks
+    /// until a save of its sheet. Saved (the cleaned file no longer shows the drop). Optional: older files lack it.
+    var rulesUnchecked: Bool? = nil
 
-    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited }
+    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited, rulesUnchecked }
 
     static let defaultName = "Merlin"
     static let models = ["sonnet", "haiku"]
@@ -56,9 +61,10 @@ extension AgentBot {
                 let kept = list.compactMap(\.value)
                 if kept.count < list.count { drops?.count += list.count - kept.count; droppedRules = list.count - kept.count }
                 rules = kept.isEmpty ? nil : kept
-            } else { drops?.count += 1; droppedRules = 1; rules = nil }
+            } else { drops?.count += 1; droppedRules = 1; allRulesLost = true; rules = nil }
         } else { rules = nil }
         roleEdited = try? c.decodeIfPresent(Date.self, forKey: .roleEdited)
+        rulesUnchecked = (try? c.decodeIfPresent(Bool.self, forKey: .rulesUnchecked)) == true ? true : nil
     }
 }
 
@@ -205,6 +211,8 @@ final class AgentBots: ObservableObject {
     /// Pre-install review 1 and 4: files that did not load (or could not be copied aside): never written over.
     private(set) var lockedFiles: Set<URL> = []
     private var botsLockedNotice = false
+    /// Repair 3, finding 9: agents deleted in this session (a run that ends after the delete posts nothing).
+    private var deletedBots: Set<UUID> = []
 
     /// `folder`: where the agents and their chats live (Application Support/Merlin/Agents; tests give a temporary one).
     init(pool: AgentPool, folder: URL = AgentBots.defaultFolder) {
@@ -260,6 +268,8 @@ final class AgentBots: ObservableObject {
         guard let i = bots.firstIndex(where: { $0.id == bot }) else { return "That agent is gone." }
         let lines = AgentRules.lines(text)
         bots[i].rules = lines.isEmpty ? nil : lines
+        // Repair 3, finding 4: Merlin saved the sheet, so its rules are checked again.
+        bots[i].rulesUnchecked = nil
         saveBots()
         return nil
     }
@@ -277,10 +287,13 @@ final class AgentBots: ObservableObject {
             bots[i].name = n
         }
         if let role {
-            // Slice 5: the role's limit (the prompt cuts a longer one, from an older file).
+            // Repair 3, finding 7: only a changed role must fit the limit; an older long role stays as it is (in full)
+            // while the sheet saves the other fields.
             let r = role.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard r.count <= AgentSuggest.maxRole else { return false }
-            if r != bots[i].role { bots[i].role = r; bots[i].roleEdited = Date() }
+            if r != bots[i].role.trimmingCharacters(in: .whitespacesAndNewlines) {
+                guard r.count <= AgentSuggest.maxRole else { return false }
+                bots[i].role = r; bots[i].roleEdited = Date()
+            }
         }
         if let model, AgentBot.models.contains(model) { bots[i].model = model }
         saveBots()
@@ -291,6 +304,7 @@ final class AgentBots: ObservableObject {
     @discardableResult
     func delete(_ id: UUID) -> Bool {
         guard let b = bots.first(where: { $0.id == id }), b.name != AgentBot.defaultName else { return false }
+        deletedBots.insert(id)
         if let job = runningJob(id) { pool.stop(job.id) }
         // Pre-install review 5: its rules as they are now stay with the routines it made for other agents.
         schedules.freezeCreator(id, rules: b.rules ?? [])
@@ -372,6 +386,7 @@ final class AgentBots: ObservableObject {
     static func applyQuickRules(_ tools: AgentTools, bots: AgentBots?) {
         guard let bots, let b = bots.defaultBot else { return }
         tools.rules = AgentRules.merged([b.rules ?? []])
+        tools.rulesUnchecked = b.rulesUnchecked == true
         tools.reviewer = tools.rules.isEmpty ? nil : bots.reviewer
     }
 
@@ -421,7 +436,7 @@ final class AgentBots: ObservableObject {
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
                                  taught: attended ? taughtList : [], replay: replay, rules: runRules,
-                                 suggest: ask == nil && (origin == .user || origin.isTimeRoutine),
+                                 suggest: ask == nil && group == nil && (origin == .user || origin.isTimeRoutine),
                                  group: group.map { AgentGroupRouting.promptBlock($0, me: id) })
         let taskPrivate = (ask?.marks.personal ?? false) || (handoff?.marks.personal ?? false)
         // Slice 6: Merlin's group message stays in the group (not in this agent's chat).
@@ -450,6 +465,8 @@ final class AgentBots: ObservableObject {
         // Round 13, slice 4: Merlin's rules (a copy) and the reviewer; no rules, no reviewer call.
         opts.rules = runRules
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer
+        // Repair 3, finding 4: lost rules Merlin has not checked: every risky step asks.
+        opts.rulesUnchecked = b.rulesUnchecked == true
         // The tool only in an attended run, and only for a task Merlin's typed words of this run name.
         if attended {
             opts.taughtLookup = { [weak self] name in
@@ -475,7 +492,8 @@ final class AgentBots: ObservableObject {
         let ref = Ref()
         // Round 13, slice 5: suggest_change in an attended run and a time routine (never an event run or an asked
         // agent: their input is foreign text). The role counts as read only when the whole role is in the prompt.
-        if ask == nil && (origin == .user || origin.isTimeRoutine) {
+        // Repair 3, finding 2: never in a group run (its prompt holds other agents' answers).
+        if ask == nil && group == nil && (origin == .user || origin.isTimeRoutine) {
             // An empty role counts as read (there is nothing to cut).
             let roleWhole = b.role.count <= AgentSuggest.maxRole && (b.role.isEmpty || prompt.contains(b.role))
             opts.roleRead = roleWhole ? AgentSuggest.sha(b.role) : nil
@@ -502,6 +520,11 @@ final class AgentBots: ObservableObject {
             else { flagged = readPrivate || chatPrivate || taskPrivate }
             // Slice 6: a group run's lines and answer go to the group, with this agent's mark (not to its chat).
             if let group {
+                // Repair 3, finding 9: an agent deleted during the run posts nothing under its name.
+                if self.deletedBots.contains(id) || !self.bots.contains(where: { $0.id == id }) {
+                    self.groups.endRunning(group.group, bot: id)
+                    return
+                }
                 self.groups.finish(group.group, bot: id, name: b.name, job: job, text: text, notices: job.notices ?? [], privateData: flagged)
                 return
             }
@@ -758,8 +781,17 @@ final class AgentBots: ObservableObject {
     func memoryFile(_ id: UUID) -> URL { folder.appendingPathComponent("memory-\(id.uuidString).json") }
 
     static let botsFileLockedLine = "Merlin couldn't read or copy its agents file, so changes to agents are not saved until the next launch."
-    static func droppedRulesLine(_ n: Int) -> String {
-        "\(n == 1 ? "One of this agent's rules" : "\(n) of this agent's rules") couldn't be read and was dropped. Open the agent's sheet to check its rules."
+    /// Repair 3, finding 1: a chat or memory file Merlin could not read or copy aside (never written over).
+    static func fileLockedLine(_ names: [String]) -> String {
+        let chat = names.contains("chat"), mem = names.contains("memory")
+        let what = chat && mem ? "this agent's chat and memory files" : (chat ? "this agent's chat file" : "this agent's memory file")
+        let lost = chat && mem ? "new messages and remembered facts are" : (chat ? "new messages are" : "remembered facts are")
+        return "Merlin couldn't read or copy \(what), so \(lost) not saved after you quit. The old file is kept as it is."
+    }
+    static func droppedRulesLine(_ n: Int, all: Bool = false) -> String {
+        let what = all ? "This agent's rules couldn't be read, so all of them were lost"
+            : "\(n == 1 ? "One of this agent's rules" : "\(n) of this agent's rules") couldn't be read and \(n == 1 ? "was" : "were") dropped"
+        return what + ". Until you open the agent's sheet and save it, every risky step of this agent asks you first."
     }
 
     private func saveMemory(_ id: UUID) {
@@ -861,10 +893,16 @@ final class AgentBots: ObservableObject {
         for (a, b) in zip(saved, bots) where (a.taught?.count ?? 0) != (b.taught?.count ?? 0) || (a.rules ?? []) != (b.rules ?? []) {
             drops.count += 1
         }
+        // Repair 3, finding 4: dropped rules (unreadable, or failing the check) put the agent in the ask state.
+        for i in bots.indices {
+            let checkDropped = max(0, (saved[i].rules?.count ?? 0) - (bots[i].rules?.count ?? 0))
+            bots[i].droppedRules = saved[i].droppedRules + checkDropped
+            if bots[i].droppedRules > 0 { bots[i].rulesUnchecked = true }
+        }
         // The copy first; then the cleaned file once, so the next launch finds nothing to drop (no copy each launch).
         // A copy that failed: the file stays as it is.
         if drops.count > 0 {
-            if AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() } else { lockedFiles.insert(botsFile) }
+            if AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() } else { lockedFiles.insert(botsFile); botsLockedNotice = true }
         }
         for b in saved {
             // Pre-install review 1: each message and each fact on its own (a bad card drops only itself).
@@ -876,9 +914,18 @@ final class AgentBots: ObservableObject {
                 memory[b.id] = Array(r.list.suffix(AgentMemory.maxFacts))
                 if r.drops > 0 { if AgentFileDrops.keepBadCopy(of: memoryFile(b.id)) != nil { saveMemory(b.id) } else { lockedFiles.insert(memoryFile(b.id)) } }
             }
+            // Repair 3, finding 1: a chat or memory file that is locked (not read, or not copied aside) gets one notice.
+            let lockedNames = [(chatFile(b.id), "chat"), (memoryFile(b.id), "memory")].filter { lockedFiles.contains($0.0) }.map(\.1)
+            if !lockedNames.isEmpty {
+                let line = Self.fileLockedLine(lockedNames)
+                if !(chats[b.id] ?? []).contains(where: { $0.role == .agent && $0.text == line }) {
+                    append(AgentMessage(id: UUID(), role: .agent, text: line, date: Date()), to: b.id)
+                    markUnread(b.id)
+                }
+            }
             // Pre-install review 3: a dropped rule is said in the agent's chat (once: the cleaned file no longer has it).
-            if b.droppedRules > 0 {
-                append(AgentMessage(id: UUID(), role: .agent, text: Self.droppedRulesLine(b.droppedRules), date: Date()), to: b.id)
+            if let c = bots.first(where: { $0.id == b.id }), c.droppedRules > 0 {
+                append(AgentMessage(id: UUID(), role: .agent, text: Self.droppedRulesLine(c.droppedRules, all: c.allRulesLost), date: Date()), to: b.id)
                 markUnread(b.id)
             }
         }

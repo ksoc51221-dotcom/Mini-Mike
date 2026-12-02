@@ -210,6 +210,9 @@ final class AgentTools {
     /// Merlin's rules for this run's agent (a copy, set by the pool from the agent's sheet). Empty: no reviewer call at
     /// all. No tool of this class reads or writes them.
     var rules: [String] = []
+    /// Repair 3, finding 4: the agent lost rules Merlin has not checked: every risky step asks (no reviewer call).
+    var rulesUnchecked = false
+    private var rulesOn: Bool { !rules.isEmpty || rulesUnchecked }
     /// The reviewer of risky steps. Nil while there are rules: each risky step asks.
     var reviewer: AgentReviewer?
     /// The yes of a rule's own dialog (a step whose code shows none). Tests set a fake.
@@ -232,7 +235,7 @@ final class AgentTools {
     /// A tool call the rules check: every tool this run offers, but the agent's own routine list and taught tasks
     /// (a tool the run doesn't offer is refused anyway, so it costs no review).
     private func ruleReviewed(_ name: String) -> Bool {
-        guard !rules.isEmpty, !Self.ruleFree.contains(name) else { return false }
+        guard rulesOn, !Self.ruleFree.contains(name) else { return false }
         return visibleList.contains { ($0["name"] as? String) == name }
     }
 
@@ -284,7 +287,8 @@ final class AgentTools {
     /// One check of a step against Merlin's rules (no rules: pass, no call). The reviewer's verdict only: its words
     /// never reach Merlin or the agent; the lines name the rule from Merlin's own list.
     func ruleCheck(_ tool: String, _ args: [String: Any]) -> RuleCheck {
-        guard !rules.isEmpty else { return .pass }
+        guard rulesOn else { return .pass }
+        guard !rulesUnchecked else { return cancelled ? .block("This request was stopped.") : .ask(AgentRules.lostLine) }
         let key = ruleKey(tool, args)
         reviewLock.lock()
         let known = verdicts[key]
@@ -347,7 +351,7 @@ final class AgentTools {
     /// A web or Chrome gate under Merlin's rules: block denies; ask makes the gate's last point before it allows
     /// (`ruleLast`) show the rule's dialog, unless a dialog of the gate already showed it.
     private func ruledGate(_ tool: String, _ input: [String: Any], _ check: () -> (allow: Bool, reason: String)) -> (allow: Bool, reason: String) {
-        guard !rules.isEmpty, !cancelled else { return check() }
+        guard rulesOn, !cancelled else { return check() }
         switch ruleCheck(tool, input) {
         case .pass: return check()
         case .block(let line): return (false, line)
@@ -407,6 +411,9 @@ final class AgentTools {
         // Checked here too, not only hidden: the CLI allows every tool name.
         guard let post = suggestChange, maySuggest else { return AgentToolResult(text: "No tool called suggest_change.", isError: true) }
         guard !suggestedInRun else { return AgentToolResult(text: "Not suggested: one suggestion per task.", isError: true) }
+        // Repair 3, finding 6: a private run (it started private or read private data) never suggests: the new text
+        // could copy private data into every later prompt. A run that only read web pages may (the card says so).
+        guard !usedPersonal else { return AgentToolResult(text: AgentSuggest.privateRefusal, isError: true) }
         let call = AgentSuggestCall(target: (args["target"] as? String) ?? "", newText: (args["new_text"] as? String) ?? "",
                                     reason: (args["reason"] as? String) ?? "", roleRead: roleRead, taughtRead: taughtRead,
                                     web: usedWeb, personal: usedPersonal)
@@ -838,7 +845,8 @@ final class AgentTools {
         guard AgentMemory.hasCue(userWords ?? request) else {
             return AgentToolResult(text: "Not saved: the user didn't ask you to remember anything. Keep facts only when the user's own request asks.", isError: true)
         }
-        guard !AgentMemory.holdsSecret(fact) else {
+        // Repair 3, finding 8: the user's typed words are checked too.
+        guard !AgentMemory.holdsSecret(fact), !AgentMemory.typedHoldsSecret(userWords ?? request) else {
             notice(AgentMemory.secretLine)
             return AgentToolResult(text: "Not saved: Merlin never keeps passwords, PINs, codes or card numbers.", isError: true)
         }

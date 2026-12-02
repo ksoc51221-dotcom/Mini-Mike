@@ -230,7 +230,7 @@ final class AgentGroupStore: ObservableObject {
     func removeMember(_ bot: UUID) {
         var changed = false
         for i in groups.indices where groups[i].members.contains(bot) { groups[i].members.removeAll { $0 == bot }; changed = true }
-        for g in running.keys { running[g]?[bot] = nil }
+        for g in Array(running.keys) { running[g]?[bot] = nil; if running[g]?.isEmpty == true { running[g] = nil } }
         if changed { save() }
     }
 
@@ -242,6 +242,11 @@ final class AgentGroupStore: ObservableObject {
     }
 
     func setRunning(_ group: UUID, bot: UUID, job: UUID) { running[group, default: [:]][bot] = job }
+    /// Repair 3, finding 9: a member's run ended with nothing to post (the agent was deleted): only its orb goes.
+    func endRunning(_ group: UUID, bot: UUID) {
+        running[group]?[bot] = nil
+        if running[group]?.isEmpty == true { running[group] = nil }
+    }
 
     /// A member's run ended: the app's lines, then its answer with its mark; its orb goes.
     func finish(_ group: UUID, bot: UUID, name: String, job: AgentJobView, text: String, notices: [String], privateData: Bool) {

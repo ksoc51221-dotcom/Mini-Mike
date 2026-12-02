@@ -559,6 +559,7 @@ extension FeatureTests {
         agentRepair2Checks(check, mail: fakeMail, mac: fakeMac)
         agentSuggestChecks(check, mail: fakeMail, mac: fakeMac)
         agentGroupChecks(check, mail: fakeMail, mac: fakeMac)
+        agentRepair3Checks(check, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -4059,7 +4060,7 @@ extension FeatureTests {
         _ = badBots.create(name: "Fresh", role: "", model: "haiku")
         check("repair2 1 / R3: a bad taught entry, a missing date and \"rules\": \"text\" drop only that part; Merlin keeps its id and chat; the file is copied to agents.json.bad-<date> before a save",
               badBots.bots.count == 3 && badBots.defaultBot?.id.uuidString == idM && badBots.messages(UUID(uuidString: idM)!).count == 3
-              && badBots.messages(UUID(uuidString: idM)!).last?.text == AgentBots.droppedRulesLine(1)
+              && badBots.messages(UUID(uuidString: idM)!).last?.text == AgentBots.droppedRulesLine(1, all: true)
               && badBots.rules(UUID(uuidString: idM)!).isEmpty && bt?.taught?.map(\.name) == ["Night sweep"] && bt?.rules == ["Ask before any spend"]
               && copies.count == 1 && copyText == badAgents
               && (try? String(contentsOf: copies[0], encoding: .utf8)) == badAgents && bads(badDir, "agents.json").count == 1)
@@ -4621,9 +4622,10 @@ extension FeatureTests {
         plan.scripts["Longrole"] = suggesting([["target": "role", "new_text": "explains", "reason": "Shorter."]])
         longBots.send("hi", to: longID)
         pump({ longPool.jobs.isEmpty })
-        check("s5: a role the prompt cut (an older, longer role) was not read in full: refused",
-              longRole.count > AgentSuggest.maxRole && seen.errors == [true] && seen.r[0].contains("role you read in full")
-              && !seen.prompt.contains(longRole) && longBots.messages(longID).allSatisfy { $0.suggestion == nil })
+        // Repair 3, finding 7: the older long role is now in the prompt in full, but it still can't be a target.
+        check("s5: an older role over the limit can't be a suggestion's target: refused",
+              longRole.count > AgentSuggest.maxRole && seen.errors == [true] && seen.r[0].contains("longer than \(AgentSuggest.maxRole) characters")
+              && seen.prompt.contains(longRole) && longBots.messages(longID).allSatisfy { $0.suggestion == nil })
         pool.bots = bots
 
         // MARK: 5 open at most
@@ -4661,11 +4663,13 @@ extension FeatureTests {
               && cards(helper.id).count == 1)
         check("s5: no tool can apply a suggestion (no tool name holds apply, accept or approve)",
               !AgentTools.names.contains { n in ["apply", "accept", "approve"].contains { n.lowercased().contains($0) } })
-        // A handoff (attended): allowed, and the card says what the run read.
-        plan.scripts["Helper"] = suggesting([["target": "role", "new_text": "drafts short emails", "reason": "r"]])
-        _ = bots.dispatch("draft it", to: helper.id, origin: .user, handoff: AgentBots.Handoff(words: "draft it", marks: AgentMarks(web: true, personal: false)))
+        // A handoff (attended): allowed, and the card says what the run read. Repair 3, finding 6: a fresh agent (the
+        // helper's chat now holds the event run's private answer, so its runs start private and can't suggest).
+        let webber = bots.create(name: "Webber", role: "drafts emails", model: "haiku")!
+        plan.scripts["Webber"] = suggesting([["target": "role", "new_text": "drafts short emails", "reason": "r"]])
+        _ = bots.dispatch("draft it", to: webber.id, origin: .user, handoff: AgentBots.Handoff(words: "draft it", marks: AgentMarks(web: true, personal: false)))
         pump({ pool.jobs.isEmpty })
-        let hc = cards(helper.id).last?.suggestion
+        let hc = cards(webber.id).last?.suggestion
         check("s5: a run that read web pages: the card shows one line about it",
               seen.errors == [false] && hc?.readWeb == true
               && AgentSuggest.readLine(web: true, personal: false) == "This run read web pages."
@@ -4724,7 +4728,9 @@ extension FeatureTests {
         _ = brokenBots.remember("I like tea", bot: fixID)
         _ = AgentBots(pool: makePool(), folder: brokenDir)
         check("s5fix 1: a chat or memory file that did not load stays as it was after an append (one copy aside, also after a second launch)",
-              brokenBots.messages(fixID).count == 1 && read(brokenChat) == "{not json" && read(brokenMemory) == "[{\"id\": broken"
+              // Repair 3, finding 1: the chat now also holds the one locked-file notice.
+              brokenBots.messages(fixID).count == 2 && brokenBots.messages(fixID)[0].text == AgentBots.fileLockedLine(["chat", "memory"])
+              && read(brokenChat) == "{not json" && read(brokenMemory) == "[{\"id\": broken"
               && bads(brokenChat).count == 1 && bads(brokenMemory).count == 1 && brokenBots.facts(fixID).count == 1)
 
         // MARK: s5fix 2: secrets in memory
@@ -5093,5 +5099,323 @@ extension FeatureTests {
               && AgentGroupChatView.completions("hey @Out", members: [alpha, physics]).isEmpty
               && AgentGroupChatView.completions("me@ph", members: [alpha, physics]).isEmpty
               && AgentGroupChatView.completions("@Physics", members: [alpha, physics]).isEmpty)
+    }
+}
+
+// MARK: Repair 3 (review of 381d81c..4713d11): fakes and temp folders only
+
+extension FeatureTests {
+    static func agentRepair3Checks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
+        AgentDialog.hidden = true
+        defer { AgentDialog.hidden = false }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-repair3-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        func bads(_ file: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: file.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.lastPathComponent.hasPrefix(file.lastPathComponent + ".bad-") }
+        }
+        func write(_ text: String, _ url: URL) { try? Data(text.utf8).write(to: url) }
+        func read(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+        let suite = "merlin.repair3.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        func newTools() -> AgentTools {
+            AgentTools(runner: runner, confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) },
+                       trackTitle: { _ in nil }, mail: mail, mac: mac)
+        }
+        typealias Script = (FakeAgentRunner, AgentTools) -> String
+        final class Plan { var scripts: [String: Script] = [:] }
+        let plan = Plan()
+        func makePool(budget: Double? = nil) -> AgentPool {
+            var prof = AgentLoop.Profile.worker
+            if let budget { prof.budgetUSD = budget }
+            let p = AgentPool(profile: prof, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+            p.makeRunner = { job in let r = FakeAgentRunner(script: plan.scripts[job.name] ?? { _, _ in "ok" }); r.cost = 0; return r }
+            let cal = Calendar.current
+            p.now = { cal.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) ?? Date() }
+            return p
+        }
+        func pump(_ done: () -> Bool, _ limit: TimeInterval = 10) {
+            let end = Date().addingTimeInterval(limit)
+            while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        final class CountReviewer: AgentReviewer {
+            var calls = 0
+            func review(system: String, prompt: String) -> AgentReviewReply { calls += 1; return AgentReviewReply(text: "ALLOW", costUSD: 0) }
+        }
+        final class Seen { var names: Set<String> = []; var prompt = ""; var r: [String] = []; var errors: [Bool] = []; var marks = AgentMarks(); var check: AgentTools.RuleCheck?; var ruleNote: String?; var callError = false; var readPersonal = true }
+        let seen = Seen()
+        func suggesting(_ calls: [[String: Any]], before: ((AgentTools) -> Void)? = nil) -> Script {
+            { _, t in
+                before?(t)
+                seen.names = Set(t.visibleList.compactMap { $0["name"] as? String }); seen.prompt = t.request; seen.marks = t.marks
+                seen.r = []; seen.errors = []
+                for c in calls { let r = t.call("suggest_change", c); seen.r.append(r.text); seen.errors.append(r.isError) }
+                return "ok"
+            }
+        }
+        let hang: Script = { _, t in let end = Date().addingTimeInterval(10); while !t.cancelled && Date() < end { usleep(20_000) }; return "x" }
+        func agentFile(_ id: UUID, _ name: String, extra: String = "") -> String {
+            "{\"id\":\"\(id.uuidString)\",\"name\":\"\(name)\",\"role\":\"helps\",\"model\":\"haiku\",\"created\":100\(extra)}"
+        }
+
+        // MARK: 1. A chat or memory file that is locked gets a notice in that chat
+        let lockID = UUID()
+        let l1 = folder("lock-chat")
+        write("[" + agentFile(lockID, "Old") + "]", l1.appendingPathComponent("agents.json"))
+        let badChat = "{ not a list"
+        write(badChat, l1.appendingPathComponent("chat-\(lockID.uuidString).json"))
+        let lb1 = AgentBots(pool: makePool(), folder: l1)
+        _ = lb1.send("hello", to: lockID)
+        pump({ lb1.pool.jobs.isEmpty })
+        check("repair3 1: a chat file that is no JSON list: one notice in that chat; the file is never written over",
+              lb1.messages(lockID).filter { $0.text == AgentBots.fileLockedLine(["chat"]) }.count == 1
+              && read(l1.appendingPathComponent("chat-\(lockID.uuidString).json")) == badChat
+              && bads(l1.appendingPathComponent("chat-\(lockID.uuidString).json")).count == 1)
+        let l2 = folder("lock-memory")
+        write("[" + agentFile(lockID, "Old") + "]", l2.appendingPathComponent("agents.json"))
+        write("42", l2.appendingPathComponent("memory-\(lockID.uuidString).json"))
+        let lb2 = AgentBots(pool: makePool(), folder: l2)
+        let lb2again = AgentBots(pool: makePool(), folder: l2)
+        check("repair3 1: a memory file that is no JSON list: the notice says facts are not saved, once (not again at the next launch)",
+              lb2.messages(lockID).filter { $0.text == AgentBots.fileLockedLine(["memory"]) }.count == 1
+              && lb2again.messages(lockID).filter { $0.text == AgentBots.fileLockedLine(["memory"]) }.count == 1
+              && AgentBots.fileLockedLine(["memory"]).contains("remembered facts") && !AgentBots.fileLockedLine(["memory"]).contains("new messages")
+              && read(l2.appendingPathComponent("memory-\(lockID.uuidString).json")) == "42")
+
+        // MARK: 3. agents.json with drops whose copy fails: locked, and the notice is set
+        let l3 = folder("lock-drops")
+        let mID = UUID()
+        let dropAgents = "[" + agentFile(mID, "Merlin") + ",{\"name\":\"Broken\"}]"
+        write(dropAgents, l3.appendingPathComponent("agents.json"))
+        chmod(l3.path, 0o555)
+        let lb3 = AgentBots(pool: makePool(), folder: l3)
+        _ = lb3.create(name: "Another", role: "", model: "haiku")
+        chmod(l3.path, 0o755)
+        check("repair3 3: agents.json with a drop whose .bad copy fails: not written over, and Merlin's chat gets the locked notice",
+              read(l3.appendingPathComponent("agents.json")) == dropAgents && bads(l3.appendingPathComponent("agents.json")).isEmpty
+              && lb3.bots.count == 2 && lb3.messages(mID).filter { $0.text == AgentBots.botsFileLockedLine }.count == 1)
+
+        // MARK: 4. Lost rules: every risky step asks until the sheet is saved
+        let l4 = folder("lost-rules")
+        let lostID = UUID(), partID = UUID()
+        write("[" + agentFile(lostID, "Lost", extra: ",\"rules\":\"Never message anyone\"") + ","
+              + agentFile(partID, "Part", extra: ",\"rules\":[\"Ask before any spend\",5]") + "]", l4.appendingPathComponent("agents.json"))
+        let p4 = makePool()
+        let lb4 = AgentBots(pool: p4, folder: l4)
+        let rev = CountReviewer()
+        lb4.reviewer = rev
+        let send = ["to": "+14155550100", "text": "running late"]
+        plan.scripts["Lost"] = { _, t in
+            seen.check = t.ruleCheck("message_send", send)
+            // Through the tool call too (the gate, not only the check): the rule's dialog asks; a no reads nothing.
+            t.confirmRule = { q in seen.ruleNote = q.rule; return false }
+            seen.callError = t.call("mail_read", ["count": 1]).isError
+            seen.readPersonal = t.marks.personal
+            return "ok"
+        }
+        plan.scripts["Part"] = { _, t in seen.check = t.ruleCheck("message_send", send); return "ok" }
+        seen.check = nil
+        _ = lb4.send("check in", to: lostID)
+        pump({ p4.jobs.isEmpty })
+        let lostCheck = seen.check
+        let lostCalled = (note: seen.ruleNote, error: seen.callError, personal: seen.readPersonal)
+        seen.check = nil
+        _ = lb4.send("check in", to: partID)
+        pump({ p4.jobs.isEmpty })
+        let partCheck = seen.check
+        let reloaded4 = AgentBots(pool: makePool(), folder: l4)
+        check("repair3 4: a \"rules\" value that is no list: the notice says all rules were lost and asks to open the sheet",
+              lb4.messages(lostID).contains { $0.text == AgentBots.droppedRulesLine(1, all: true) }
+              && AgentBots.droppedRulesLine(1, all: true).contains("all of them were lost") && AgentBots.droppedRulesLine(1, all: true).contains("sheet"))
+        check("repair3 4: while lost rules are unchecked, every risky step asks (no rules left, or some left), with no reviewer call",
+              lostCheck == .ask(AgentRules.lostLine) && partCheck == .ask(AgentRules.lostLine) && rev.calls == 0)
+        check("repair3 4: a real tool call of the agent with no rules left asks with the lost-rules line; a no reads nothing",
+              lostCalled.note == AgentRules.lostLine && lostCalled.error && !lostCalled.personal)
+        check("repair3 4: the unchecked state is saved (the cleaned file keeps it at the next launch)",
+              reloaded4.bots.first { $0.id == lostID }?.rulesUnchecked == true && reloaded4.bots.first { $0.id == partID }?.rulesUnchecked == true
+              && read(l4.appendingPathComponent("agents.json")).contains("rulesUnchecked"))
+        _ = lb4.setRules("", bot: lostID)
+        _ = lb4.setRules("Ask before any spend", bot: partID)
+        seen.check = nil
+        _ = lb4.send("check in", to: lostID)
+        pump({ p4.jobs.isEmpty })
+        let afterLost = seen.check
+        seen.check = nil
+        _ = lb4.send("check in", to: partID)
+        pump({ p4.jobs.isEmpty })
+        check("repair3 4: a save of the sheet clears the state (no rules: pass; rules: the reviewer checks again)",
+              afterLost == .pass && seen.check == .pass && rev.calls == 1 && lb4.bots.allSatisfy { $0.rulesUnchecked == nil }
+              && AgentBots(pool: makePool(), folder: l4).bots.allSatisfy { $0.rulesUnchecked == nil })
+
+        // MARK: Main store for the run checks
+        let pool = makePool()
+        let dir = folder("bots")
+        let bots = AgentBots(pool: pool, folder: dir)
+        final class AllowReviewer: AgentReviewer { func review(system: String, prompt: String) -> AgentReviewReply { AgentReviewReply(text: "ALLOW", costUSD: 0) } }
+        bots.reviewer = AllowReviewer()
+        func run(_ text: String, _ b: AgentBot) {
+            bots.send(text, to: b.id)
+            pump({ pool.jobs.isEmpty })
+        }
+        func cards(_ b: UUID) -> [AgentMessage] { bots.messages(b).filter { $0.suggestion != nil } }
+        let tutor = bots.create(name: "Tutor", role: "explains physics", model: "haiku")!
+        let other = bots.create(name: "Other", role: "plans", model: "haiku")!
+        let newRole = "explains physics with one worked example"
+
+        // MARK: 2. No suggest_change in a group run
+        let g = bots.groups.create(name: "Pair", members: [tutor.id, other.id])!
+        plan.scripts["Tutor"] = suggesting([["target": "role", "new_text": newRole, "reason": "Examples help."]])
+        _ = bots.groupSend("@Tutor explain forces", group: g.id)
+        pump({ pool.jobs.isEmpty })
+        check("repair3 2: a group run gets no suggest_change (not listed, a call is refused, no prompt line, no card)",
+              !seen.names.isEmpty && !seen.names.contains("suggest_change") && seen.errors == [true] && seen.r[0].hasPrefix("No tool called")
+              && !seen.prompt.contains(AgentSuggest.promptLine) && cards(tutor.id).isEmpty)
+
+        // MARK: 6. A private run can't suggest; a web-only run may
+        bots.debugAppend(.agent, "Private: the mail said the exam moved", privateData: true, to: tutor.id)
+        _ = run("explain forces", tutor)
+        let startPrivate = (seen.errors, seen.r.first)
+        bots.debugAppend(.user, "plain message", to: tutor.id)
+        for _ in 0..<AgentBots.contextMessages { bots.debugAppend(.agent, "plain answer", to: tutor.id) }
+        plan.scripts["Tutor"] = suggesting([["target": "role", "new_text": newRole, "reason": "Examples help."]],
+                                           before: { t in _ = t.call("mail_read", ["count": 1]) })
+        _ = run("explain forces", tutor)
+        let readPrivate = (seen.errors, seen.r.first, seen.marks.personal)
+        for _ in 0..<AgentBots.contextMessages { bots.debugAppend(.agent, "plain answer", to: tutor.id) }
+        plan.scripts["Tutor"] = suggesting([["target": "role", "new_text": newRole, "reason": "Examples help."]],
+                                           before: { t in t.inheritMarks(AgentMarks(web: true, personal: false)) })
+        _ = run("explain forces", tutor)
+        let webCard = cards(tutor.id).last?.suggestion
+        check("repair3 6: a run that started private (a flagged chat message) can't suggest: the fixed refusal, no card",
+              startPrivate.0 == [true] && startPrivate.1 == AgentSuggest.privateRefusal)
+        check("repair3 6: a run that read private data in the run can't suggest either",
+              readPrivate.0 == [true] && readPrivate.1 == AgentSuggest.privateRefusal && readPrivate.2)
+        check("repair3 6: a run that only read web pages may suggest; the card has the web line",
+              seen.errors == [false] && cards(tutor.id).count == 1 && webCard?.readWeb == true && webCard?.readPrivate == false)
+        for c in cards(tutor.id) { bots.dismissSuggestion(c.id, bot: tutor.id) }
+
+        // MARK: Missing test: a zero-width or bidi character in new_text
+        plan.scripts["Tutor"] = suggesting([["target": "role", "new_text": "explains physics\u{200B} well", "reason": "r"],
+                                            ["target": "role", "new_text": "explains \u{202E}scisyhp", "reason": "r"]])
+        let before0 = cards(tutor.id).count
+        _ = run("explain waves", tutor)
+        check("repair3 missing: a zero-width or bidi character in new_text is refused (no card)",
+              seen.errors == [true, true] && cards(tutor.id).count == before0)
+
+        // MARK: 5. The card shows the full new text (it grows; no clip)
+        let base = "explains physics"
+        func card(_ n: Int) -> AgentSuggestion {
+            let t = String(repeating: "explains physics with a worked example ", count: n).trimmingCharacters(in: .whitespaces)
+            return AgentSuggestion(target: "role", taughtID: nil, reason: "r", baseText: base, baseHash: AgentSuggest.sha(base), newText: t,
+                                   readWeb: false, readPrivate: false, status: .open)
+        }
+        let hShort = AgentsWindow.suggestionCardHeight(store: bots, bot: tutor, message: UUID(), suggestion: card(25))
+        let hLong = AgentsWindow.suggestionCardHeight(store: bots, bot: tutor, message: UUID(), suggestion: card(50))
+        check("repair3 5: the suggestion card grows with a long new text (twice the text: the diff is about twice as tall; no 200-point clip)",
+              hShort > 200 && hLong - hShort > 150)
+
+        // MARK: 7. An older role over 1,000 characters
+        let l7 = folder("long-role")
+        let longID = UUID()
+        let longRole = String(repeating: "explains ", count: 130).trimmingCharacters(in: .whitespaces)
+        write("[{\"id\":\"\(longID.uuidString)\",\"name\":\"Longrole\",\"role\":\"\(longRole)\",\"model\":\"haiku\",\"created\":0}]", l7.appendingPathComponent("agents.json"))
+        let p7 = makePool()
+        let lb7 = AgentBots(pool: p7, folder: l7)
+        plan.scripts["Longrole"] = { _, t in seen.prompt = t.request; return "ok" }
+        _ = lb7.send("hi", to: longID)
+        pump({ p7.jobs.isEmpty })
+        let lb7bot = lb7.bots.first { $0.id == longID }!
+        let keepSave = lb7.update(longID, name: "Longrole", role: longRole, model: "sonnet")
+        let rulesSave = lb7.setRules("Ask before any spend", bot: longID)
+        let changedSave = lb7.update(longID, name: "Longrole", role: longRole + " more", model: "haiku")
+        let after7 = lb7.bots.first { $0.id == longID }
+        check("repair3 7: an older long role is used in full in the prompt (no cut)", longRole.count > AgentSuggest.maxRole && seen.prompt.contains(longRole))
+        check("repair3 7: the sheet saves the other fields while the long role is unchanged; a changed role must fit, with a clear line",
+              keepSave && rulesSave == nil && !changedSave && after7?.role == longRole && after7?.model == "sonnet" && after7?.roleEdited == nil
+              && AgentSuggest.sheetProblemLine(role: longRole, rules: "", old: lb7bot) == "That name is empty or another agent has it."
+              && AgentSuggest.sheetProblemLine(role: longRole + " more", rules: "", old: lb7bot).hasPrefix("You changed the role")
+              && AgentSuggest.sheetProblemLine(role: longRole, rules: "", old: nil) == "The role can have at most \(AgentSuggest.maxRole) characters.")
+
+        // MARK: 8. Secrets in Merlin's typed sentence
+        check("repair3 8: the new cue words (locker, door, gate …) and a typed \"remember\" with only digits are secrets",
+              AgentMemory.typedHoldsSecret("remember my locker is 4829") && AgentMemory.holdsSecret("my locker is 4829")
+              && AgentMemory.holdsSecret("the gate opens with 7351") && AgentMemory.holdsSecret("alarm 902211")
+              && AgentMemory.typedHoldsSecret("remember 482913") && AgentMemory.typedHoldsSecret("Remember: 48 29 13!")
+              && !AgentMemory.holdsSecret("Number: 482913"))
+        check("repair3 8: a year next to a month or in a date is no code; another run of digits still is",
+              !AgentMemory.holdsSecret("code review on 3 March 2027") && !AgentMemory.holdsSecret("code review on March 3, 2027")
+              && !AgentMemory.holdsSecret("code review on 2027-03-03") && AgentMemory.holdsSecret("code 4829 on 3 March 2027")
+              && AgentMemory.holdsSecret("my code is 2027") && !AgentMemory.typedHoldsSecret("remember my code review is on 3 March 2027"))
+        let keeper = bots.create(name: "Keeper", role: "", model: "haiku")!
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "Number: 482913"]).text]; return "ok" }
+        _ = run("remember 482913", keeper)
+        let numberRefused = bots.facts(keeper.id).isEmpty && bots.messages(keeper.id).contains { $0.text == AgentMemory.secretLine }
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "The locker number is mine"]).text]; return "ok" }
+        _ = run("remember my locker is 4829", keeper)
+        let lockerRefused = bots.facts(keeper.id).isEmpty
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "Code review on 3 March 2027"]).text]; return "ok" }
+        _ = run("remember my code review is on 3 March 2027", keeper)
+        check("repair3 8: \"remember 482913\" (fact \"Number: 482913\") and \"remember my locker is 4829\" are refused; a dated code review is saved",
+              numberRefused && lockerRefused && bots.facts(keeper.id).map(\.text) == ["Code review on 3 March 2027"])
+
+        // MARK: Missing test: renaming an agent that is in a group
+        let renamed = bots.update(other.id, name: "Planner")
+        plan.scripts["Planner"] = { _, _ in "planned" }
+        let rp = bots.groupSend("@Planner plan the week", group: g.id)
+        pump({ pool.jobs.isEmpty })
+        let old = bots.groupSend("@Other plan the week", group: g.id)
+        check("repair3 missing: a renamed agent stays in its group and answers to its new name only (the old name starts nothing)",
+              renamed && bots.groups.group(g.id)?.members == [tutor.id, other.id] && rp.started == [other.id]
+              && bots.groups.messages(g.id).contains { $0.role == .agent && $0.botID == other.id && $0.botName == "Planner" && $0.text == "planned" }
+              && old.started.isEmpty && old.lines == [AgentGroupRouting.hint])
+
+        // MARK: 9. An agent deleted during a group run posts nothing
+        let doomed = bots.create(name: "Doomed", role: "", model: "haiku")!
+        let g9 = bots.groups.create(name: "Trio", members: [tutor.id, other.id, doomed.id])!
+        plan.scripts["Doomed"] = hang
+        let p9 = bots.groupSend("@Doomed think for a while", group: g9.id)
+        pump({ bots.runningJob(doomed.id)?.state == .working }, 2)
+        let wasRunning = bots.groups.running[g9.id]?[doomed.id] != nil
+        _ = bots.delete(doomed.id)
+        pump({ pool.jobs.isEmpty })
+        check("repair3 9: an agent deleted during a group run: no answer is posted under its name, and its orb goes",
+              p9.started == [doomed.id] && wasRunning && !bots.groups.messages(g9.id).contains { $0.botID == doomed.id && $0.role == .agent }
+              && bots.groups.running[g9.id] == nil && bots.groups.group(g9.id)?.members == [tutor.id, other.id])
+
+        // MARK: Missing test: six mentions while the pool queue is partly full
+        let p6 = makePool(budget: 0.1)
+        let lb6 = AgentBots(pool: p6, folder: folder("six"))
+        lb6.reviewer = AllowReviewer()
+        var busyBots: [AgentBot] = []
+        for i in 0..<6 { let b = lb6.create(name: "Busy\(i)", role: "", model: "haiku")!; plan.scripts["Busy\(i)"] = hang; busyBots.append(b) }
+        for b in busyBots { _ = lb6.send("wait", to: b.id) }
+        let members6 = (0..<6).map { lb6.create(name: "Mem\($0)", role: "", model: "haiku")! }
+        for m in members6 { plan.scripts[m.name] = hang }
+        let g6 = lb6.groups.create(name: "Six", members: members6.map(\.id))!
+        let queuedBefore = p6.jobs.filter { $0.state == .queued }.count
+        let post6 = lb6.groupSend(members6.map { "@" + $0.name }.joined(separator: " ") + " go", group: g6.id)
+        let queuedAfter = p6.jobs.filter { $0.state == .queued }.count
+        let refusedLines = lb6.groups.messages(g6.id).filter { $0.role == .app && $0.botID != nil }
+        for j in p6.jobs { p6.stop(j.id) }
+        pump({ p6.jobs.isEmpty })
+        check("repair3 missing: six mentions with 3 running and 3 queued: 2 wait in the queue, 4 get one queue line each; nothing else runs",
+              p6.running == 0 && queuedBefore == 3 && queuedAfter == AgentPool.maxQueue && post6.started.count == 2 && post6.lines.count == 4
+              && post6.lines.allSatisfy { $0.contains("\(AgentPool.maxQueue) agent tasks wait already") } && refusedLines.count == 4)
+        pool.bots = bots
     }
 }
