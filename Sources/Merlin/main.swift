@@ -4,6 +4,7 @@ import AVFoundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Merlin quits: no agent keeps working (and spending) without it.
     func applicationWillTerminate(_ notification: Notification) {
+        AgentScheduler.shared?.stop()
         agents.stopAllNow()
         agent.stop(force: true)
         answerer.stop(force: true)
@@ -79,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CommandRunner.shared = commands
         // Merlin's agents as chatbots (the Agents window); their tasks run in the pool.
         AgentBots.shared = AgentBots(pool: agents)
+        if let bots = AgentBots.shared { AgentScheduler.startLive(bots: bots) } // routines: a 30 s clock (normal launch only)
         DockAgents.openWindow = { AgentsWindow.open() } // the dock's Agents orb and its moons open the Agents window
         LibraryAssistant.actionHook = commands.actions
         // A request typed in a blank chat goes to the same agent loop; its lines show where the chat was.

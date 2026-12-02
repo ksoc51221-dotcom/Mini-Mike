@@ -10,6 +10,31 @@ import Combine
 // `stop(_:)`, `openResult(_:)`, and `AgentPool.fixtures` (one job in each state) for pictures and tests. All on the main
 // thread; `AgentPool` is an `ObservableObject`.
 
+/// Who started a job (round 13). `user`: Merlin typed or spoke the task. `schedule` and `event`: a routine the user
+/// approved fired. `agent`: another agent's or the quick loop's `start_agent`. Schedule, event and agent runs are
+/// unattended: their dialogs wait in the agent's chat (`AgentHold`), they get no `remember`, `start_agent` or schedule
+/// tools, no Chrome clicks, and no "in your words" pass (`userWords` is nil).
+enum AgentOrigin: Codable, Equatable {
+    case user
+    case schedule(UUID)
+    case event(UUID)
+    case agent(callerJobID: UUID?, depth: Int)
+
+    /// Nobody typed this task now: every dialog goes to the chat hold, never to a panel.
+    var isUnattended: Bool { self != .user }
+    /// Only a user run has the user's own words, the `remember` and schedule tools, `start_agent` and Chrome clicks.
+    var isUser: Bool { self == .user }
+    /// An event run starts as if it read private data (its payload is mail, a file name or an event).
+    var startsPrivate: Bool { if case .event = self { return true }; return false }
+    /// The routine behind a schedule or event run.
+    var scheduleID: UUID? {
+        switch self { case .schedule(let id), .event(let id): return id; default: return nil }
+    }
+
+    /// The origin of a `start_agent` call made now on this thread (set by `AgentTools` around the call); nil: none.
+    nonisolated(unsafe) static var callerOrigin: AgentOrigin?
+}
+
 /// One agent job as a view shows it.
 struct AgentJobView: Identifiable, Equatable, Codable {
     enum State: String, Equatable, Codable {
@@ -44,6 +69,8 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     var steps: [String]? = nil
     /// Result cards made from the tools' results (an email read, an event added, a note saved). Optional: older files lack it.
     var cards: [AgentCard]? = nil
+    /// Who started it (nil on disk: `.user`).
+    var origin: AgentOrigin? = nil
 
     static let maxSteps = 12
 
@@ -92,6 +119,8 @@ final class AgentPool: ObservableObject {
     static let maxQueue = 5
     static let historySize = 10
     static let dailyCapUSD = 3.0
+    /// Unattended runs (schedule, event, agent) together may use at most this much of the day's cap.
+    static let unattendedCapUSD = 1.5
 
     @Published private(set) var jobs: [AgentJobView] = []
     @Published private(set) var history: [AgentJobView] = []
@@ -108,6 +137,8 @@ final class AgentPool: ObservableObject {
     private var loops: [UUID: AgentLoop] = [:]
     /// The money each running job may still spend (its own cap): kept free in the day's total.
     private var reserves: [UUID: Double] = [:]
+    /// The same, for the unattended jobs only (their own $1.50 share).
+    private var unattendedReserves: [UUID: Double] = [:]
     /// What a chat agent asks of one job: its model, the full prompt (role and chat so far), and where the result goes.
     struct JobOptions {
         var model: String?
@@ -116,6 +147,12 @@ final class AgentPool: ObservableObject {
         var onEnd: ((AgentJobView) -> Void)?
         /// Keeps a fact in the chat agent's memory: (fact) → the line for the model. Nil: no `remember` tool.
         var remember: ((String) -> String)? = nil
+        /// Who starts it. Nil: `.user`, unless a `start_agent` call is running now (`AgentOrigin.callerOrigin`).
+        var origin: AgentOrigin? = nil
+        /// Where an unattended run's dialogs wait (the agent's chat). Nil: an unattended dialog says no at once.
+        var hold: ((AgentQuestion) -> Bool)? = nil
+        /// The schedule tools of a user run (`schedule_task`, `list_schedules`, `cancel_schedule`). Nil: none.
+        var schedules: AgentScheduleAccess? = nil
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -146,17 +183,24 @@ final class AgentPool: ObservableObject {
 
     /// A job for a chat agent: its own name, model and prompt; the result goes to `onEnd` (and to no note).
     @discardableResult
-    func start(_ task: String, name: String?, botID: UUID?, options opts: JobOptions) -> String {
+    func start(_ task: String, name: String?, botID: UUID?, options given: JobOptions) -> String {
+        var opts = given
+        let origin = opts.origin ?? AgentOrigin.callerOrigin ?? .user
+        opts.origin = origin
         let task = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else { return "Give the agent a task." }
         guard Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) != nil else {
             return String(format: "The agents can spend $%.2f a day, and the rest of today's money is taken. Try again tomorrow, or stop a running agent first.", Self.dailyCapUSD)
         }
+        guard !origin.isUnattended || unattendedBudget() != nil else {
+            return String(format: "Routines and agent-started tasks can spend $%.2f a day, and that share is used up. Nothing ran.", Self.unattendedCapUSD)
+        }
         guard jobs.filter({ $0.state == .queued }).count < Self.maxQueue else {
             return "\(Self.maxQueue) agent tasks wait already. Nothing was added."
         }
         let job = AgentJobView(id: UUID(), name: name ?? Self.name(for: task), task: task, state: .queued, step: "Waiting for a free agent",
-                               started: nil, ended: nil, tokens: 0, costUSD: nil, resultNote: nil, result: nil, botID: botID)
+                               started: nil, ended: nil, tokens: 0, costUSD: nil, resultNote: nil, result: nil, botID: botID,
+                               origin: origin)
         options[job.id] = opts
         jobs.append(job)
         if running < Self.size {
@@ -189,6 +233,26 @@ final class AgentPool: ObservableObject {
         loops.values.forEach { $0.stop(force: true) }
     }
 
+    /// A job's tools by its origin: the dialogs (panel or chat hold), the tools (no `remember` or routine tools
+    /// unless a user run), the user's own words (none unless a user run) and the start marks (an event run starts
+    /// private). Static, so the tests check it without a run.
+    static func configure(_ tools: AgentTools, task: String, options opts: JobOptions) {
+        let origin = opts.origin ?? .user
+        tools.applyOrigin(origin)
+        tools.hold = opts.hold
+        tools.remember = origin.isUser ? opts.remember : nil
+        tools.schedules = origin.isUser ? opts.schedules : nil
+        if !origin.isUser { tools.startAgent = nil }
+        // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
+        // unattended run has none: nothing in it is "in your words".
+        tools.userWords = origin.isUser ? task : nil
+    }
+
+    /// What one more unattended job may use of the $1.50 share (nil: the share is used up).
+    private func unattendedBudget() -> Double? {
+        Self.jobBudget(cap: Self.unattendedCapUSD, today: spend.unattendedToday, reserved: unattendedReserves.values.reduce(0, +), task: profile.budgetUSD ?? 0)
+    }
+
     /// The money one more job may use: its task cap, or less when the day has less left; nil under $0.10.
     /// `reserved`: what the running jobs may still spend.
     static func jobBudget(cap: Double, today: Double, reserved: Double, task: Double) -> Double? {
@@ -213,9 +277,18 @@ final class AgentPool: ObservableObject {
 
     private func launch(_ id: UUID) {
         guard let job = jobs.first(where: { $0.id == id }) else { return }
-        guard let budget = Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) else {
+        let opts = options[id] ?? JobOptions()
+        let origin = opts.origin ?? .user
+        guard var budget = Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) else {
             finish(id, state: .failed, line: String(format: "The agents' $%.2f for today is used up. Try again tomorrow.", Self.dailyCapUSD))
             return
+        }
+        if origin.isUnattended {
+            guard let share = unattendedBudget() else {
+                finish(id, state: .failed, line: String(format: "The $%.2f a day for routines and agent-started tasks is used up. Nothing ran.", Self.unattendedCapUSD))
+                return
+            }
+            budget = min(budget, share)
         }
         guard let tools = makeTools(job.name) else {
             finish(id, state: .failed, line: "Merlin's tools aren't ready, so the agent didn't start.")
@@ -227,6 +300,7 @@ final class AgentPool: ObservableObject {
             return line
         }
         tools.startAgent = nil // an agent doesn't start agents
+        Self.configure(tools, task: job.task, options: opts)
         tools.onStep = { [weak self] line in DispatchQueue.main.async { self?.update(id) { $0.step = line; $0.addStep(line) } } }
         tools.onCard = { [weak self] card in
             DispatchQueue.main.async { self?.update(id) { $0.cards = ($0.cards ?? []) + [card] } }
@@ -250,16 +324,14 @@ final class AgentPool: ObservableObject {
         var jobProfile = profile
         if profile.budgetUSD != nil { jobProfile.budgetUSD = budget }
         reserves[id] = budget
-        let opts = options[id] ?? JobOptions()
-        tools.remember = opts.remember
-        // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here.
-        tools.userWords = job.task
+        if origin.isUnattended { unattendedReserves[id] = budget }
         loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile) { [weak self] outcome in
             guard let self else { return }
             let cost = loop.lastCostUSD
             // A stopped or capped run reports no cost: count all of its cap, so the day's limit holds.
-            self.spend.add(cost ?? budget)
+            self.spend.add(cost ?? budget, unattended: origin.isUnattended)
             self.reserves[id] = nil
+            self.unattendedReserves[id] = nil
             self.update(id) {
                 $0.costUSD = cost
                 $0.tokens = loop.lastTokens
@@ -383,8 +455,16 @@ final class AgentSpend {
         return d["usd"] as? Double ?? 0
     }
 
-    func add(_ usd: Double) {
-        defaults.set(["day": Date().timeIntervalSince1970, "usd": today + usd], forKey: key)
+    /// What unattended runs (schedule, event, agent) spent today: part of `today`, with its own $1.50 share.
+    var unattendedToday: Double {
+        guard let d = defaults.dictionary(forKey: key), let day = d["day"] as? Double,
+              calendar.isDateInToday(Date(timeIntervalSince1970: day)) else { return 0 }
+        return d["unattended"] as? Double ?? 0
+    }
+
+    func add(_ usd: Double, unattended: Bool = false) {
+        defaults.set(["day": Date().timeIntervalSince1970, "usd": today + usd,
+                      "unattended": unattendedToday + (unattended ? usd : 0)], forKey: key)
     }
 }
 

@@ -52,6 +52,8 @@ enum AgentDialog {
     static let level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue)
     /// Tests: the panel stays off-screen and invisible, and never takes the keyboard.
     nonisolated(unsafe) static var hidden = false
+    /// How many panels were opened (tests check that an unattended run opened none).
+    nonisolated(unsafe) static var shownCount = 0
 
     /// Send “hi” to baby on WhatsApp? (a long text: Send this message to baby on WhatsApp?)
     static func sendTitle(_ text: String, to: String, app: String) -> String {
@@ -63,6 +65,10 @@ enum AgentDialog {
     /// Any thread. Off the main thread it waits on that thread, so the main queue keeps running. On the main thread it
     /// handles events itself until the answer (never modal: the other windows still work).
     static func ask(_ q: AgentQuestion, timeout: TimeInterval = AgentDialog.timeout) -> Bool {
+        // An unattended run (a schedule, an event, an agent's agent): the question waits in the agent's chat instead,
+        // and with nowhere to wait the answer is no. The panel never opens for it.
+        if let held = AgentHold.route(q) { return held }
+        shownCount += 1
         if Thread.isMainThread {
             let c = AgentDialogController(q, timeout: timeout)
             c.show()

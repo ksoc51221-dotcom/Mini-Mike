@@ -156,10 +156,13 @@ struct AgentsView: View {
     /// Chrome stage 2: agents may click and type in Chrome (off unless the user turns it on).
     @AppStorage("agentChromeActs") private var chromeActs = false
     @Namespace private var rows
+    /// Pictures only: the Routines list opens at once.
+    private let showRoutines: Bool
 
-    init(store: AgentBots, pool: AgentPool, selected: UUID? = nil) {
+    init(store: AgentBots, pool: AgentPool, selected: UUID? = nil, showRoutines: Bool = false) {
         self.store = store
         self.pool = pool
+        self.showRoutines = showRoutines
         _selected = State(initialValue: selected)
     }
 
@@ -170,7 +173,7 @@ struct AgentsView: View {
                 .background(Ink.low)
             Rectangle().fill(Ink.outline.opacity(0.25)).frame(width: 1)
             if let bot = store.bots.first(where: { $0.id == (selected ?? store.defaultBot?.id) }) {
-                AgentChatView(store: store, pool: pool, bot: bot)
+                AgentChatView(store: store, pool: pool, schedules: store.schedules, bot: bot, routinesOpen: showRoutines)
                     .id(bot.id)
             } else {
                 Text("Make an agent to start.").font(Font.geist(13)).foregroundStyle(Ink.onVariant)
@@ -258,6 +261,7 @@ struct AgentsView: View {
         let isSel = b.id == (selected ?? store.defaultBot?.id)
         let job = store.runningJob(b.id)
         let subtitle = job.map { $0.state == .waiting ? "Waiting for your yes" : $0.step } ?? (b.role.isEmpty ? b.model.capitalized : b.role)
+        let unread = isSel ? 0 : (store.unread[b.id] ?? 0)
         return Button {
             withAnimation(AgentMotion.arriveOrFade) { selected = b.id }
         } label: {
@@ -270,7 +274,17 @@ struct AgentsView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if unread > 0 {
+                    // News the user hasn't seen: a held question, a routine's answer.
+                    Text("\(unread)").font(Font.geist(10.5, .semibold).monospacedDigit())
+                        .foregroundStyle(Ink.onAccent)
+                        .padding(.horizontal, 5.5).frame(minWidth: 17, minHeight: 17)
+                        .background(Ink.accent, in: Capsule())
+                        .contentTransition(.numericText())
+                        .transition(Motion.reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.6)))
+                }
             }
+            .animation(AgentMotion.arriveOrFade, value: unread)
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background {
                 // Entry 9: one highlight glides between rows (house spring); under Reduce Motion it fades in place.
@@ -293,14 +307,17 @@ struct AgentsView: View {
             Button("Edit…") { renaming = b }
             if b.name != AgentBot.defaultName { Button("Delete…", role: .destructive) { deleting = b } }
         }
-        .accessibilityLabel("\(b.name), \(subtitle)")
+        .accessibilityLabel("\(b.name), \(subtitle)" + (unread > 0 ? ", \(unread) new" : ""))
     }
 }
 
 private struct AgentChatView: View {
     @ObservedObject var store: AgentBots
     @ObservedObject var pool: AgentPool
+    @ObservedObject var schedules: AgentScheduleStore
     let bot: AgentBot
+    /// The Routines list under the clock button.
+    @State var routinesOpen = false
     @State private var draft = ""
     @FocusState private var focused: Bool
     /// Messages on screen at the first look never play their arrival; a new one plays once.
@@ -330,7 +347,10 @@ private struct AgentChatView: View {
                         if messages.isEmpty && job == nil { empty }
                         ForEach(messages) { m in
                             let play = AgentsWindow.isOpen && !ledger.played(m.id)
-                            message(m, play: play).id(m.id)
+                            Group {
+                                if let a = m.approval { approvalCard(m, a) } else { message(m, play: play) }
+                            }
+                            .id(m.id)
                                 .merlinArrival(play: play)
                                 .onAppear { ledger.record(m.id) }
                         }
@@ -352,7 +372,18 @@ private struct AgentChatView: View {
             .animation(AgentMotion.arriveOrFade, value: job == nil)
             composer(job)
         }
-        .onAppear { focused = true }
+        .overlay(alignment: .topTrailing) {
+            if routinesOpen {
+                RoutinesPanel(schedules: schedules, bot: bot) { withAnimation(AgentMotion.arriveOrFade) { routinesOpen = false } }
+                    .padding(.top, 54).padding(.trailing, 16)
+                    .transition(Motion.reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -6)).combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
+            }
+        }
+        .onAppear { focused = true; if !Motion.still { store.markRead(bot.id) } }
+        .onChange(of: messages.count) { _, _ in if AgentsWindow.isOpen { store.markRead(bot.id) } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            if AgentsWindow.isOpen { store.markRead(bot.id) }
+        }
         .onChange(of: messages.last?.id) { _, id in celebrateIfLong(messages.last, id: id) }
     }
 
@@ -373,6 +404,7 @@ private struct AgentChatView: View {
                 .layoutPriority(1)
             Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
             Spacer(minLength: 8)
+            routinesButton
             Text(bot.model.capitalized).font(Font.geist(11, .medium)).foregroundStyle(Ink.onVariant)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Ink.container, in: Capsule())
@@ -382,6 +414,101 @@ private struct AgentChatView: View {
         .frame(height: 52)
         .padding(.top, 4)
         .overlay(alignment: .bottom) { Rectangle().fill(Ink.outline.opacity(0.14)).frame(height: 1) }
+    }
+
+    /// The clock: this agent's routines (the count when it has any).
+    private var routinesButton: some View {
+        let count = schedules.of(bot: bot.id).filter(\.active).count
+        return Button {
+            withAnimation(AgentMotion.arriveOrFade) { routinesOpen.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "clock").font(.system(size: 11, weight: .semibold))
+                if count > 0 { Text("\(count)").font(Font.geist(11, .medium).monospacedDigit()).contentTransition(.numericText()) }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(routinesOpen ? Ink.high : Ink.container, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressStyle())
+        .foregroundStyle(routinesOpen ? Ink.onSurface : Ink.onVariant)
+        .help("Routines: tasks \(bot.name) runs by itself")
+        .accessibilityLabel("Routines, \(count)")
+    }
+
+    /// A question of a run that started by itself: it waits here (not in a dialog) until Allow, Don't allow, or the
+    /// end of the wait (then it is no). After a quit it shows "Expired" and has no buttons.
+    private func approvalCard(_ m: AgentMessage, _ a: AgentApproval) -> some View {
+        let live = store.isLive(m.id) && a.outcome == nil
+        let status: String = {
+            switch a.outcome {
+            case .allowed?: return "Allowed"
+            case .refused?: return "Not allowed"
+            case .noAnswer?: return "No answer, so it was not done"
+            case nil: return live ? "Waiting for your yes" : "Expired"
+            }
+        }()
+        return HStack(alignment: .top, spacing: 10) {
+            AgentMark(bot: bot, job: nil, size: 24).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: live ? "hand.raised.fill" : (a.outcome == .allowed ? "checkmark" : "xmark"))
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(status).font(Font.geist(11, .medium))
+                    Spacer(minLength: 8)
+                    if live {
+                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                            let left = max(0, Int(a.deadline.timeIntervalSince(ctx.date).rounded(.up)))
+                            Text(String(format: "%d:%02d left", left / 60, left % 60))
+                                .font(Font.geist(11).monospacedDigit())
+                                .contentTransition(.numericText())
+                        }
+                    }
+                }
+                .foregroundStyle(live ? Color.orange : Ink.onVariant)
+                Text(a.title).font(Font.geist(14, .semibold)).foregroundStyle(live ? Ink.onSurface : Ink.onVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !a.detail.isEmpty {
+                    // While it waits, all of it shows (the yes covers exactly what is here).
+                    Text(a.detail).font(Font.geist(12.5)).lineSpacing(1.5).foregroundStyle(Ink.onVariant)
+                        .lineLimit(live ? nil : 3).fixedSize(horizontal: false, vertical: live).textSelection(.enabled)
+                }
+                if live, let more = a.details, !more.isEmpty {
+                    ScrollView {
+                        Text(more).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Ink.onSurface)
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }
+                    .frame(maxHeight: 180)
+                    .background(Ink.high.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                if let w = a.warning, live { Text(w).font(Font.geist(11.5)).foregroundStyle(Color.orange) }
+                if live {
+                    HStack(spacing: 8) {
+                        // No key answers it: only a click (like the dialog, where no key can say yes).
+                        Button { store.answer(m.id, yes: false) } label: {
+                            Text("Don't allow").font(Font.geist(12.5, .medium)).padding(.horizontal, 12).padding(.vertical, 5)
+                                .background(Ink.high, in: Capsule())
+                        }
+                        .buttonStyle(PressStyle()).foregroundStyle(Ink.onSurface)
+                        Button { store.answer(m.id, yes: true) } label: {
+                            Text("Allow").font(Font.geist(12.5, .semibold)).padding(.horizontal, 14).padding(.vertical, 5)
+                                .background(Ink.accent, in: Capsule())
+                        }
+                        .buttonStyle(PressStyle()).foregroundStyle(Ink.onAccent)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 13).padding(.vertical, 11)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(live ? Color.orange.opacity(0.5) : Ink.outline.opacity(0.14), lineWidth: 1))
+            .frame(maxWidth: 540, alignment: .leading)
+            .animation(AgentMotion.arriveOrFade, value: live)
+            Spacer(minLength: 40)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(status): \(a.title)")
     }
 
     /// The first look at an agent: a live orb, one line about the yes, and four tasks to start from (a click fills the field).
@@ -444,7 +571,7 @@ private struct AgentChatView: View {
                         } else {
                             HStack(spacing: 8) {
                                 ThinkingOrb(state: AgentLook.orbState(job), size: 18, speed: waiting ? 0.4 : 1.0).frame(width: 18)
-                                Text(waiting ? "Waiting for your yes in the dialog" : line)
+                                Text(waiting ? (job.origin?.isUnattended == true ? "Waiting for your yes in this chat" : "Waiting for your yes in the dialog") : line)
                                     .font(Font.geist(13, .medium)).foregroundStyle(waiting ? Color.orange : Ink.onSurface).lineLimit(1)
                                     .stepSweep(active: !waiting)
                             }
@@ -521,11 +648,17 @@ private struct AgentChatView: View {
         if m.role == .user {
             HStack {
                 Spacer(minLength: 120)
-                Text(AttributedString(m.text)).font(Font.geist(14)).lineSpacing(2)
-                    .foregroundStyle(Ink.onAccent).textSelection(.enabled)
-                    .padding(.horizontal, 13).padding(.vertical, 9)
-                    .background(Ink.accent, in: UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16,
-                                                                     bottomTrailingRadius: 4, topTrailingRadius: 16, style: .continuous))
+                VStack(alignment: .trailing, spacing: 4) {
+                    if let r = m.routine {
+                        // A task a routine started (not typed now).
+                        Label(r, systemImage: "clock").font(Font.geist(10.5)).foregroundStyle(Ink.onVariant).lineLimit(1)
+                    }
+                    Text(AttributedString(m.text)).font(Font.geist(14)).lineSpacing(2)
+                        .foregroundStyle(Ink.onAccent).textSelection(.enabled)
+                        .padding(.horizontal, 13).padding(.vertical, 9)
+                        .background(Ink.accent, in: UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16,
+                                                                         bottomTrailingRadius: 4, topTrailingRadius: 16, style: .continuous))
+                }
             }
         } else {
             HStack(alignment: .top, spacing: 10) {
@@ -619,6 +752,83 @@ private struct AgentChatView: View {
         if let s = m.state, s != .done { parts.append(s.rawValue.capitalized) }
         if let c = m.costUSD { parts.append(String(format: "$%.2f", c)) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// The Routines list of one agent (the clock button): each routine's task, its time or event, the next run and the
+/// last result, with Cancel (Merlin's click: no question, a routine only stops).
+private struct RoutinesPanel: View {
+    @ObservedObject var schedules: AgentScheduleStore
+    let bot: AgentBot
+    let close: () -> Void
+
+    var body: some View {
+        let list = schedules.of(bot: bot.id)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock").font(.system(size: 11, weight: .semibold)).foregroundStyle(AgentLook.of(bot).color)
+                Text("Routines").font(Font.geist(13, .semibold)).foregroundStyle(Ink.onSurface)
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).frame(width: 18, height: 18)
+                        .background(Ink.high, in: Circle())
+                }
+                .buttonStyle(PressStyle()).foregroundStyle(Ink.onVariant).help("Close")
+            }
+            if list.isEmpty {
+                Text("None yet. Ask \(bot.name) to do a task every day at a time, or when an email arrives. It asks you first.")
+                    .font(Font.geist(11.5)).foregroundStyle(Ink.onVariant).fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, s in row(s).merlinArrival(index: i, play: false) }
+                    }
+                }
+                .scrollIndicators(.never)
+                .frame(maxHeight: 250)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("No routine runs from 04:00 to 12:00.").font(Font.geist(10.5)).foregroundStyle(Ink.onVariant)
+        }
+        .padding(12)
+        .frame(width: 320)
+        .background(Ink.container, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.outline.opacity(0.16), lineWidth: 1))
+        .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
+    }
+
+    private func row(_ s: AgentSchedule) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(s.task).font(Font.geist(12.5, .medium)).foregroundStyle(s.active ? Ink.onSurface : Ink.onVariant).lineLimit(2)
+                    .help(s.task)
+                Spacer(minLength: 4)
+                Button { withAnimation(AgentMotion.arriveOrFade) { _ = schedules.cancel(s.id) } } label: {
+                    Text(s.active ? "Cancel" : "Remove").font(Font.geist(11, .medium)).padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Ink.high, in: Capsule())
+                }
+                .buttonStyle(PressStyle()).foregroundStyle(Ink.onSurface)
+                .help(s.active ? "Stop this routine" : "Remove it from the list")
+            }
+            Text(s.when.label()).font(Font.geist(11)).foregroundStyle(Ink.onVariant).lineLimit(2)
+            Text(Self.status(s)).font(Font.geist(10.5).monospacedDigit()).foregroundStyle(Ink.onVariant.opacity(0.85)).lineLimit(1)
+        }
+        .padding(9)
+        .background(Ink.high.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    /// "Next: Fri 18:00 · Last: Done: 2 emails" (an event routine: "Watching").
+    static func status(_ s: AgentSchedule, now: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.dateFormat = "EEE HH:mm"
+        var parts: [String] = []
+        if !s.active { parts.append("Ran") }
+        else if let w = s.waitUntil, w > now { parts.append("Waits until " + f.string(from: w) + " after a failed run") }
+        else if s.when.isEvent { parts.append("Watching") }
+        else if let n = s.nextRun(now: now, .current) { parts.append(n <= now.addingTimeInterval(60) ? "Next: now (a missed run)" : "Next: " + f.string(from: n)) }
+        parts.append("Last: " + (s.lastResult ?? "not run yet"))
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -791,9 +1001,19 @@ extension AgentsWindow {
             var wait = AgentPool.fixtures[1]
             wait.botID = essay?.id
             pool.debugShow([work, wait])
+            // Round 13: one routine in the Routines list, and one held question of a routine's run.
+            var r = AgentSchedule(botID: m.id, task: "Check my inbox for homework and put each new task in my Physics note",
+                                  when: .weekdays(hour: 17, minute: 30), created: Date())
+            r.lastResult = "Wrote 2 tasks in Physics"
+            store.schedules.debugAdd(r)
+            store.debugAppend(.user, "Check my inbox for homework and put each new task in my Physics note", routine: "Routine: weekdays at 17:30", to: m.id)
+            store.debugHold(AgentQuestion(title: "Send this email to ms.patel@school.org?",
+                                          detail: "Subject: Chapter 4 questions\n\nHello Ms Patel, I have done questions 1 to 6. Thank you.",
+                                          yes: "Send", no: "Don't send"), seconds: 222, to: m.id)
+            if let tutor { store.markUnread(tutor.id); store.markUnread(tutor.id) }
         }
-        func draw(_ select: UUID?, dark: Bool, to out: URL) {
-            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select) }.frame(width: size.width, height: size.height)
+        func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
+            let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(origin: .zero, size: size)
             host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -809,7 +1029,7 @@ extension AgentsWindow {
             print("AGENTSSHOT \(out.path)")
         }
         let base = url.deletingPathExtension().path
-        draw(nil, dark: false, to: url)
+        draw(nil, dark: false, routines: true, to: url)
         draw(tutor?.id, dark: false, to: URL(fileURLWithPath: base + "-empty.png"))
         draw(nil, dark: true, to: URL(fileURLWithPath: base + "-dark.png"))
         try? FileManager.default.removeItem(at: dir)
