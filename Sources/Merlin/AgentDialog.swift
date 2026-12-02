@@ -24,6 +24,8 @@ struct AgentQuestion: Equatable {
     var no: String
     /// The agent that asks; shown small above the title.
     var agent: String?
+    /// Round 13, slice 4: "Your rule: …" when one of Merlin's rules asks for this yes (set on the step's thread).
+    var rule: String? = nil
 
     /// "Agent “Price ceilings”: Add this event?" → the agent's name and the plain title.
     static func split(_ title: String) -> (agent: String?, title: String) {
@@ -64,7 +66,10 @@ enum AgentDialog {
 
     /// Any thread. Off the main thread it waits on that thread, so the main queue keeps running. On the main thread it
     /// handles events itself until the answer (never modal: the other windows still work).
-    static func ask(_ q: AgentQuestion, timeout: TimeInterval = AgentDialog.timeout) -> Bool {
+    static func ask(_ question: AgentQuestion, timeout: TimeInterval = AgentDialog.timeout) -> Bool {
+        // Round 13, slice 4: a step one of Merlin's rules asks about shows the rule in its one dialog.
+        var q = question
+        if q.rule == nil, let note = AgentRuleNote.current { q.rule = note }
         // An unattended run (a schedule, an event, an agent's agent): the question waits in the agent's chat instead,
         // and with nowhere to wait the answer is no. The panel never opens for it.
         if let held = AgentHold.route(q) { return held }
@@ -171,6 +176,7 @@ final class AgentDialogController: NSObject, NSWindowDelegate {
         if let agent = question.agent { rows.append(label("Agent \(agent) asks:", size: 11, color: .secondaryLabelColor)) }
         rows.append(label(question.title, size: 15, weight: .semibold))
         if let w = question.warning { rows.append(label("⚠︎ " + w, size: 12, weight: .medium, color: .systemOrange)) }
+        if let r = question.rule { rows.append(label(r, size: 12, weight: .medium, color: .systemPurple)) }
         if !question.detail.isEmpty {
             let d = label(question.detail, size: 13, color: .secondaryLabelColor)
             d.isSelectable = true

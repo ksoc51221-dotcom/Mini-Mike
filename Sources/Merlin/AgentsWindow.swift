@@ -183,12 +183,15 @@ struct AgentsView: View {
         .background(Ink.lowest)
         .onExitCommand { AgentsWindow.close() }
         .onReceive(NotificationCenter.default.publisher(for: .agentsSelect)) { n in selected = n.object as? UUID }
-        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model in
-            if let b = store.create(name: name, role: role, model: model) { selected = b.id; return true }
-            return false
+        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, rules in
+            guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
+            _ = store.setRules(rules, bot: b.id)
+            selected = b.id
+            return true
         } }
-        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model in
-            store.update(b.id, name: name, role: role, model: model)
+        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, rules in
+            guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return false }
+            return store.setRules(rules, bot: b.id) == nil
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) {
@@ -482,6 +485,7 @@ private struct AgentChatView: View {
                     .background(Ink.high.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 if let w = a.warning, live { Text(w).font(Font.geist(11.5)).foregroundStyle(Color.orange) }
+                if let r = a.rule { AgentRuleTag(text: r) }
                 if live {
                     HStack(spacing: 8) {
                         // No key answers it: only a click (like the dialog, where no key can say yes).
@@ -593,7 +597,7 @@ private struct AgentChatView: View {
                     ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
                         if i < lines.count - 1 {
                             HStack(spacing: 8) {
-                                DrawnTick(color: look.color, size: 11).frame(width: 18)
+                                AgentStepGlyph(line: line, color: look.color, size: 11).frame(width: 18)
                                 Text(line).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
                             }
                             .merlinArrival(play: false)
@@ -743,7 +747,7 @@ private struct AgentChatView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { i, line in
                         HStack(spacing: 8) {
-                            DrawnTick(color: look.color, size: 10).frame(width: 16)
+                            AgentStepGlyph(line: line, color: look.color, size: 10).frame(width: 16)
                             Text(line).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1).textSelection(.enabled)
                         }
                         .merlinArrival(index: i)
@@ -928,12 +932,13 @@ private struct AgentEditSheet: View {
     let bot: AgentBot?
     /// The store of an agent being edited: its memory shows in the sheet. Nil for a new agent.
     var store: AgentBots? = nil
-    /// (name, role, model) → saved? (false: the name is empty or in use).
-    let save: (String, String, String) -> Bool
+    /// (name, role, model, rules text) → saved? (false: the name is empty or in use, or the rules are too long).
+    let save: (String, String, String, String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var role = ""
     @State private var model = "sonnet"
+    @State private var rules = ""
     @State private var problem = false
 
     var body: some View {
@@ -948,16 +953,19 @@ private struct AgentEditSheet: View {
             }
             Text("The role picks the agent's symbol: physics, email, essay, notes, research, code and more.")
                 .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+            AgentRulesField(text: $rules)
             if let bot, let store {
                 AgentMemorySection(store: store, bot: bot.id)
                 AgentTaughtSection(store: store, bot: bot.id)
             }
-            if problem { Text("That name is empty or another agent has it.").font(Font.geist(12)).foregroundStyle(Ink.error) }
+            if problem {
+                Text(AgentRules.problem(rules) ?? "That name is empty or another agent has it.").font(Font.geist(12)).foregroundStyle(Ink.error)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(bot == nil ? "Create" : "Save") {
-                    if save(name, role, model) { dismiss() } else { problem = true }
+                    if save(name, role, model, rules) { dismiss() } else { problem = true }
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -968,6 +976,7 @@ private struct AgentEditSheet: View {
             name = bot?.name ?? ""
             role = bot?.role ?? ""
             model = bot?.model ?? "sonnet"
+            rules = bot.flatMap { b in store?.rules(b.id) ?? b.rules }?.joined(separator: "\n") ?? ""
         }
     }
 }
@@ -1170,12 +1179,17 @@ extension AgentsWindow {
     /// `Merlin --agentsshot <png>`: the window drawn off screen with sample agents (for review pictures). Writes three
     /// pictures: <png> (an agent at work, with its chat), <png>-empty.png (a new agent) and <png>-dark.png.
     /// The Teach sheet and the Taught list, drawn side by side (a sheet can't show in an off-screen window).
-    private static func drawTeach(store: AgentBots, bot: AgentBot, dark: Bool = false, to out: URL) {
-        let size = NSSize(width: 860, height: 380)
+    private static func drawTeach(store: AgentBots, bot: AgentBot, dark: Bool = false, rules: Bool = false, to out: URL) {
+        let size = rules ? NSSize(width: 460, height: 700) : NSSize(width: 860, height: 380)
         let view = ThemedRoot {
             HStack(alignment: .top, spacing: 20) {
-                AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
-                AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
+                if rules {
+                    // Round 13, slice 4: the edit sheet with its Rules field.
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _ in true }
+                } else {
+                    AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
+                    AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
+                }
             }
             .padding(10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1218,7 +1232,7 @@ extension AgentsWindow {
             store.debugAppend(.user, "find two sources on price ceilings and put them in my economics note", to: m.id)
             var work = AgentPool.fixtures[0]
             work.botID = m.id
-            work.steps = ["Searching “price ceilings examples”", "Reading: econlib.org", "Reading: britannica.com"]
+            work.steps = ["Searching “price ceilings examples”", "Checked by your rules", "Reading: econlib.org", "Blocked by your rule: Don't read my mail", "Reading: britannica.com"]
             work.step = "Reading: britannica.com"
             work.cards = [AgentCard(kind: "link", title: "econlib.org", subtitle: "Web page", detail: "https://www.econlib.org/library/Enc/PriceControls.html",
                                     url: "https://www.econlib.org/library/Enc/PriceControls.html")]
@@ -1231,9 +1245,11 @@ extension AgentsWindow {
             r.lastResult = "Wrote 2 tasks in Physics"
             store.schedules.debugAdd(r)
             store.debugAppend(.user, "Check my inbox for homework and put each new task in my Physics note", routine: "Routine: weekdays at 17:30", to: m.id)
-            store.debugHold(AgentQuestion(title: "Send this email to ms.patel@school.org?",
-                                          detail: "Subject: Chapter 4 questions\n\nHello Ms Patel, I have done questions 1 to 6. Thank you.",
-                                          yes: "Send", no: "Don't send"), seconds: 222, to: m.id)
+            var held = AgentQuestion(title: "Send this email to ms.patel@school.org?",
+                                     detail: "Subject: Chapter 4 questions\n\nHello Ms Patel, I have done questions 1 to 6. Thank you.",
+                                     yes: "Send", no: "Don't send")
+            held.rule = AgentRules.ruleLine("Ask before any email to a teacher")
+            store.debugHold(held, seconds: 222, to: m.id)
             if let tutor { store.markUnread(tutor.id); store.markUnread(tutor.id) }
             // Round 13, slice 2: a question another agent asked (not Merlin's words), and its answer.
             if let helper {
@@ -1247,6 +1263,7 @@ extension AgentsWindow {
         if let tutor {
             _ = store.teach(name: "Weekly report", steps: "Open my Physics note\nList what is due this week\nPut the list at the top", bot: tutor.id)
             _ = store.teach(name: "Revision plan", steps: "Read my calendar for the week\nPlan 30 minutes of physics each free evening", bot: tutor.id)
+            _ = store.setRules("Never message anyone but my teacher\nAsk before any spend\nDon't read my mail", bot: tutor.id)
         }
         func draw(_ select: UUID?, dark: Bool, routines: Bool = false, to out: URL) {
             let view = ThemedRoot { AgentsView(store: store, pool: pool, selected: select, showRoutines: routines) }.frame(width: size.width, height: size.height)
@@ -1272,9 +1289,88 @@ extension AgentsWindow {
         if let tutor {
             drawTeach(store: store, bot: tutor, to: URL(fileURLWithPath: base + "-teach.png"))
             drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))
+            drawTeach(store: store, bot: tutor, rules: true, to: URL(fileURLWithPath: base + "-rules.png"))
+            drawTeach(store: store, bot: tutor, dark: true, rules: true, to: URL(fileURLWithPath: base + "-rules-dark.png"))
         }
         try? FileManager.default.removeItem(at: dir)
         d.removePersistentDomain(forName: "merlin.agents.shot")
         exit(0)
+    }
+}
+
+// MARK: Rules (round 13, slice 4)
+
+/// The edit sheet's "Rules" part: Merlin types plain-English rules, one a line (at most 10 lines, 1,000 characters).
+/// Only this field writes them; Merlin checks each risky step of the agent against them before it runs.
+private struct AgentRulesField: View {
+    @Binding var text: String
+
+    var body: some View {
+        let lines = AgentRules.lines(text)
+        let chars = lines.joined(separator: "\n").count
+        let over = AgentRules.problem(text) != nil
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Rules").font(Font.geist(12, .semibold)).foregroundStyle(Ink.onSurface)
+                Spacer()
+                Text("\(lines.count)/\(AgentRules.maxLines) · \(chars)/\(AgentRules.maxChars)")
+                    .font(Font.geist(11).monospacedDigit())
+                    .foregroundStyle(over ? Ink.error : Ink.onVariant)
+                    .contentTransition(.numericText())
+                    .animation(Motion.reduceMotion ? nil : .easeOut(duration: 0.15), value: chars)
+            }
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $text)
+                    .font(Font.geist(12.5))
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                if text.isEmpty {
+                    Text("One rule on each line, for example:\nNever message anyone but Mum\nAsk before any spend")
+                        .font(Font.geist(12.5)).foregroundStyle(Ink.onVariant.opacity(0.7))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(height: 78)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(over ? Ink.error.opacity(0.6) : Ink.outline.opacity(0.18), lineWidth: 1))
+            .animation(AgentMotion.hover, value: over)
+            Text("Before each send, web visit or private read, a quick check compares the step with these. Only you can change them.")
+                .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+        }
+    }
+}
+
+/// "Your rule: …" on a held card in the chat (the dialog panel shows the same line).
+struct AgentRuleTag: View {
+    let text: String
+
+    var body: some View {
+        Label { Text(text).font(Font.geist(11.5, .medium)) } icon: {
+            Image(systemName: "checklist").font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(Ink.onSurface)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Ink.high, in: Capsule())
+        .fixedSize(horizontal: false, vertical: true)
+        .merlinArrival()
+    }
+}
+
+/// The mark of a finished step line: a rule check gets its own small symbol, every other step the drawn tick.
+struct AgentStepGlyph: View {
+    let line: String
+    let color: Color
+    var size: CGFloat = 11
+
+    var body: some View {
+        if line.hasPrefix("Blocked by your rule") {
+            Image(systemName: "hand.raised.fill").font(.system(size: size - 1, weight: .semibold)).foregroundStyle(Color.orange)
+        } else if line == "Checked by your rules" {
+            Image(systemName: "checkmark.shield").font(.system(size: size - 1, weight: .semibold)).foregroundStyle(color)
+        } else {
+            DrawnTick(color: color, size: size)
+        }
     }
 }

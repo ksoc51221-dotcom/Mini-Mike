@@ -209,6 +209,10 @@ final class AgentPool: ObservableObject {
         /// Coordinator item A: the run starts private ONLY because of flagged messages in its chat, and their texts.
         var chatFlagOnly = false
         var chatFlagTexts: [String] = []
+        /// Round 13, slice 4: Merlin's rules for the agent (a copy) and the reviewer of risky steps. No rules: no
+        /// reviewer call at all.
+        var rules: [String] = []
+        var reviewer: AgentReviewer? = nil
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -329,6 +333,8 @@ final class AgentPool: ObservableObject {
         // The user's own words (not the role or the chat so far): the `remember` tool reads its cue only here. An
         // unattended run has none: nothing in it is "in your words".
         tools.userWords = origin.isUser ? (opts.userWords ?? task) : nil
+        tools.rules = AgentRules.validated(opts.rules) ?? []
+        tools.reviewer = tools.rules.isEmpty ? nil : opts.reviewer
     }
 
     /// What one more unattended job may use of the $1.50 share (nil: the share is used up).
@@ -352,7 +358,7 @@ final class AgentPool: ObservableObject {
         guard let job = jobs.first(where: { $0.id == caller && $0.state != .queued }), let opts = options[caller] else { return nil }
         let own = loops[caller]?.liveCostUSD ?? 0
         let cap = profile.budgetUSD.map { min($0, (reserves[caller] ?? 0) + (calleeSpent[caller] ?? 0)) } ?? 0
-        let money = cap - own - (calleeSpent[caller] ?? 0)
+        let money = cap - own - (calleeSpent[caller] ?? 0) - (jobTools[caller]?.reviewSpentUSD ?? 0)
         var limit = profile.timeLimit
         if let t = opts.timeCap { limit = min(limit, t) }
         let time = limit - (loops[caller]?.elapsed ?? 0)
@@ -481,7 +487,9 @@ final class AgentPool: ObservableObject {
             // A stopped or capped run reports no cost: count all of its cap, so the day's limit holds. A caller's
             // cap already lost what its asked agents spent (they count it themselves, once).
             let asked = self.calleeSpent.removeValue(forKey: id) ?? 0
-            let own = cost ?? max(0, budget - asked)
+            // Round 13, slice 4: the rule checks' cost is the run's own spend too (the CLI's cost doesn't hold it).
+            let reviewed = tools.reviewSpentUSD
+            let own = (cost ?? max(0, budget - asked - reviewed)) + reviewed
             self.spend.add(own, unattended: moneyUnattended)
             self.reserves[id] = nil
             self.unattendedReserves[id] = nil
@@ -505,7 +513,7 @@ final class AgentPool: ObservableObject {
             let readList = tools.taughtRead
             self.update(id) {
                 if !readList.isEmpty { $0.taughtRead = readList }
-                $0.costUSD = cost.map { $0 + asked }
+                $0.costUSD = cost.map { $0 + asked + reviewed }
                 $0.tokens = loop.lastTokens
             }
             switch outcome {

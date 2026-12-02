@@ -140,7 +140,17 @@ final class AgentTools {
     /// read, the first of them asks first (a web page could try to send the data away).
     static let personalTools: Set<String> = ["mail_read", "contacts_find", "calendar_list", "reminders_list", "files_find", "whatsapp_send",
                                              "read_agent_messages"]
-    private(set) var usedPersonal = false { didSet { if usedPersonal && !seeding { readInRun = true } } }
+    private(set) var usedPersonal = false {
+        didSet {
+            if usedPersonal && !seeding { readInRun = true; if !listing { privateReadInRun = true } }
+            if usedPersonal && seeding { seededPersonal = true }
+        }
+    }
+    /// Coordinator correction (slice 4): a private read of THIS run other than the routine list (`listing`), and
+    /// whether the run started private (a caller's, a quick run's or an event's marks, or the chat's flags).
+    private(set) var privateReadInRun = false
+    private var seededPersonal = false
+    private var listing = false
     private(set) var usedWeb = false { didSet { if usedWeb && !seeding { readInRun = true } } }
     /// Coordinator item A: true once THIS run read web pages or private data (a private tool, a web or Chrome read, an
     /// asked agent's marks, a private routine result); the marks a run starts with don't count.
@@ -182,6 +192,120 @@ final class AgentTools {
             return "“\(copied)…” is copied from a private message in the chat, not from the user's own words."
         }
         return nil
+    }
+
+    // MARK: Rules and the reviewer (round 13, slice 4)
+
+    /// Merlin's rules for this run's agent (a copy, set by the pool from the agent's sheet). Empty: no reviewer call at
+    /// all. No tool of this class reads or writes them.
+    var rules: [String] = []
+    /// The reviewer of risky steps. Nil while there are rules: each risky step asks.
+    var reviewer: AgentReviewer?
+    /// The yes of a rule's own dialog (a step whose code shows none). Tests set a fake.
+    var confirmRule: (AgentQuestion) -> Bool = { AgentDialog.ask($0) }
+    /// How many reviews this run made (at most `AgentRules.maxReviews`; after that each risky step asks).
+    private(set) var reviews = 0
+    private let reviewLock = NSLock()
+    private var reviewSpent = 0.0
+    /// What this run's reviews cost: it counts against the run's cap and the day's (the loop and the pool read it).
+    var reviewSpentUSD: Double { reviewLock.lock(); defer { reviewLock.unlock() }; return reviewSpent }
+
+    enum RuleCheck: Equatable { case pass, ask(String), block(String) }
+
+    /// Steps the rules don't check: a read of the agent's own routines or taught tasks.
+    static let ruleFree: Set<String> = ["list_schedules", "taught_task"]
+
+    /// A tool call the rules check: every tool this run offers, but the agent's own routine list and taught tasks
+    /// (a tool the run doesn't offer is refused anyway, so it costs no review).
+    private func ruleReviewed(_ name: String) -> Bool {
+        guard !rules.isEmpty, !Self.ruleFree.contains(name) else { return false }
+        return visibleList.contains { ($0["name"] as? String) == name }
+    }
+
+    /// A Chrome call the rules check: going to an address, a new tab, and clicks, typing and keys (not the reads,
+    /// a picture of the page, scrolling or waiting).
+    static func chromeReviewed(_ tool: String, _ input: [String: Any], acts: Bool) -> Bool {
+        if [chromePrefix + "navigate", chromePrefix + "tabs_create_mcp"].contains(tool) { return true }
+        guard acts, AgentChrome.actTools.contains(tool) else { return false }
+        if tool == AgentChrome.formInput { return true }
+        let a = (input["action"] as? String ?? "").lowercased()
+        return ["left_click", "double_click", "triple_click", "type", "key"].contains(a)
+    }
+
+    /// The step's own code shows a yes dialog (through `asking`) before it does anything: a rule's ask then rides on
+    /// that one dialog. Every other step gets the rule's own dialog first.
+    private func codeAsks(_ name: String, _ args: [String: Any]) -> Bool {
+        switch name {
+        case "message_send", "whatsapp_send", "run_script", "calendar_add", "reminders_add", "shortcut_run",
+             "schedule_task", "cancel_schedule", "app_quit": return true
+        case "mail_draft": return (args["send"] as? Bool) ?? ((args["send"] as? String) == "true")
+        case "remember": return privateOnlyFromChat
+        default: return Self.personalTools.contains(name) && usedWeb && !personalAfterWebOK
+        }
+    }
+
+    /// One check of a step against Merlin's rules (no rules: pass, no call). The reviewer's verdict only: its words
+    /// never reach Merlin or the agent; the lines name the rule from Merlin's own list.
+    func ruleCheck(_ tool: String, _ args: [String: Any]) -> RuleCheck {
+        guard !rules.isEmpty else { return .pass }
+        reviewLock.lock()
+        let over = reviews >= AgentRules.maxReviews
+        if !over { reviews += 1 }
+        reviewLock.unlock()
+        if over { return .ask(AgentRules.capLine) }
+        let r = AgentRules.review(rules: rules, tool: tool, args: args, reviewer: reviewer)
+        reviewLock.lock(); reviewSpent += r.costUSD; reviewLock.unlock()
+        switch r.verdict {
+        case .allow:
+            onMain { onStep?("Checked by your rules") }
+            return .pass
+        case .ask(let n):
+            return .ask(n.map { AgentRules.ruleLine(rules[$0 - 1]) } ?? AgentRules.uncheckedLine)
+        case .block(let n):
+            let rule = AgentEvents.inline(rules[n - 1])
+            onMain { onStep?("Blocked by your rule: \(rule)") }
+            return .block("Blocked by the user's rule “\(rule)”. Do not try another way; tell the user it was not done because of this rule.")
+        }
+    }
+
+    /// The rule's own dialog (attended: the panel; unattended: a held card, no at the end of the wait). Nil: yes.
+    private func ruleAsk(_ tool: String, _ args: [String: Any], _ note: String) -> AgentToolResult? {
+        var q = AgentQuestion(title: AgentRules.askTitle(tool, args), detail: AgentRules.askDetail(tool, args), yes: "Allow", no: "Don't allow")
+        q.rule = note
+        let r = confirmed({ confirmRule(q) }, no: "The user said no to this step (\(note)).") { AgentToolResult(text: "", isError: false) }
+        return r.isError ? r : nil
+    }
+
+    /// A web or Chrome gate under Merlin's rules: block denies; ask makes the gate's last point before it allows
+    /// (`ruleLast`) show the rule's dialog, unless a dialog of the gate already showed it.
+    private func ruledGate(_ tool: String, _ input: [String: Any], _ check: () -> (allow: Bool, reason: String)) -> (allow: Bool, reason: String) {
+        guard !rules.isEmpty, !cancelled else { return check() }
+        switch ruleCheck(tool, input) {
+        case .pass: return check()
+        case .block(let line): return (false, line)
+        case .ask(let note):
+            let (r, taken) = AgentRuleNote.pending(note) { check() }
+            // Fail closed: a path that allowed without passing `ruleLast` still asks now.
+            if r.allow && !taken, let no = ruleAsk(tool, input, note) { return (false, no.text) }
+            return r
+        }
+    }
+
+    /// A Chrome step as the rules see it: the call, plus the page's host and the element it acts on (page text: the
+    /// reviewer gets it as data like the rest).
+    private func chromeRuleInput(_ input: [String: Any]) -> [String: Any] {
+        var info = input
+        if let h = chromeCurrentHost { info["page_host"] = h }
+        let action = (input["action"] as? String ?? "").lowercased()
+        if let ref = input["ref"] as? String, let e = chromeRefs[ref] { info["element"] = ((e.role.map { $0 + " " } ?? "") + "“\(e.name)”") }
+        else if action == "type" || action == "key", let e = chromeFocus { info["element"] = ((e.role.map { $0 + " " } ?? "") + "“\(e.name)”") }
+        return info
+    }
+
+    /// The last point of a gate before it allows: the rule's dialog when a rule asks and no dialog showed it yet.
+    private func ruleLast(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String)? {
+        guard let note = AgentRuleNote.take() else { return nil }
+        return ruleAsk(tool, input, note).map { (false, $0.text) }
     }
 
     // MARK: Taught tasks (round 13, slice 3)
@@ -323,7 +447,8 @@ final class AgentTools {
     private func asking<T>(_ work: () -> T) -> T {
         inDialog = true
         defer { inDialog = false }
-        return AgentHold.holding(origin.isUnattended, handler: hold, work)
+        // Round 13, slice 4: the first dialog of a step that one of Merlin's rules asks about shows the rule.
+        return AgentRuleNote.showing(AgentRuleNote.take()) { AgentHold.holding(origin.isUnattended, handler: hold, work) }
     }
 
     /// Call it off the main thread (the tool server does); tests call it on the main thread. An unattended run's
@@ -341,6 +466,20 @@ final class AgentTools {
             capped = true
             return AgentToolResult(text: "Step limit reached (\(maxSteps) tools). Stop now and tell the user what was done.", isError: true)
         }
+        // Round 13, slice 4: Merlin's rules, checked before anything of the step runs (no mark, no dialog first).
+        guard ruleReviewed(name) else { return dispatch(name, args) }
+        switch ruleCheck(name, args) {
+        case .pass: return dispatch(name, args)
+        case .block(let line): return AgentToolResult(text: line, isError: true)
+        case .ask(let note):
+            // The step's own code asks first anyway: one dialog with both reasons. Else the rule's dialog now.
+            if codeAsks(name, args) { return AgentRuleNote.pending(note) { dispatch(name, args) }.0 }
+            if let no = ruleAsk(name, args, note) { return no }
+            return dispatch(name, args)
+        }
+    }
+
+    private func dispatch(_ name: String, _ args: [String: Any]) -> AgentToolResult {
         func str(_ k: String) -> String { (args[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
         // A run that may not read agents' chats gets "No tool called" below, with no mark and no question first.
         if Self.personalTools.contains(name), name != "read_agent_messages" || (readAgentChat != nil && mayAskAgents) {
@@ -368,13 +507,15 @@ final class AgentTools {
         }
 
         switch name {
-        case "app_quit" where origin.isUnattended:
+        case "app_quit" where origin.isUnattended || AgentRuleNote.hasPending:
             // The runner's own quit question is an alert: an unattended run asks in the chat first, then skips it.
+            // A rule's ask takes the same path: one dialog (with the rule) instead of the alert.
             let a = runner.resolved(Action(type: "app_quit", title: str("app")))
             guard a.key != nil else { return AgentToolResult(text: "I couldn't find \(str("app")).", isError: true) }
             let app = a.title ?? str("app")
             let q = AgentQuestion(title: "Quit \(app)?", detail: "Unsaved work in that app may ask you to save first.", yes: "Quit", no: "Don't quit")
-            return confirmed({ AgentDialog.ask(q) }, no: "The user said don't quit \(app).") {
+            let viaRule = AgentRuleNote.hasPending
+            return confirmed({ viaRule ? confirmRule(q) : AgentDialog.ask(q) }, no: "The user said don't quit \(app).") {
                 let out = onMain { () -> ActionRunner.Outcome in onStep?("Quitting \(app)"); return runner.run(a, confirmed: true) }
                 return AgentToolResult(text: out.line, isError: !out.ok)
             }
@@ -481,7 +622,7 @@ final class AgentTools {
             onStep?("Asking \(name)")
             let r = ask(name, task, marks)
             // The asked agent's marks come back: what it read counts as read in this run too.
-            if let m = r.marks { inheritMarks(m); if m.web || m.personal { readInRun = true } }
+            if let m = r.marks { inheritMarks(m); if m.web || m.personal { readInRun = true }; if m.personal { privateReadInRun = true } }
             guard !cancelled else { return AgentToolResult(text: "This request was stopped.", isError: true) }
             return AgentToolResult(text: r.text, isError: r.isError)
         case "read_agent_messages":
@@ -563,7 +704,7 @@ final class AgentTools {
     /// The gate for the CLI's own web tools (WebSearch, WebFetch), asked by a PreToolUse hook before each call. After a
     /// private-data read, each web call shows the user the full address or search first; a no blocks it.
     func webGate(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
-        AgentHold.unattended(origin.isUnattended) { webGateCheck(tool, input) }
+        AgentHold.unattended(origin.isUnattended) { ruledGate(tool, input) { webGateCheck(tool, input) } }
     }
 
     private func webGateCheck(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
@@ -576,6 +717,7 @@ final class AgentTools {
                               no: "The user said no to this web call.") { AgentToolResult(text: "", isError: false) }
             if r.isError { return (false, r.text) }
         }
+        if let no = ruleLast(tool, input) { return no }
         if tool == "WebFetch", !usedPersonal, let s = input["url"] as? String, let u = URL(string: s),
            ["http", "https"].contains(u.scheme?.lowercased() ?? ""), let host = u.host, !host.isEmpty {
             addCard(AgentCard(kind: "link", title: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host, subtitle: "Web page", detail: s, url: s))
@@ -650,7 +792,9 @@ final class AgentTools {
     /// tools pass; an address is http or https only; each read marks the run as private data and web text; after a
     /// private read, a host this run hasn't opened asks the user with the full address. Each call counts as a step.
     func chromeGate(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
-        AgentHold.unattended(origin.isUnattended) { chromeGateCheck(tool, input) }
+        AgentHold.unattended(origin.isUnattended) {
+            Self.chromeReviewed(tool, input, acts: chromeActs) ? ruledGate(tool, chromeRuleInput(input)) { chromeGateCheck(tool, input) } : chromeGateCheck(tool, input)
+        }
     }
 
     private func chromeGateCheck(_ tool: String, _ input: [String: Any]) -> (allow: Bool, reason: String) {
@@ -674,12 +818,14 @@ final class AgentTools {
         }
         let raw = (input["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if tool == Self.chromePrefix + "tabs_create_mcp" && raw.isEmpty {
+            if let no = ruleLast(tool, chromeRuleInput(input)) { return no }
             // A new blank tab: the old page's refs, focus, host and tab mean nothing for it.
             chromeForget(host: nil, tab: nil)
             onMain { onStep?("Opening a new tab in Chrome") }
             return (true, "")
         }
         if tool == Self.chromePrefix + "navigate" && ["back", "forward"].contains(raw.lowercased()) {
+            if let no = ruleLast(tool, chromeRuleInput(input)) { return no }
             // The page (and maybe the host) changes to one Merlin can't name: no clicks until a navigate to an address.
             chromeForget(host: nil, tab: nil)
             return (true, "")
@@ -695,6 +841,7 @@ final class AgentTools {
             if r.isError { return (false, r.text) }
             chromeReadHosts.insert(host) // the user's yes for this host holds for this run
         }
+        if let no = ruleLast(tool, chromeRuleInput(input)) { return no }
         chromeHosts.insert(host)
         // A tab made with an address gives Merlin no tab id: acting there needs a navigate with the tabId first.
         chromeForget(host: host, tab: tool == Self.chromePrefix + "navigate" ? AgentChrome.tabKey(input["tabId"]) : nil)
@@ -913,6 +1060,7 @@ final class AgentTools {
                 chromeReadHosts.insert(to.host)
             }
         }
+        if let no = ruleLast(tool, chromeRuleInput(input)) { return no }
         after()
         if let to = navigateTo {
             chromeHosts.insert(to.host)
@@ -1174,13 +1322,21 @@ final class AgentTools {
             }, access.store.schedules.contains { $0.lastResultIsPrivate })
         }
         // Item C: a last result of a run that read private data is private data here too.
-        if privateResult { usedPersonal = true; usedPersonalTool = true }
+        if privateResult { listing = true; usedPersonal = true; listing = false; usedPersonalTool = true }
         return AgentToolResult(text: lines.isEmpty ? "No routines." : "ROUTINES (data):\n" + lines.joined(separator: "\n"), isError: false)
+    }
+
+    /// Coordinator correction (slice 4): a user run whose own typed words ask to cancel a routine may still cancel
+    /// one after `list_schedules` showed a private last result, or in a chat with flagged messages (the usual yes
+    /// with the stored task and time). Any web read, any other private read, or private start marks still refuse.
+    var cancelAfterPrivateList: Bool {
+        guard origin.isUser, let words = userWords, AgentSchedule.hasCancelCue(words) else { return false }
+        return !usedWeb && !privateReadInRun && (!seededPersonal || chatFlagOnly)
     }
 
     private func cancelSchedule(_ id: String) -> AgentToolResult {
         guard origin.isUser, let access = schedules else { return AgentToolResult(text: "No tool called cancel_schedule.", isError: true) }
-        guard (!usedWeb && !usedPersonal) || privateOnlyFromChat else {
+        guard (!usedWeb && !usedPersonal) || privateOnlyFromChat || cancelAfterPrivateList else {
             return AgentToolResult(text: "Not cancelled: this task read web pages or private data. The user can cancel it in the Agents window.", isError: true)
         }
         // Like creation: only when Merlin's own words ask to cancel a routine, and only after a yes that shows it.

@@ -554,11 +554,12 @@ final class AgentLoop {
                 }
                 self?.liveLock.lock()
                 self?.liveEstimate = reader.estimateUSD
-                let extra = self?.extraSpent ?? 0
+                // Round 13, slice 4: what the rule checks of this run cost counts against its cap too.
+                let extra = (self?.extraSpent ?? 0) + tools.reviewSpentUSD
                 self?.liveLock.unlock()
                 // The agents this run asked spent part of its cap: their spend and its own together stop at the cap.
                 if extra > 0, let b = profile.budgetUSD, reader.estimateUSD + extra >= b, stoppedFor == nil {
-                    stoppedFor = "it reached the $\(String(format: "%.2f", b)) limit (with the agents it asked)"
+                    stoppedFor = "it reached the $\(String(format: "%.2f", b)) limit (with the agents it asked and its rule checks)"
                     tools.cancelled = true
                     Self.hardStop(p)
                 }

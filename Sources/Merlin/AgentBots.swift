@@ -18,6 +18,9 @@ struct AgentBot: Identifiable, Codable, Equatable {
     /// Round 13, slice 3: the tasks Merlin taught this agent in its sheet (only the sheet writes them). Optional: older
     /// files lack it; checked on load (`AgentTaughtRules.validated`).
     var taught: [AgentTaught]? = nil
+    /// Round 13, slice 4: Merlin's plain-English rules for this agent, one a line (only the sheet writes them; no tool
+    /// reads or writes them). Optional: older files lack it; checked on load (`AgentRules.validated`).
+    var rules: [String]? = nil
 
     static let defaultName = "Merlin"
     static let models = ["sonnet", "haiku"]
@@ -61,6 +64,8 @@ struct AgentApproval: Codable, Equatable {
     var no: String
     var deadline: Date
     var outcome: Outcome?
+    /// Round 13, slice 4: "Your rule: …" when one of Merlin's rules asked for this yes. Optional: older chats lack it.
+    var rule: String? = nil
 }
 
 final class AgentBots: ObservableObject {
@@ -131,6 +136,23 @@ final class AgentBots: ObservableObject {
 
     /// False for an empty name or one another agent has.
     @discardableResult
+    /// Merlin's rules for an agent (empty: none).
+    func rules(_ bot: UUID) -> [String] { bots.first { $0.id == bot }?.rules ?? [] }
+
+    /// Saves an agent's rules from its sheet (Merlin's typed text; nothing else calls it): nil when saved, else why
+    /// not (more than 10 lines or 1,000 characters).
+    func setRules(_ text: String, bot: UUID) -> String? {
+        if let why = AgentRules.problem(text) { return why }
+        guard let i = bots.firstIndex(where: { $0.id == bot }) else { return "That agent is gone." }
+        let lines = AgentRules.lines(text)
+        bots[i].rules = lines.isEmpty ? nil : lines
+        saveBots()
+        return nil
+    }
+
+    /// The reviewer of the rules (tests: a fake).
+    var reviewer: AgentReviewer = AgentHaikuReviewer()
+
     func update(_ id: UUID, name: String? = nil, role: String? = nil, model: String? = nil) -> Bool {
         guard let i = bots.firstIndex(where: { $0.id == id }) else { return false }
         if let name {
@@ -247,7 +269,7 @@ final class AgentBots: ObservableObject {
         let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: messages(id), facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
-                                 taught: taughtList, replay: replay)
+                                 taught: taughtList, replay: replay, rules: b.rules ?? [])
         let taskPrivate = (ask?.marks.personal ?? false) || (handoff?.marks.personal ?? false)
         append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
                             privateData: taskPrivate ? true : nil), to: id)
@@ -269,6 +291,9 @@ final class AgentBots: ObservableObject {
             opts.startMarks = handoff.marks
         }
         if let replay { opts.taughtStart = AgentTaughtRules.read(replay) }
+        // Round 13, slice 4: Merlin's rules (a copy) and the reviewer; no rules, no reviewer call.
+        opts.rules = b.rules ?? []
+        opts.reviewer = opts.rules.isEmpty ? nil : reviewer
         opts.taughtLookup = { [weak self] name in self.flatMap { AgentTaughtRules.find(name, in: $0.taught(id)) } }
         // Coordinator item A: the only private reason is flagged messages of the chat (no caller's or quick run's
         // marks): a user run may still keep a fact or set up a routine from Merlin's typed words, after a yes.
@@ -349,7 +374,8 @@ final class AgentBots: ObservableObject {
             self.liveHolds.insert(id)
             self.append(AgentMessage(id: id, role: .agent, text: q.title, date: Date(), jobID: job,
                                      approval: AgentApproval(title: q.title, detail: q.detail, warning: q.warning, details: q.details,
-                                                             yes: q.yes, no: q.no, deadline: waiter.deadline)), to: bot)
+                                                             yes: q.yes, no: q.no, deadline: waiter.deadline,
+                                                             rule: q.rule ?? AgentRuleNote.current)), to: bot)
             self.markUnread(bot)
             // Besides the badge: one macOS notification (nobody may be looking at the Agents window).
             Self.notifyHeld(self.bots.first { $0.id == bot }?.name ?? AgentBot.defaultName)
@@ -420,8 +446,10 @@ final class AgentBots: ObservableObject {
     }
 
     static func prompt(task: String, bot: AgentBot, chat: [AgentMessage], facts: [AgentFact] = [], data: String? = nil,
-                       unattended: String? = nil, others: [AgentBot] = [], taught: [AgentTaught] = [], replay: AgentTaught? = nil) -> String {
+                       unattended: String? = nil, others: [AgentBot] = [], taught: [AgentTaught] = [], replay: AgentTaught? = nil,
+                       rules: [String] = []) -> String {
         var p = "You are the agent “\(bot.name)”" + (bot.role.isEmpty ? "." : ", \(bot.role).")
+        if !rules.isEmpty { p += "\n" + AgentRules.promptPart(rules) }
         let kept = AgentMemory.promptPart(facts)
         if !kept.isEmpty { p += "\n" + kept }
         let recent = promptChat(chat)
@@ -524,7 +552,7 @@ final class AgentBots: ObservableObject {
         holds[id] = w
         liveHolds.insert(id)
         append(AgentMessage(id: id, role: .agent, text: q.title, date: Date(),
-                            approval: AgentApproval(title: q.title, detail: q.detail, warning: q.warning, yes: q.yes, no: q.no, deadline: w.deadline)), to: bot)
+                            approval: AgentApproval(title: q.title, detail: q.detail, warning: q.warning, yes: q.yes, no: q.no, deadline: w.deadline, rule: q.rule)), to: bot)
         markUnread(bot)
     }
 
@@ -559,7 +587,7 @@ final class AgentBots: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: botsFile), let saved = try? JSONDecoder().decode([AgentBot].self, from: data) else { return }
         // A hand-edited file: every taught task is checked again (bad ones dropped, at most 20 an agent).
-        bots = saved.map { b in var c = b; c.taught = AgentTaughtRules.validated(b.taught); return c }
+        bots = saved.map { b in var c = b; c.taught = AgentTaughtRules.validated(b.taught); c.rules = AgentRules.validated(b.rules); return c }
         for b in saved {
             if let d = try? Data(contentsOf: chatFile(b.id)), let list = try? JSONDecoder().decode([AgentMessage].self, from: d) {
                 chats[b.id] = list
