@@ -8,7 +8,7 @@ class FloatingPanel: NSPanel {
                    styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = .statusBar
+        level = MerlinUITest.isOn() ? .normal : .statusBar // a UI-test copy: a normal window the computer-use tools list
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear

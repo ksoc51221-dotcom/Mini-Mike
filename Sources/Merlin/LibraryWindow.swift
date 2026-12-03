@@ -145,7 +145,7 @@ final class LibraryWindow {
         w.delegate = w // keeps your resizing at or above `floor`
         w.isReleasedWhenClosed = false
         w.isFloatingPanel = true
-        w.level = .floating
+        w.level = MerlinUITest.isOn() ? .normal : .floating // a UI-test copy: a normal window the computer-use tools list
         w.hidesOnDeactivate = false
         w.becomesKeyOnlyIfNeeded = false
         // Opens on the Space you're on (also over a full-screen app), and never switches you away.

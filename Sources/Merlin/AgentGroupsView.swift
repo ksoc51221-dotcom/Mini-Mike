@@ -377,6 +377,7 @@ struct AgentGroupChatView: View {
                 .overlay { Burst(trigger: sendBursts, color: Ink.accent) }
                 .disabled(empty)
                 .help("Send (Return)")
+                .accessibilityLabel("Send")
             }
             .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
             .background(Ink.container, in: RoundedRectangle(cornerRadius: 18, style: .continuous))

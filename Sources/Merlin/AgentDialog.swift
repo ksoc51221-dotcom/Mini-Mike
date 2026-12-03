@@ -167,7 +167,7 @@ final class AgentDialogController: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
-        panel.level = AgentDialog.level // after isFloatingPanel, which sets the floating level
+        panel.level = MerlinUITest.isOn() ? .normal : AgentDialog.level // after isFloatingPanel, which sets the floating level
         panel.becomesKeyOnlyIfNeeded = false
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.finish(false) }

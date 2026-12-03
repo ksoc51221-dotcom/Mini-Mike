@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentBots.shared = AgentBots(pool: agents)
         if let bots = AgentBots.shared { AgentScheduler.startLive(bots: bots) } // routines: a 30 s clock (normal launch only)
         DockAgents.openWindow = { AgentsWindow.open() } // the dock's Agents orb and its moons open the Agents window
+        if MerlinUITest.isOn() { DispatchQueue.main.async { AgentsWindow.open() } } // a UI-test copy opens it once at launch
         LibraryAssistant.actionHook = commands.actions
         // A request typed in a blank chat goes to the same agent loop; its lines show where the chat was.
         AgentLoop.typedHook = { [weak self] text, spot in
@@ -448,7 +449,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = edit
+        if MerlinUITest.isOn() { main.addItem(testMenuItem()) }
         NSApp.mainMenu = main
+    }
+
+    /// A UI-test copy only (`MERLIN_UI_TEST=1`): a "Test" menu that opens each window through its existing entry point,
+    /// since that copy has no global hotkeys and its dock panels are not in the accessibility window list.
+    private func testMenuItem() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "Test")
+        for (title, action) in MerlinUITest.menuTitles.map({ ($0, #selector(testMenuAction(_:))) }) {
+            let i = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            i.target = self
+        }
+        item.submenu = menu
+        return item
+    }
+
+    @objc private func testMenuAction(_ sender: NSMenuItem) {
+        switch sender.title {
+        case "Open Agents": AgentsWindow.open()
+        case "New Note": MainActor.assumeIsolated { NoteWindow.openNew() }
+        case "Open Library": LibraryWindow.shared.show()
+        case "Open Ask": chatShortcut()
+        case "Open Settings": LibraryWindow.shared.showSettings()
+        default: break
+        }
     }
 }
 

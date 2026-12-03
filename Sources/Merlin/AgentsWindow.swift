@@ -248,6 +248,7 @@ struct AgentsView: View {
                 .buttonStyle(PressStyle())
                 .foregroundStyle(Ink.onSurface)
                 .help("New agent")
+                .accessibilityLabel("New agent")
                 .disabled(store.bots.count >= AgentBots.maxBots)
             }
             .padding(.horizontal, 14)
@@ -672,6 +673,7 @@ struct AgentChatView: View {
                     }
                     .buttonStyle(PressStyle())
                     .help("Fill in “do \(name)”")
+                    .accessibilityLabel("Fill in “do \(name)”")
                 }
             }
             .frame(maxWidth: 540)
@@ -725,6 +727,7 @@ struct AgentChatView: View {
                 .buttonStyle(PressStyle())
                 .foregroundStyle(Ink.onSurface)
                 .help("Stop this task")
+                .accessibilityLabel("Stop this task")
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
             .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -758,6 +761,7 @@ struct AgentChatView: View {
             .overlay { Burst(trigger: sendBursts, color: Ink.accent) }
             .disabled(!canSend)
             .help("Send (Return)")
+            .accessibilityLabel("Send")
         }
         .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
         .background(Ink.container, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -840,6 +844,7 @@ struct AgentChatView: View {
             }
             .buttonStyle(PressStyle())
             .help(open ? "Hide the steps" : "Show the steps")
+            .accessibilityLabel(open ? "Hide the steps" : "Show the steps")
             if open {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { i, line in
@@ -910,6 +915,7 @@ private struct RoutinesPanel: View {
                         .background(Ink.high, in: Circle())
                 }
                 .buttonStyle(PressStyle()).foregroundStyle(Ink.onVariant).help("Close")
+                .accessibilityLabel("Close")
             }
             if list.isEmpty {
                 Text("None yet. Ask \(bot.name) to do a task every day at a time, or when an email arrives. It asks you first.")
@@ -1100,6 +1106,7 @@ struct AgentCardView: View {
             Button(action: open) { face }
                 .buttonStyle(LiftTiltButtonStyle(cornerRadius: 12))
                 .help(card.kind == "note" ? "Open the note" : "Open")
+                .accessibilityLabel(card.kind == "note" ? "Open the note" : "Open")
         } else {
             face
         }
@@ -1292,7 +1299,7 @@ struct AgentTeachSheet: View {
             Text(task == nil ? "Teach a task" : "Edit \(task?.name ?? "")").font(Font.geist(15, .semibold))
             TextField("Name (for example: Weekly report)", text: $name).textFieldStyle(.roundedBorder)
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $steps)
+                TextEditor(text: $steps).accessibilityLabel("Steps")
                     .font(Font.geist(12.5))
                     .scrollContentBackground(.hidden)
                     .padding(4)
@@ -1582,7 +1589,7 @@ private struct AgentRulesField: View {
                     .animation(Motion.reduceMotion ? nil : .easeOut(duration: 0.15), value: chars)
             }
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $text)
+                TextEditor(text: $text).accessibilityLabel("Rules")
                     .font(Font.geist(12.5))
                     .scrollContentBackground(.hidden)
                     .padding(4)
