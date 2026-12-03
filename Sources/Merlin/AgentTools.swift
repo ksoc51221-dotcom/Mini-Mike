@@ -1524,6 +1524,16 @@ final class AgentTools {
 
     // MARK: Live
 
+    /// A test copy (`CFFIXED_USER_HOME` set) runs an agent's script with HOME = the scratch home, so `~` and `$HOME`
+    /// never reach the real one. nil (the inherited environment, no change) otherwise.
+    static func scriptEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment,
+                                  home: String = NSHomeDirectory()) -> [String: String]? {
+        guard env["CFFIXED_USER_HOME"] != nil else { return nil }
+        var e = env
+        e["HOME"] = home
+        return e
+    }
+
     static func liveRunScript(_ language: String, _ source: String) -> AgentToolResult {
         let p = Process()
         if language == "shell" {
@@ -1534,6 +1544,7 @@ final class AgentTools {
             p.arguments = ["-e", source]
         }
         p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        if let env = scriptEnvironment() { p.environment = env }
         p.standardInput = FileHandle.nullDevice
         let out = Pipe()
         p.standardOutput = out

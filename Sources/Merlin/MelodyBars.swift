@@ -146,7 +146,7 @@ final class MelodyBarsMotion {
             spectrum = [Double](repeating: 0, count: SpectrumMeter.bands)
             let top = Double(SpectrumMeter.bands - 1)
             for (pitch, height) in [(sample.leadPitch, 1.0), (sample.leadPitch * 0.6, 0.75), (sample.leadPitch * 0.25, 0.55)] {
-                let b = Int((pitch * top).rounded())
+                let b = Int((BeatMath.clamp01(pitch) * top).rounded())  // a pitch outside 0...1 or NaN would trap
                 spectrum[b] = max(spectrum[b], Self.gate + (1 - Self.gate) * height * BeatMath.clamp01(sample.lead))
             }
         }

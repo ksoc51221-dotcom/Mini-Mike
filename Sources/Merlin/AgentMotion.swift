@@ -121,9 +121,20 @@ struct WordReveal: View {
     private func revealed(at now: Date) -> AttributedString {
         let ends = wordEnds
         guard let start, !ends.isEmpty else { return hidden(from: 0) }
-        let per = duration / Double(ends.count)
-        let shown = min(ends.count, Int(now.timeIntervalSince(start) / per) + 1)
+        let shown = Self.shownCount(elapsed: now.timeIntervalSince(start), wordCount: ends.count, duration: duration)
         return shown >= ends.count ? text : hidden(from: ends[shown - 1])
+    }
+
+    /// How many words show after `elapsed` seconds: always in 1...wordCount (0 only when there are no words). The
+    /// first timeline date can be older than `start` (set in onAppear), so a negative time shows the first word;
+    /// NaN shows the first word, +infinity all of them. Inside the reveal it is the same count as before.
+    static func shownCount(elapsed: Double, wordCount: Int, duration: Double) -> Int {
+        guard wordCount >= 1 else { return 0 }
+        let x = elapsed / (duration / Double(wordCount))
+        guard x.isFinite else { return x > 0 ? wordCount : 1 }
+        if x <= 0 { return 1 }
+        if x >= Double(wordCount) { return wordCount }
+        return min(wordCount, max(1, Int(x) + 1))
     }
 
     private func hidden(from offset: Int) -> AttributedString {

@@ -545,6 +545,7 @@ extension FeatureTests {
         check("agent stream: tokens once per message, and the last line", reader.tokens == 3185 && reader.result == "Set a reminder for 30 minutes." && reader.costUSD == 0.004)
         check("agent: the caps are 8 tool calls, 50k tokens and 120 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 120)
         agentDialogChecks(check)
+        wordRevealChecks(check)
         chromeKeyChecks(check)
         whatsAppChecks(check, runner: runner, mail: fakeMail, messages: fakeMsg, mac: fakeMac)
         agentCardChecks(check, runner: runner, mac: fakeMac)
@@ -1195,6 +1196,29 @@ extension FeatureTests {
 
     /// The agents' dialog (2026-11-27, the dialog that locked Merlin's screen): above the dock, never modal, Return and
     /// Esc say no, no by itself at the time limit, and the main queue keeps running while it waits. Off-screen only.
+    /// Repair 5: the crash in WordReveal.revealed(at:) (a negative elapsed time made the index 0 or less).
+    static func wordRevealChecks(_ check: (String, Bool) -> Void) {
+        let f = WordReveal.shownCount
+        let n = 300, d = WordReveal.maxDuration
+        let old = { (e: Double) -> Int in min(n, Int(e / (d / Double(n))) + 1) }
+        check("repair5 reveal: the old formula gives an index under 1 for -0.05 s with 300 words (the crash)", old(-0.05) < 1)
+        check("repair5 reveal: -0.05 s with 300 words shows the first word", f(-0.05, n, d) == 1)
+        check("repair5 reveal: -1000 s shows the first word", f(-1000, n, d) == 1)
+        check("repair5 reveal: 0 s shows the first word", f(0, n, d) == 1)
+        check("repair5 reveal: half the time shows about half the words", (150...151).contains(f(0.6, n, d)))
+        check("repair5 reveal: past the end shows all words", f(5, n, d) == n && f(1e300, n, d) == n)
+        check("repair5 reveal: NaN shows the first word, +inf all, -inf the first", f(.nan, n, d) == 1 && f(.infinity, n, d) == n && f(-.infinity, n, d) == 1)
+        check("repair5 reveal: a zero or NaN duration stays in range", (1...n).contains(f(0.1, n, 0)) && (1...n).contains(f(0, n, 0)) && (1...n).contains(f(0.1, n, .nan)))
+        check("repair5 reveal: 1 word is always 1", [-1, 0, 0.02, 9, .nan].allSatisfy { f($0, 1, 0.04) == 1 })
+        check("repair5 reveal: no words gives 0", f(0.5, 0, 0.04) == 0)
+        let bars = MelodyBarsMotion()
+        for p in [-0.5, 1.7, Double.nan, Double.infinity] {
+            bars.pin(BeatSample(level: 0.8, bass: 0.5, kick: 0, lead: 1, leadPitch: p, leadNote: 3), half: false)
+        }
+        check("repair5 bars: a pinned lead pitch outside 0...1 or NaN does not trap", true)
+        check("repair5 reveal: inside the reveal the count matches the old formula", stride(from: 0.0, to: 1.2, by: 0.013).allSatisfy { f($0, n, d) == old($0) })
+    }
+
     static func agentDialogChecks(_ check: (String, Bool) -> Void) {
         _ = NSApplication.shared
         AgentDialog.hidden = true
@@ -2172,7 +2196,12 @@ extension FeatureTests {
         bots.schedules.cancel(bots.schedules.schedules[0].id)
         let r1 = AgentSchedule(botID: merlin.id, task: "check my inbox for homework", when: .daily(hour: 18, minute: 0), created: Date())
         _ = bots.schedules.add(r1)
+        // The pool's own sleep check reads its clock: pin it to an evening, so the test passes at any real hour.
+        let realNow = pool.now
+        let evening = pool.calendar.date(bySettingHour: 20, minute: 0, second: 0, of: Date()) ?? Date()
+        pool.now = { evening }
         let ran = bots.runRoutine(r1, data: "FROM: x", catchUp: true)
+        pool.now = realNow
         let userLine = bots.messages(merlin.id).last { $0.role == .user }
         check("routines: a run's chat line is the task exactly (no event data), marked as a routine; the job is unattended",
               ran.started && userLine?.text == "check my inbox for homework" && userLine?.routine == "Routine: every day at 18:00 (a missed run)"

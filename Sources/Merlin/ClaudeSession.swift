@@ -303,7 +303,7 @@ final class ClaudeSession: AnswerSession {
     // MARK: - Environment
 
     static let claudePath: String? = {
-        let home = NSHomeDirectory()
+        let home = realHome()
         let candidates = [
             "\(home)/.local/bin/claude",
             "/opt/homebrew/bin/claude",
@@ -331,10 +331,20 @@ final class ClaudeSession: AnswerSession {
     /// behind (CLAUDE*, AI_AGENT, BAGGAGE, COMPACT_PLUS*). Those made the CLI act as the Claude desktop app, which sends
     /// an extra ~13k-token status query after every answer, and passed on things like CLAUDE_EFFORT. So every chat runs
     /// as it would from a Finder-launched Merlin. ANTHROPIC_*, PATH, HOME and locale are kept.
+    /// The UI-test switches (`CFFIXED_USER_HOME`, `MERLIN_UI_TEST`) are dropped too, so a test copy's `claude` uses
+    /// the real HOME (the sign-in) and behaves as in the real app.
     static func childEnvironment(_ inherited: [String: String]) -> [String: String] {
         inherited.filter { key, _ in
-            !(key.hasPrefix("CLAUDE") || key == "AI_AGENT" || key == "BAGGAGE" || key.hasPrefix("COMPACT_PLUS"))
+            !(key.hasPrefix("CLAUDE") || key == "AI_AGENT" || key == "BAGGAGE" || key.hasPrefix("COMPACT_PLUS")
+              || key == "CFFIXED_USER_HOME" || key == MerlinUITest.key)
         }
+    }
+
+    /// The user's real home for finding `claude`: `NSHomeDirectory()`, except in a test copy started with
+    /// `CFFIXED_USER_HOME` (which moves `NSHomeDirectory()` to a scratch folder), where it is the `HOME` variable.
+    static func realHome(_ env: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if env["CFFIXED_USER_HOME"] != nil, let h = env["HOME"], !h.isEmpty { return h }
+        return NSHomeDirectory()
     }
 
     /// A `claude` process set up the way every call here wants it: an empty working folder, a clean environment
@@ -346,7 +356,7 @@ final class ClaudeSession: AnswerSession {
         p.arguments = arguments
         p.currentDirectoryURL = workingDirectory
         var env = childEnvironment(ProcessInfo.processInfo.environment)
-        let home = NSHomeDirectory()
+        let home = realHome()
         env["PATH"] = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
         if longLived { BiliProxy.apply(to: &env) }
         p.environment = env
@@ -371,4 +381,12 @@ extension Process {
         standardError = pipes.stderr
         return pipes
     }
+}
+
+/// A test copy that the computer-use tools can drive: started with `MERLIN_UI_TEST=1`, it is a regular app (a Dock
+/// icon and a menu bar) and registers no global hotkeys or selection watcher, so it never acts on keys meant for the
+/// real Merlin. Off (and no change at all) when the variable is not set.
+enum MerlinUITest {
+    static let key = "MERLIN_UI_TEST"
+    static func isOn(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool { env[key] == "1" }
 }

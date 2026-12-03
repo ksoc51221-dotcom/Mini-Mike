@@ -128,6 +128,18 @@ enum FeatureTests {
         check("spawn: CLAUDE*, AI_AGENT, BAGGAGE and COMPACT_PLUS* are dropped; ANTHROPIC_*, PATH, HOME, locale stay",
               Set(kept.keys) == ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "PATH", "HOME", "LANG", "LC_ALL", "MY_CLAUDE_NOTE"]
               && kept["PATH"] == "/usr/bin:/bin" && kept["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1")
+        let testCopy = ClaudeSession.childEnvironment(["HOME": "/Users/test", "CFFIXED_USER_HOME": "/tmp/fake", "MERLIN_UI_TEST": "1", "PATH": "/usr/bin"])
+        check("spawn: a UI-test copy's claude gets the real HOME and neither CFFIXED_USER_HOME nor MERLIN_UI_TEST",
+              testCopy == ["HOME": "/Users/test", "PATH": "/usr/bin"])
+        check("spawn: realHome is HOME only when CFFIXED_USER_HOME is set, else NSHomeDirectory()",
+              ClaudeSession.realHome(["HOME": "/Users/test", "CFFIXED_USER_HOME": "/tmp/fake"]) == "/Users/test"
+              && ClaudeSession.realHome(["HOME": "/Users/other"]) == NSHomeDirectory()
+              && ClaudeSession.realHome(["CFFIXED_USER_HOME": "/tmp/fake"]) == NSHomeDirectory())
+        check("uitest: an agent script in a test copy gets the scratch HOME; no change without CFFIXED_USER_HOME",
+              AgentTools.scriptEnvironment(["HOME": "/Users/test", "CFFIXED_USER_HOME": "/tmp/fake"], home: "/tmp/fake")?["HOME"] == "/tmp/fake"
+              && AgentTools.scriptEnvironment(["HOME": "/Users/test"], home: "/tmp/fake") == nil)
+        check("uitest: the switch is on only for MERLIN_UI_TEST=1",
+              MerlinUITest.isOn(["MERLIN_UI_TEST": "1"]) && !MerlinUITest.isOn([:]) && !MerlinUITest.isOn(["MERLIN_UI_TEST": "0"]))
         let spawned = ClaudeSession.cliProcess("/usr/bin/true", arguments: []).environment ?? [:]
         check("spawn: a real cliProcess carries none of this process's CLAUDE* variables",
               !spawned.keys.contains { $0.hasPrefix("CLAUDE") || $0 == "AI_AGENT" || $0 == "BAGGAGE" } && spawned["PATH"] != nil)

@@ -143,7 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.dock.open(selection, iconFrame: iconFrame)
         }
 
-        if AXIsProcessTrusted() {
+        if MerlinUITest.isOn() {
+            // A UI-test copy: no global hotkeys, no selection watcher (they would fire beside the real Merlin).
+        } else if AXIsProcessTrusted() {
             watcher.start()
             hotkeys.start()
         } else {
@@ -600,5 +602,5 @@ if let i = arguments.firstIndex(of: "--demo") {
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(MerlinUITest.isOn() ? .regular : .accessory)
 app.run()

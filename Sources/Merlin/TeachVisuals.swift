@@ -321,7 +321,7 @@ enum TeachVisuals {
     // MARK: - Finding Manim and LaTeX
 
     /// The same install folders `ClaudeSession` searches for `claude`.
-    static func searchFolders(home: String = NSHomeDirectory()) -> [String] {
+    static func searchFolders(home: String = ClaudeSession.realHome()) -> [String] {
         ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
     }
 
@@ -467,7 +467,7 @@ enum TeachVisuals {
     }
 
     /// The fixed command line: sandbox-exec, then manim with low quality, no cache, media inside the job folder.
-    static func renderArguments(_ r: RenderRequest, jobPath: String, home: String = realPath(URL(fileURLWithPath: NSHomeDirectory()))) -> [String] {
+    static func renderArguments(_ r: RenderRequest, jobPath: String, home: String = realPath(URL(fileURLWithPath: ClaudeSession.realHome()))) -> [String] {
         ["-p", sandboxProfile, "-D", "JOB=\(jobPath)", "-D", "HOME=\(home)", r.manim,
          "-ql", "--disable_caching", "--media_dir", "\(jobPath)/media", "-o", "\(r.number).mp4", "\(r.number).py", "TeachScene"]
     }
