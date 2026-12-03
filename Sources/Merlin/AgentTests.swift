@@ -546,6 +546,9 @@ extension FeatureTests {
         check("agent: the caps are 8 tool calls, 50k tokens and 120 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 120)
         agentDialogChecks(check)
         wordRevealChecks(check)
+        let settle = AgentsWindow.chatSettleCheck()
+        check("repair6 chat: after a send under a long answer, the run loop comes back (longest turn \(settle.worstMs) ms)",
+              settle.settled && settle.worstMs < 1000)
         chromeKeyChecks(check)
         whatsAppChecks(check, runner: runner, mail: fakeMail, messages: fakeMsg, mac: fakeMac)
         agentCardChecks(check, runner: runner, mac: fakeMac)

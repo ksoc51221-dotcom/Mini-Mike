@@ -47,7 +47,9 @@ enum AgentsWindow {
     }
 
     static func close() { panel?.orderOut(nil) }
-    static var isOpen: Bool { panel?.isVisible ?? false }
+    static var isOpen: Bool { debugOpen || (panel?.isVisible ?? false) }
+    /// Tests only: draw the chat as if the window were open (the one-time effects play).
+    static var debugOpen = false
 }
 
 extension Notification.Name {
@@ -442,7 +444,10 @@ struct AgentChatView: View {
             header(job)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    // Repair 6: a VStack, not a LazyVStack. Under a long answer the LazyVStack's prefetch queued a new layout
+                    // transaction after each one (LazyLayoutViewCache.signalPrefetch), so the main thread never got free and
+                    // the next run never started. A chat holds at most 200 messages (AgentBots.maxMessages).
+                    VStack(alignment: .leading, spacing: 12) {
                         if messages.isEmpty && job == nil { empty }
                         ForEach(messages) { m in
                             let play = AgentsWindow.isOpen && !ledger.played(m.id)
@@ -1427,6 +1432,74 @@ extension AgentsWindow {
             try? rep.representation(using: .png, properties: [:])?.write(to: out)
         }
         print("AGENTSSHOT \(out.path)")
+    }
+
+    /// Repair 6 (a hang found in the first live test): the chat, off screen at the window's size, with a 300-word answer
+    /// taller than the window, then a new message and a working job, as after a send. The main run loop must come back:
+    /// (settled, the longest single turn of the run loop in ms). A watchdog thread ends the process if it never does.
+    static func chatSettleCheck(seconds: TimeInterval = 3) -> (settled: Bool, worstMs: Int) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("merlin-agents-settle-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let d = UserDefaults(suiteName: "merlin.agents.settle")!
+        d.removePersistentDomain(forName: "merlin.agents.settle")
+        let pool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        let store = AgentBots(pool: pool, folder: dir)
+        guard let m = store.defaultBot else { return (false, -1) }
+        let wasStill = Motion.still, wasOpen = debugOpen
+        Motion.still = false
+        debugOpen = true
+        defer { Motion.still = wasStill; debugOpen = wasOpen }
+        let words = (1...300).map { i in i % 37 == 0 ? "**sky**" : (i % 11 == 0 ? "scattering," : "light") }.joined(separator: " ")
+        let host = NSHostingView(rootView: ThemedRoot { AgentsView(store: store, pool: pool, selected: m.id) }.frame(width: size.width, height: size.height))
+        host.frame = NSRect(origin: .zero, size: size)
+        // A real window with a display cycle, but invisible and far off screen (borderless: never moved onto a screen).
+        let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: size.width, height: size.height),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            if done.wait(timeout: .now() + seconds * 6 + 10) == .timedOut {
+                print("FAIL agents chat: the main run loop never came back (a layout loop)")
+                exit(3)
+            }
+        }
+        var worst = 0.0
+        func pump(_ total: TimeInterval) {
+            let end = Date().addingTimeInterval(total)
+            while Date() < end {
+                let t0 = Date()
+                RunLoop.main.run(until: t0.addingTimeInterval(0.02))
+                worst = max(worst, Date().timeIntervalSince(t0) - 0.02)
+            }
+        }
+        func working(_ step: String) {
+            var work = AgentPool.fixtures[0]
+            work.botID = m.id
+            work.step = step
+            work.steps = []
+            pool.debugShow([work])
+        }
+        host.layoutSubtreeIfNeeded()
+        pump(0.5)
+        // 1. The first task: Merlin's message and a working job; then the long answer arrives (it plays its reveal).
+        store.debugAppend(.user, "Explain in about 300 words why the sky is blue. Use no tools.", to: m.id)
+        working("Thinking")
+        pump(seconds / 2)
+        pool.debugShow([])
+        store.debugAppend(.agent, words + "\n\n" + words.prefix(400), cost: 0.08, to: m.id)
+        pump(seconds)
+        // 2. The send under the long answer: Merlin's message, then a job that is starting.
+        store.debugAppend(.user, "remember my locker is 4829", to: m.id)
+        working("Starting")
+        worst = 0
+        pump(seconds)
+        done.signal()
+        return (true, Int(worst * 1000))
     }
 
     static func renderShot(to url: URL) -> Never {

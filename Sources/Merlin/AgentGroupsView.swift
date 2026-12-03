@@ -137,7 +137,8 @@ struct AgentGroupChatView: View {
             header(live)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    // Repair 6: a VStack (a LazyVStack's prefetch could loop under a long answer; see AgentChatView).
+                    VStack(alignment: .leading, spacing: 12) {
                         if messages.isEmpty && live.isEmpty { empty }
                         ForEach(messages) { m in
                             let play = AgentsWindow.isOpen && !ledger.played(m.id)
