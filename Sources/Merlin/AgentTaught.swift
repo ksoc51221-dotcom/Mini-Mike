@@ -63,7 +63,9 @@ enum AgentTaughtRules {
 
     /// Why a task can't be kept (nil: it can). `others`: the agent's other taught tasks (the name must be new among them).
     /// `strictName` false on load: a task saved before the name rule is kept (it only can't start a replay).
-    static func problem(name: String, steps: [String], others: [AgentTaught], strictName: Bool = true) -> String? {
+    /// Repair 4, finding 1: `unchanged` are the lines of the task as it was (an edit): only the other lines get the
+    /// secret check, so one old line can't block every edit.
+    static func problem(name: String, steps: [String], others: [AgentTaught], strictName: Bool = true, unchanged: [String] = []) -> String? {
         let n = cleanName(name)
         if n.isEmpty || n.count > maxName { return "The name must be 1 to \(maxName) characters." }
         if strictName, let why = nameProblem(n) { return why }
@@ -72,7 +74,8 @@ enum AgentTaughtRules {
         if steps.contains(where: { $0.count > maxStep }) { return "Each step can have at most \(maxStep) characters." }
         if steps.reduce(0, { $0 + $1.count }) > maxTotal { return "All the steps together can have at most \(maxTotal) characters." }
         // Pre-install review 2: the stricter secret rule for new text; a task loaded from a file keeps the old one.
-        if AgentMemory.holdsSecret(n, strict: strictName) || steps.contains(where: { AgentMemory.holdsSecret($0, strict: strictName) }) {
+        let changed = ([n] + steps).filter { !unchanged.contains($0) }
+        if changed.contains(where: { AgentMemory.holdsSecret($0, strict: strictName) }) {
             return "A step can't hold a password, a code or a card number. Write “ask me for it” instead."
         }
         return nil

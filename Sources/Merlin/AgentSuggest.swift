@@ -72,12 +72,21 @@ enum AgentSuggest {
     /// role that is unchanged never blocks a save of the other fields).
     static func sheetProblemLine(role: String, rules: String, old: AgentBot?) -> String {
         if let why = AgentRules.problem(rules) { return why }
+        if let why = roleSecret(role, old: old?.role) { return why }
         let r = role.trimmingCharacters(in: .whitespacesAndNewlines)
         if old == nil && r.count > maxRole { return "The role can have at most \(maxRole) characters." }
         if r != (old?.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines) && r.count > maxRole {
             return "You changed the role: a changed role can have at most \(maxRole) characters (it has \(r.count))."
         }
         return "That name is empty or another agent has it."
+    }
+
+    /// Repair 4, finding 4: the sheet's secret check of a role, the same as a suggestion's, on a changed role only
+    /// (an older role that is unchanged never blocks a save). The fixed line, or nil.
+    static func roleSecret(_ role: String, old: String?) -> String? {
+        let r = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard r != (old ?? "").trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return AgentMemory.holdsSecret(r) ? AgentMemory.secretLine : nil
     }
 
     /// Why a role can't be written (nil: it can): the sheet's limit, one line, no hidden characters, no secret.
@@ -160,7 +169,8 @@ extension AgentBots {
         let reason = AgentEvents.inline(c.reason).trimmingCharacters(in: .whitespaces)
         guard !reason.isEmpty else { return no("give a short reason.") }
         guard reason.count <= AgentSuggest.maxReason else { return no("the reason can have at most \(AgentSuggest.maxReason) characters.") }
-        guard !AgentMemory.holdsSecret(c.newText), !AgentMemory.holdsSecret(reason) else { return no("the text can't hold a password, a code or a card number.") }
+        // Repair 4, finding 1: the reason here; the new text in its branch below (a taught task: the changed lines only).
+        guard !AgentMemory.holdsSecret(reason) else { return no("the text can't hold a password, a code or a card number.") }
         guard !c.personal else { return AgentToolResult(text: AgentSuggest.privateRefusal, isError: true) }
         guard openSuggestions(id) < AgentSuggest.maxOpen else { return no("\(AgentSuggest.maxOpen) suggestions already wait for the user. Wait until the user answers them.") }
         var s = AgentSuggestion(target: "role", taughtID: nil, reason: reason, baseText: "", baseHash: "", newText: c.newText,
@@ -173,6 +183,7 @@ extension AgentBots {
             guard let read = c.roleRead, read == AgentSuggest.sha(b.role) else {
                 return no("you can suggest a change only to a role you read in full in this run.")
             }
+            if AgentMemory.holdsSecret(c.newText) { return no("the text can't hold a password, a code or a card number.") }
             if let why = AgentSuggest.roleProblem(c.newText) { return no(why) }
             s.baseText = b.role; s.baseHash = read
         } else if target.lowercased().hasPrefix("taught:") {
@@ -181,6 +192,9 @@ extension AgentBots {
             guard let t = list.first(where: { $0.name.lowercased() == name.lowercased() }),
                   c.taughtRead.contains(where: { $0.name == t.name && $0.hash == AgentTaughtRules.hash(t) }) else {
                 return no("you can suggest a change only to a taught task you read in full in this run.")
+            }
+            if AgentTaughtRules.steps(from: c.newText).contains(where: { !t.steps.contains($0) && AgentMemory.holdsSecret($0) }) {
+                return no("the text can't hold a password, a code or a card number.")
             }
             if let why = AgentSuggest.taughtProblem(c.newText, task: t, others: list.filter { $0.id != t.id }) { return no(why) }
             s.target = "taught:" + t.name; s.taughtID = t.id

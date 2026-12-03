@@ -138,6 +138,12 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     /// Pre-install review 5: the creator agent was deleted: a frozen copy of its rules then (used instead of the
     /// live lookup). Nil: the creator lives (or none).
     var creatorRules: [String]? = nil
+    /// Repair 4, finding 2: the deleted creator was in the lost-rules state: each risky step of a run asks. It stays
+    /// until the routine is cancelled (no sheet can clear it). Nil: no.
+    var creatorRulesUnchecked: Bool? = nil
+    /// Repair 4, finding 6: event checks that could not read their source, in a row (nil: none). Each one waits the
+    /// back-off before the next check; the third puts one line in the agent's chat; a good read clears it.
+    var readFails: Int? = nil
     /// Repair 2, finding 2: a calendar routine's events found but not run yet (a busy agent, a fire deferred by the
     /// sleep window): the next check looks back to here (at most `AgentEvents.maxLookBack`), so they are the one
     /// catch-up, never lost. Nil: none waits.
@@ -342,11 +348,11 @@ final class AgentScheduleStore: ObservableObject {
     func createdForOthers(by bot: UUID) -> [AgentSchedule] { schedules.filter { $0.creator == bot && $0.botID != bot } }
 
     /// Pre-install review 5: the creator agent is deleted: its routines for other agents keep its rules as they are now.
-    func freezeCreator(_ bot: UUID, rules: [String]) {
+    func freezeCreator(_ bot: UUID, rules: [String], unchecked: Bool = false) {
         guard !createdForOthers(by: bot).isEmpty else { return }
         _ = save(schedules.map { s in
             guard s.creator == bot && s.botID != bot else { return s }
-            var c = s; c.creatorRules = rules; return c
+            var c = s; c.creatorRules = rules; c.creatorRulesUnchecked = unchecked ? true : nil; return c
         })
     }
 
@@ -420,6 +426,25 @@ final class AgentScheduleStore: ObservableObject {
         change(id) { $0.pendingSince = nil }
     }
 
+    /// Repair 4, finding 6: a check that could not read its source: the cursor and `lastPoll` stay, the next check
+    /// waits 15 min, then 1 h, then 4 h. The count in a row.
+    @discardableResult
+    func recordFailedRead(_ id: UUID, at now: Date) -> Int {
+        var n = 0
+        change(id) { s in
+            n = max(0, s.readFails ?? 0) + 1
+            s.readFails = n
+            s.waitUntil = now.addingTimeInterval(AgentSchedule.backoff[min(n, AgentSchedule.backoff.count) - 1])
+        }
+        return n
+    }
+
+    /// A check that read its source: the failed reads are over.
+    func clearReadFails(_ id: UUID) {
+        guard schedules.first(where: { $0.id == id })?.readFails != nil else { return }
+        change(id) { $0.readFails = nil }
+    }
+
     /// An event check that fired nothing: what it saw, and when.
     func recordPoll(_ id: UUID, at now: Date, seen: [String]?) {
         guard let s = schedules.first(where: { $0.id == id }), s.lastPoll != now || s.seen != seen else { return }
@@ -489,6 +514,8 @@ final class AgentScheduler {
     /// busy agent leaves the fire due (the next tick tries again) and an event's cursor where it was. Live:
     /// `AgentBots.runningJob`.
     var isFree: (AgentSchedule) -> Bool = { _ in true }
+    /// Repair 4, finding 6: a fixed line for the routine's agent's chat (the failed-read line). Live: `AgentBots`.
+    var postLine: (AgentSchedule, String) -> Void = { _, _ in }
     private var timer: Timer?
     private var checking = false
 
@@ -508,6 +535,7 @@ final class AgentScheduler {
             bots?.runRoutine(sched, data: data, catchUp: catchUp) ?? (false, "The agents aren't ready.")
         }
         s.isFree = { [weak bots] sched in bots?.runningJob(sched.botID) == nil }
+        s.postLine = { [weak bots] sched, line in bots?.postRoutineLine(line, to: sched.botID) }
         s.checkInBackground = true
         shared = s
         s.resume()
@@ -563,6 +591,16 @@ final class AgentScheduler {
             // no cursor moves, so the 12:00 check finds the same items.
             guard !AgentWhen.inSleep(self.now(), self.calendar) else { return }
             for (s, c) in results where c.checked {
+                // Repair 4, finding 6: a failed read moves nothing (no lastPoll, no cursor, no cleared look-back); a
+                // calendar routine looks back over the outage at the next good read (at most 12 hours).
+                if c.failed {
+                    if case .eventStart = s.when { self.store.recordPending(s.id, from: AgentEvents.eventFrom(s, now: t)) }
+                    if self.store.recordFailedRead(s.id, at: t) == AgentEvents.failsBeforeLine {
+                        self.postLine(s, AgentEvents.failedReadLine(s.when))
+                    }
+                    continue
+                }
+                self.store.clearReadFails(s.id)
                 if let data = c.data {
                     // A busy agent: the cursor stays, the next check (after the interval) finds the items again.
                     if !self.fireOne(s.id, at: t, data: data, catchUp: false, seen: c.seen, polled: t) {

@@ -44,9 +44,10 @@ enum AgentMemory {
         let compact = t.filter { $0.isLetter || $0.isNumber }
         if strict, (4...8).contains(compact.count), compact.allSatisfy(\.isASCII), compact.allSatisfy(\.isNumber) { return true }
         // Repair 3, finding 8: more cue words in this strict sentence rule only (lock, locker, door …); a year next to
-        // a month name or in a date is no code ("code review on 3 March 2027").
+        // a month name or in a date is no code ("code review on 3 March 2027"). Repair 4, finding 1: a run of 4 to 8
+        // digits is a secret only as the VALUE of a cue word (`valueRun`), so "my card game club has 1200 members" saves.
         for sentence in strict ? t.components(separatedBy: CharacterSet(charactersIn: ".!?;\n\r\u{2028}\u{2029}")) : [] {
-            if sentence.range(of: strictCue, options: .regularExpression) != nil, hasCodeRun(sentence) { return true }
+            if valueRun(sentence) { return true }
         }
         let near = [cue + #"\W{0,3}(\w+\W{1,3}){0,2}\d[\d \-]{2,}\d"#, #"\d[\d \-]{2,}\d\W{0,3}(\w+\W{1,3}){0,1}"# + cue + #"\b"#]
         // Repair 3, finding 8: in the strict check a written date (2027-03-03, 03/03/2027) is no code either.
@@ -69,19 +70,45 @@ enum AgentMemory {
     private static let months = #"(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)"#
 
     /// A run of 4 to 8 digits that is not a year (1900-2099) next to a month name or inside a date.
-    static func hasCodeRun(_ sentence: String) -> Bool {
-        guard let re = try? NSRegularExpression(pattern: #"(?<!\d)\d{4,8}(?!\d)"#) else { return false }
+    static func hasCodeRun(_ sentence: String) -> Bool { !codeRuns(sentence).isEmpty }
+
+    /// The runs of 4 to 8 digits of a sentence that are no year next to a month name or inside a date: (text before
+    /// the run, text after it).
+    static func codeRuns(_ sentence: String) -> [(before: String, after: String)] {
+        guard let re = try? NSRegularExpression(pattern: #"(?<!\d)\d{4,8}(?!\d)"#) else { return [] }
         let ns = sentence as NSString
+        var out: [(before: String, after: String)] = []
         for m in re.matches(in: sentence, range: NSRange(location: 0, length: ns.length)) {
             let digits = ns.substring(with: m.range)
-            guard digits.count == 4, let y = Int(digits), (1900...2099).contains(y) else { return true }
             let before = ns.substring(to: m.range.location)
             let after = ns.substring(from: m.range.location + m.range.length)
+            guard digits.count == 4, let y = Int(digits), (1900...2099).contains(y) else { out.append((before, after)); continue }
             let monthBefore = before.range(of: "\\b" + months + #"\.?(\s+\d{1,2}(st|nd|rd|th)?)?,?\s+$"#, options: .regularExpression) != nil
             let monthAfter = after.range(of: #"^\s+"# + months + "\\b", options: .regularExpression) != nil
             let dateBefore = before.range(of: #"\b\d{1,2}[/.\-]\d{1,2}[/.\-]$"#, options: .regularExpression) != nil
             let dateAfter = after.range(of: #"^[/.\-]\d{1,2}[/.\-]\d{1,2}\b"#, options: .regularExpression) != nil
-            if !(monthBefore || monthAfter || dateBefore || dateAfter) { return true }
+            if !(monthBefore || monthAfter || dateBefore || dateAfter) { out.append((before, after)) }
+        }
+        return out
+    }
+
+    /// Repair 4, finding 1: the cue words of `strictCue`, one by one.
+    static let strictCueWords: Set<String> = ["password", "passcode", "code", "pin", "otp", "cvv", "cvc", "card", "lock", "locks", "locker",
+                                              "lockers", "combination", "combo", "safe", "alarm", "gate", "door", "login", "security"]
+
+    /// Repair 4, finding 1: a sentence (lower case) holds a run of 4 to 8 digits that is the VALUE of a cue word:
+    /// (a) a cue word and the digits with at most 2 words between ("pin 4829", "gate code 4829", "4829 is my pin"), or
+    /// (b) a cue word in the sentence and a connector (is, are, was, =, ":", number) right before the digits ("the code
+    /// for the back door is 4829"). A year next to a month or in a date is never such a run.
+    static func valueRun(_ sentence: String) -> Bool {
+        guard sentence.range(of: strictCue, options: .regularExpression) != nil else { return false }
+        func words(_ s: String) -> [String] {
+            s.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'’")).inverted).filter { !$0.isEmpty }
+        }
+        for run in codeRuns(sentence) {
+            if run.before.range(of: #"(\b(is|are|was|number)\s*[:=]?|[:=])\s*$"#, options: .regularExpression) != nil { return true }
+            let near = words(run.before).suffix(3) + words(run.after).prefix(3)
+            if near.contains(where: strictCueWords.contains) { return true }
         }
         return false
     }

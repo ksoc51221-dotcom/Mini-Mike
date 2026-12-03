@@ -20,8 +20,34 @@ struct AgentEventBackends {
     /// The file names in a folder, hidden ones left out (nil: the folder can't be read).
     var files: (String) -> [String]?
 
-    static let live = AgentEventBackends(mailRunning: AgentEvents.liveMailRunning, recentMail: AgentEvents.liveRecentMail,
-                                         mailText: AgentEvents.liveMailText, events: AgentEvents.liveEvents, files: AgentEvents.liveFiles)
+    static let live = guarded(AgentEventBackends(mailRunning: AgentEvents.liveMailRunning, recentMail: AgentEvents.liveRecentMail,
+                                                 mailText: AgentEvents.liveMailText, events: AgentEvents.liveEvents, files: AgentEvents.liveFiles),
+                              access: .live)
+
+    /// Repair 4, finding 6: the reads of a check never show a macOS prompt: Mail is read only when macOS already lets
+    /// Merlin control it, the calendar only with access already given (no `ask` call at all). Else the read fails.
+    static func guarded(_ b: AgentEventBackends, access: AgentEventAccess) -> AgentEventBackends {
+        var g = b
+        g.recentMail = { access.mail(false) == .granted ? b.recentMail() : nil }
+        g.mailText = { id in access.mail(false) == .granted ? b.mailText(id) : nil }
+        g.events = { from, to in access.calendar() == .granted ? b.events(from, to) : nil }
+        return g
+    }
+}
+
+/// Repair 4, finding 6: macOS access for an event routine, asked only at creation while the user is there (tests use
+/// fakes; no test shows a real prompt). A poll never calls the `ask` ones.
+struct AgentEventAccess {
+    enum State: Equatable { case granted, denied, notAsked }
+    /// Calendar access now (no prompt).
+    var calendar: () -> State
+    /// Shows macOS's Calendar prompt and waits for the answer: true when allowed.
+    var askCalendar: () -> Bool
+    /// Merlin may send Apple events to Mail (Mail must run). `ask` true may show macOS's Automation prompt.
+    var mail: (_ ask: Bool) -> State
+
+    static let live = AgentEventAccess(calendar: AgentEvents.liveCalendarState, askCalendar: AgentEvents.liveAskCalendar,
+                                       mail: AgentEvents.liveMailAccess)
 }
 
 enum AgentEvents {
@@ -119,7 +145,21 @@ enum AgentEvents {
         var checked: Bool
         var seen: [String]?
         var data: String?
+        /// Repair 4, finding 6: the source could not be read (no access, no answer): the poll counts a failure.
+        var failed = false
     }
+
+    /// Repair 4, finding 6: the chat line after 3 failed reads in a row.
+    static func failedReadLine(_ w: AgentWhen) -> String {
+        let what: String
+        switch w {
+        case .mailFrom: what = "Mail"
+        case .eventStart: what = "Calendar"
+        default: what = "the folder"
+        }
+        return "I cannot read \(what). Check the permission in System Settings > Privacy & Security."
+    }
+    static let failsBeforeLine = 3
 
     /// A calendar check sees events that started in the last 3 minutes, or since `pendingSince` (events a busy agent
     /// or the sleep window held back), at most 12 hours back (repair 2, finding 2).
@@ -141,7 +181,7 @@ enum AgentEvents {
         switch s.when {
         case .mailFrom(let who):
             guard b.mailRunning() else { return Check(checked: false, seen: s.seen, data: nil) }
-            guard let mail = b.recentMail() else { return Check(checked: true, seen: s.seen, data: nil) }
+            guard let mail = b.recentMail() else { return Check(checked: true, seen: s.seen, data: nil, failed: true) }
             // The cursor is every id of the newest 10 (newest first). New: only a match listed ABOVE the topmost id seen
             // before, so an old email that moves up into the 10 (the user archived newer ones) is never new.
             let ids = mail.map(\.id)
@@ -166,7 +206,8 @@ enum AgentEvents {
             return Check(checked: true, seen: seen, data: "New email from “\(who)” in Mail's inbox:\n" + lines.joined(separator: "\n---\n"))
         case .fileIn(let folder):
             // The cursor is every name (a folder over `maxFiles` is refused at creation and never checked).
-            guard let names = b.files(folder), names.count <= maxFiles else { return Check(checked: true, seen: s.seen, data: nil) }
+            guard let names = b.files(folder) else { return Check(checked: true, seen: s.seen, data: nil, failed: true) }
+            guard names.count <= maxFiles else { return Check(checked: true, seen: s.seen, data: nil) }
             let sorted = names.sorted()
             guard let old = s.seen else { return Check(checked: true, seen: sorted, data: nil) }
             let known = Set(old)
@@ -179,7 +220,7 @@ enum AgentEvents {
         case .eventStart(let words):
             let from = eventFrom(s, now: now)
             guard let list = b.events(from, now.addingTimeInterval(60)) else {
-                return Check(checked: true, seen: s.seen, data: nil)
+                return Check(checked: true, seen: s.seen, data: nil, failed: true)
             }
             let want = words == "any" ? [] : words.lowercased().split(separator: " ").map(String.init)
             let started = list.filter { e in
@@ -229,9 +270,10 @@ enum AgentEvents {
     end run
     """
 
-    /// Never starts Mail: it asks only while Mail runs (checked again right before the script).
+    /// Never starts Mail: it asks only while Mail runs (checked again right before the script). Repair 4, finding 6:
+    /// and only when macOS already lets Merlin control Mail, so a check never shows the Automation prompt.
     static func liveRecentMail() -> [Mail]? {
-        guard liveMailRunning() else { return nil }
+        guard liveMailRunning(), liveMailAccess(ask: false) == .granted else { return nil }
         let r = MailTools.osascript(recentScript, [])
         guard !r.isError else { return nil }
         return r.text.split(separator: "\n").compactMap { line in
@@ -243,7 +285,7 @@ enum AgentEvents {
     }
 
     static func liveMailText(_ id: String) -> String? {
-        guard liveMailRunning(), Int(id) != nil else { return nil }
+        guard liveMailRunning(), Int(id) != nil, liveMailAccess(ask: false) == .granted else { return nil }
         let r = MailTools.osascript(textScript, [id])
         return r.isError ? nil : r.text
     }
@@ -262,25 +304,78 @@ enum AgentEvents {
 
     /// At creation, while the user is there: macOS asks for the folder or Mail now (not later in an empty room), and
     /// a source Merlin can't read is refused. Mail is never started here either.
-    static func livePrepare(_ w: AgentWhen) -> String? {
+    static func livePrepare(_ w: AgentWhen) -> String? { prepare(w, access: .live, backends: AgentEventBackends.live) }
+
+    static let calendarDeniedLine = "Merlin can't read your calendars. Allow it in System Settings → Privacy & Security → Calendars, then ask again."
+    static let mailDeniedLine = "Merlin can't read Mail. Allow it in System Settings → Privacy & Security → Automation → Merlin → Mail, then ask again."
+    static let mailClosedLine = "Open Mail, then ask again: Merlin asks macOS for access to Mail while you are here, and it never opens Mail itself."
+
+    /// Repair 4, finding 6: the creation check of an event routine (a user run, after Merlin's Create; never a poll).
+    /// It asks macOS for the access the routine needs (Calendar: the Calendar prompt; Mail: the Automation prompt;
+    /// a folder: the read itself shows macOS's folder prompt), then tests one read. Nil: create it; else the one line.
+    static func prepare(_ w: AgentWhen, access: AgentEventAccess, backends b: AgentEventBackends, now: Date = Date()) -> String? {
         switch w {
         case .fileIn(let folder):
             var dir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: folder, isDirectory: &dir), dir.boolValue else {
                 return "There is no folder at \((folder as NSString).abbreviatingWithTildeInPath)."
             }
-            guard let names = liveFiles(folder) else {
-                return "Merlin can't read \((folder as NSString).abbreviatingWithTildeInPath). Allow it in System Settings → Privacy & Security → Files and Folders."
+            guard let names = b.files(folder) else {
+                return "Merlin can't read \((folder as NSString).abbreviatingWithTildeInPath). Allow it in System Settings → Privacy & Security → Files and Folders, then ask again."
             }
             return names.count > maxFiles ? "That folder holds over \(maxFiles) files, too many to watch. Pick a smaller folder." : nil
         case .eventStart:
-            return CalendarStore.hasAccess ? nil : "Merlin doesn't have access to your calendars. Allow it in System Settings → Privacy & Security → Calendars."
-        case .mailFrom:
-            if liveMailRunning(), liveRecentMail() == nil {
-                return "Merlin can't read Mail. Allow it in System Settings → Privacy & Security → Automation."
+            switch access.calendar() {
+            case .granted: break
+            case .denied: return calendarDeniedLine
+            case .notAsked: guard access.askCalendar() else { return calendarDeniedLine }
             }
-            return nil
+            return b.events(now.addingTimeInterval(-60), now.addingTimeInterval(60)) == nil ? calendarDeniedLine : nil
+        case .mailFrom:
+            guard b.mailRunning() else { return mailClosedLine }
+            guard access.mail(true) == .granted else { return mailDeniedLine }
+            // The first read right after the prompt may time out while the user reads it: one more try.
+            return (b.recentMail() ?? b.recentMail()) == nil ? mailDeniedLine : nil
         default: return nil
+        }
+    }
+
+    // MARK: Live access (repair 4, finding 6)
+
+    static func liveCalendarState() -> AgentEventAccess.State {
+        switch EKEventStore.authorizationStatus(for: .event) {
+        case .fullAccess: return .granted
+        case .notDetermined: return .notAsked
+        default: return .denied
+        }
+    }
+
+    /// macOS's Calendar prompt (only the first time; it remembers the answer). Waits on this thread for the answer;
+    /// the answer comes on another queue, so no wait for the main thread. Never on the main thread.
+    static func liveAskCalendar() -> Bool {
+        guard !Thread.isMainThread else { return liveCalendarState() == .granted }
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var ok = false }
+        let box = Box()
+        EKEventStore().requestFullAccessToEvents { granted, _ in box.ok = granted; sem.signal() }
+        sem.wait()
+        return box.ok
+    }
+
+    /// Whether Merlin may control Mail (Mail must run; else not asked). `ask` true may show macOS's Automation
+    /// prompt and waits for it (never on the main thread); false never shows it.
+    static func liveMailAccess(ask: Bool) -> AgentEventAccess.State {
+        guard liveMailRunning() else { return .notAsked }
+        var target = AEAddressDesc()
+        let bundle = Array(mailBundle.utf8)
+        let made = bundle.withUnsafeBufferPointer { AECreateDesc(DescType(typeApplicationBundleID), $0.baseAddress, $0.count, &target) }
+        guard made == noErr else { return .notAsked }
+        defer { AEDisposeDesc(&target) }
+        let r = AEDeterminePermissionToAutomateTarget(&target, AEEventClass(typeWildCard), AEEventID(typeWildCard), ask && !Thread.isMainThread)
+        switch r {
+        case noErr: return .granted
+        case OSStatus(errAEEventNotPermitted): return .denied
+        default: return .notAsked
         }
     }
 }

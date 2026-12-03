@@ -229,6 +229,39 @@ final class AgentTools {
         var isBlock: Bool { if case .block = self { return true }; return false }
     }
 
+    /// Repair 4, finding 3: in the lost-rules state these harmless tools run without a question (timers, opening an
+    /// app, music); `note_save` too when its text is in the user's own words. Every other tool asks (fail closed).
+    static let lostRulesHarmless: Set<String> = ["timer_start", "timer_cancel", "reminder_start", "app_open", "music_play", "music_pause",
+                                                 "music_next", "music_previous", "music_star", "play_spotify_track"]
+    /// Tools the user said yes to in this run's lost-rules state: they don't ask again in this run.
+    private var lostAllowed: Set<String> = []
+
+    /// Repair 4, finding 3: a step that the lost-rules state lets through without a question.
+    func lostRulesFree(_ tool: String, _ args: [String: Any]) -> Bool {
+        if Self.lostRulesHarmless.contains(tool) { return true }
+        if tool == "note_save" {
+            let text = ((args["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !text.isEmpty, ownWords.lowercased().contains(text) { return true }
+        }
+        reviewLock.lock(); defer { reviewLock.unlock() }
+        return lostAllowed.contains(lostKey(tool, args))
+    }
+
+    /// The yes memory's key: the tool, and for Chrome's `computer` its action too (a screenshot's yes is no click's).
+    private func lostKey(_ tool: String, _ args: [String: Any]) -> String {
+        tool == Self.chromePrefix + "computer" ? tool + "|" + ((args["action"] as? String) ?? "").lowercased() : tool
+    }
+
+    /// A yes to the lost-rules question: that tool doesn't ask again in this run.
+    private func lostYes(_ tool: String, _ args: [String: Any], _ note: String) {
+        guard rulesUnchecked, note == AgentRules.lostLine else { return }
+        let key = lostKey(tool, args)
+        reviewLock.lock(); lostAllowed.insert(key); reviewLock.unlock()
+    }
+
+    /// Tests: the lost-rules yes of a step, as a dialog would give it.
+    func debugLostYes(_ tool: String, _ args: [String: Any]) { lostYes(tool, args, AgentRules.lostLine) }
+
     /// Steps the rules don't check: a read of the agent's own routines or taught tasks.
     static let ruleFree: Set<String> = ["list_schedules", "taught_task", "suggest_change"]
 
@@ -288,7 +321,13 @@ final class AgentTools {
     /// never reach Merlin or the agent; the lines name the rule from Merlin's own list.
     func ruleCheck(_ tool: String, _ args: [String: Any]) -> RuleCheck {
         guard rulesOn else { return .pass }
-        guard !rulesUnchecked else { return cancelled ? .block("This request was stopped.") : .ask(AgentRules.lostLine) }
+        // Repair 4, finding 3: lost rules ask for the risky tools and the private reads; harmless tools (and a tool
+        // the user said yes to in this run) pass, or go to the reviewer when some rules are left.
+        if rulesUnchecked {
+            guard !cancelled else { return .block("This request was stopped.") }
+            guard lostRulesFree(tool, args) else { return .ask(AgentRules.lostLine) }
+            if rules.isEmpty { return .pass }
+        }
         let key = ruleKey(tool, args)
         reviewLock.lock()
         let known = verdicts[key]
@@ -359,6 +398,7 @@ final class AgentTools {
             let (r, taken) = AgentRuleNote.pending(note) { check() }
             // Fail closed: a path that allowed without passing `ruleLast` still asks now.
             if r.allow && !taken, let no = ruleAsk(tool, input, note) { return (false, no.text) }
+            if r.allow { lostYes(tool, input, note) }
             return r
         }
     }
@@ -577,8 +617,13 @@ final class AgentTools {
         case .block(let line): return AgentToolResult(text: line, isError: true)
         case .ask(let note):
             // The step's own code asks first anyway: one dialog with both reasons. Else the rule's dialog now.
-            if codeAsks(name, args) { return AgentRuleNote.pending(note) { dispatch(name, args) }.0 }
+            if codeAsks(name, args) {
+                let (r, taken) = AgentRuleNote.pending(note) { dispatch(name, args) }
+                if !r.isError && taken { lostYes(name, args, note) }
+                return r
+            }
             if let no = ruleAsk(name, args, note) { return no }
+            lostYes(name, args, note)
             return dispatch(name, args)
         }
     }
@@ -1423,7 +1468,10 @@ final class AgentTools {
         let q = AgentQuestion(title: "Let \(target.name) run this on a schedule?", detail: task + "\n\n" + when.label(access.calendar),
                               yes: "Create", no: "Don't create", agent: access.botName)
         return confirmed({ access.confirm(q) }, no: "The user said don't create the routine.") {
-            if let why = access.prepare(when) { return no(why + " Nothing was set up.") }
+            // Repair 4, finding 6: the line names the setting to open; the app shows it in the chat (not the model's words).
+            if let why = access.prepare(when) { notice(why); return no(why + " Nothing was set up.") }
+            // The access prompt may wait for Merlin: a run stopped meanwhile sets nothing up.
+            guard !cancelled else { return no("This request was stopped. Nothing was set up.") }
             var s = AgentSchedule(botID: target.id, task: task, when: when, created: access.now())
             s.creator = access.botID
             if let why = onMain({ access.store.add(s) }) { return no(why) }

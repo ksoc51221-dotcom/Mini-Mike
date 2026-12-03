@@ -560,6 +560,7 @@ extension FeatureTests {
         agentSuggestChecks(check, mail: fakeMail, mac: fakeMac)
         agentGroupChecks(check, mail: fakeMail, mac: fakeMac)
         agentRepair3Checks(check, mail: fakeMail, mac: fakeMac)
+        agentRepair4Checks(check, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -4734,9 +4735,9 @@ extension FeatureTests {
               && bads(brokenChat).count == 1 && bads(brokenMemory).count == 1 && brokenBots.facts(fixID).count == 1)
 
         // MARK: s5fix 2: secrets in memory
-        check("s5fix 2: a cue word in the same sentence as 4-8 digits, or a fact that is only 4-8 digits, is a secret",
+        check("s5fix 2: 4-8 digits as the value of a cue word (repair 4 rule), or a fact that is only 4-8 digits, is a secret",
               AgentMemory.holdsSecret("my code for the front door is 4829") && AgentMemory.holdsSecret("482913")
-              && AgentMemory.holdsSecret("48 29-13") && AgentMemory.holdsSecret("the card I use ends in 1234")
+              && AgentMemory.holdsSecret("48 29-13") && AgentMemory.holdsSecret("the card I use is 1234")
               && AgentMemory.holdsSecret("4111 1111 1111 1111"))
         check("s5fix 2: a phone number with no cue word, and a cue word in another sentence, still pass",
               !AgentMemory.holdsSecret("my mum's number is 07700 900123") && !AgentMemory.holdsSecret("I live at 12 Park Road")
@@ -4749,7 +4750,7 @@ extension FeatureTests {
               && AgentTaughtRules.problem(name: "Door routine", steps: ["Type the door code 4829"], others: []) != nil)
         let oldTask = AgentTaught(id: UUID(), name: "Card balance", steps: ["Check the card balance and the total for 2026"], created: Date(), edited: Date())
         check("s5fix 2: a taught task saved before (cue word and 4 digits) still loads; Chrome typing keeps the old rule (\"2026\" types)",
-              AgentTaughtRules.validated([oldTask])?.count == 1 && AgentMemory.holdsSecret(oldTask.steps[0])
+              AgentTaughtRules.validated([oldTask])?.count == 1 && !AgentMemory.holdsSecret(oldTask.steps[0]) // repair 4, finding 1: a year is no value of "card"
               && !AgentMemory.holdsSecret("2026", strict: false)
               && !AgentMemory.holdsSecret("90210", strict: false) && AgentMemory.holdsSecret("my pin is 4829", strict: false))
 
@@ -5416,6 +5417,433 @@ extension FeatureTests {
         check("repair3 missing: six mentions with 3 running and 3 queued: 2 wait in the queue, 4 get one queue line each; nothing else runs",
               p6.running == 0 && queuedBefore == 3 && queuedAfter == AgentPool.maxQueue && post6.started.count == 2 && post6.lines.count == 4
               && post6.lines.allSatisfy { $0.contains("\(AgentPool.maxQueue) agent tasks wait already") } && refusedLines.count == 4)
+        pool.bots = bots
+    }
+
+    // MARK: - Repair 4 (review of af5df4a)
+
+    static func agentRepair4Checks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
+        AgentDialog.hidden = true
+        defer { AgentDialog.hidden = false }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-repair4-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        func bads(_ file: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: file.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.lastPathComponent.hasPrefix(file.lastPathComponent + ".bad-") }
+        }
+        func write(_ text: String, _ url: URL) { try? Data(text.utf8).write(to: url) }
+        func read(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+        func chmod(_ path: String, _ mode: Int) { try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: path) }
+        let suite = "merlin.repair4.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let savedNoticeStore = AgentBots.noticeStore
+        AgentBots.noticeStore = d
+        defer { AgentBots.noticeStore = savedNoticeStore }
+        let savedPrepare = AgentBots.schedulePrepare
+        defer { AgentBots.schedulePrepare = savedPrepare }
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        func newTools() -> AgentTools {
+            AgentTools(runner: runner, confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) },
+                       trackTitle: { _ in nil }, mail: mail, mac: mac)
+        }
+        typealias Script = (FakeAgentRunner, AgentTools) -> String
+        final class Plan { var scripts: [String: Script] = [:] }
+        let plan = Plan()
+        func makePool() -> AgentPool {
+            let p = AgentPool(profile: AgentLoop.Profile.worker, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in },
+                              spend: AgentSpend(defaults: d), store: d)
+            p.makeRunner = { job in let r = FakeAgentRunner(script: plan.scripts[job.name] ?? { _, _ in "ok" }); r.cost = 0; return r }
+            let c = Calendar.current
+            p.now = { c.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) ?? Date() }
+            return p
+        }
+        func pump(_ done: () -> Bool, _ limit: TimeInterval = 10) {
+            let end = Date().addingTimeInterval(limit)
+            while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        final class CountReviewer: AgentReviewer {
+            var calls = 0
+            func review(system: String, prompt: String) -> AgentReviewReply { calls += 1; return AgentReviewReply(text: "ALLOW", costUSD: 0) }
+        }
+        final class Seen {
+            var check: AgentTools.RuleCheck?; var check2: AgentTools.RuleCheck?; var flag: Bool?; var r: [String] = []
+            var walk: [String] = ["not run"]; var privateAsk = false; var chromeAsk = false; var noteOwn = false; var noteOther = false
+            var asked = 0; var afterYes: AgentTools.RuleCheck?; var otherAfterYes: AgentTools.RuleCheck?
+        }
+        let seen = Seen()
+        func agentFile(_ id: UUID, _ name: String, extra: String = "") -> String {
+            "{\"id\":\"\(id.uuidString)\",\"name\":\"\(name)\",\"role\":\"helps\",\"model\":\"haiku\",\"created\":100\(extra)}"
+        }
+        let send = ["to": "+14155550100", "text": "running late"]
+        let pool = makePool()
+        let bots = AgentBots(pool: pool, folder: folder("bots"))
+        bots.reviewer = CountReviewer()
+        func run(_ text: String, _ b: AgentBot) {
+            _ = bots.send(text, to: b.id)
+            pump({ pool.jobs.isEmpty })
+        }
+
+        // MARK: 1. Digits are a secret only as the VALUE of a cue word
+        let ordinary = ["my code project for the 2026 hackathon", "the door is open until 2030", "my card game club has 1200 members",
+                        "safe, careful tutor for the 2026 exams", "door-to-door sales sheet for 2026", "Mum's number is 07700 900123",
+                        "code review on 3 March 2027"]
+        let secrets = ["remember my PIN is 4829", "the gate code: 4829", "PIN 4829", "gate code 4829", "4829 is my PIN", "my locker is 4829",
+                       "the code for the back door is 4829"]
+        check("repair4 1: ordinary sentences with a year, a count or a phone number are saved (fact and typed sentence)",
+              ordinary.allSatisfy { !AgentMemory.holdsSecret($0) && !AgentMemory.typedHoldsSecret("remember " + $0) && AgentMemory.add($0, to: []).facts.count == 1 })
+        check("repair4 1: a code next to its cue word (at most 2 words between) or after a connector is refused",
+              secrets.allSatisfy { AgentMemory.holdsSecret($0) && AgentMemory.add($0, to: []).facts.isEmpty }
+              && AgentMemory.typedHoldsSecret("remember my PIN is 4829"))
+        check("repair4 1: a fact that is only 4 to 8 digits and a Luhn card number are still refused",
+              AgentMemory.add("4829", to: []).facts.isEmpty && AgentMemory.add("48 29 13", to: []).facts.isEmpty
+              && AgentMemory.holdsSecret("4111 1111 1111 1111"))
+        let keeper = bots.create(name: "Keeper", role: "", model: "haiku")!
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "Number: 482913"]).text]; return "ok" }
+        run("remember 482913", keeper)
+        let numberRefused = bots.facts(keeper.id).isEmpty && bots.messages(keeper.id).contains { $0.text == AgentMemory.secretLine }
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "My code project is for the 2026 hackathon"]).text]; return "ok" }
+        run("remember my code project for the 2026 hackathon", keeper)
+        plan.scripts["Keeper"] = { _, t in seen.r = [t.call("remember", ["fact": "Mum's number is 07700 900123"]).text]; return "ok" }
+        run("remember Mum's number is 07700 900123", keeper)
+        check("repair4 1: \"remember 482913\" (fact \"Number: 482913\") is refused; the hackathon and Mum's number are saved through the tool",
+              numberRefused && bots.facts(keeper.id).map(\.text) == ["My code project is for the 2026 hackathon", "Mum's number is 07700 900123"])
+        let tutor4 = bots.create(name: "Exam tutor", role: "safe, careful tutor for the 2026 exams", model: "haiku")
+        check("repair4 1: the role \"safe, careful tutor for the 2026 exams\" is kept (sheet and suggestion check) and the taught step \"door-to-door sales sheet for 2026\" is saved",
+              tutor4 != nil && AgentSuggest.roleProblem("safe, careful tutor for the 2026 exams") == nil
+              && bots.teach(name: "Sales sheet", steps: "door-to-door sales sheet for 2026\nList the visits", bot: keeper.id) == nil)
+        // An older agent: a taught step and a role that the new strict rule would refuse, kept from an older file.
+        let legacyDir = folder("legacy")
+        let legacyID = UUID()
+        let oldTask = AgentTaught(id: UUID(), name: "Alarm sheet", steps: ["Open the alarm 902211 sheet", "List the tasks"], created: Date(), edited: Date())
+        let legacyBot = AgentBot(id: legacyID, name: "Legacy", role: "alarm 902211 guard", model: "haiku", created: Date(), taught: [oldTask])
+        write(String(decoding: (try? JSONEncoder().encode([legacyBot])) ?? Data(), as: UTF8.self), legacyDir.appendingPathComponent("agents.json"))
+        let lg = AgentBots(pool: makePool(), folder: legacyDir)
+        let loadedOld = lg.taught(legacyID).first
+        let keptEdit = lg.teach(name: "Alarm sheet", steps: "Open the alarm 902211 sheet\nList the open tasks", bot: legacyID, editing: oldTask.id)
+        let newSecret = lg.teach(name: "Alarm sheet", steps: "Open the alarm 902211 sheet\nType gate code 4829", bot: legacyID, editing: oldTask.id)
+        check("repair4 1: teach(editing:) checks only the changed lines: an old step no longer blocks an edit; a new code still is refused",
+              loadedOld?.steps == oldTask.steps && keptEdit == nil && newSecret != nil
+              && lg.taught(legacyID).first?.steps == ["Open the alarm 902211 sheet", "List the open tasks"])
+        let edited = lg.taught(legacyID).first!
+        func call(_ newText: String) -> AgentSuggestCall {
+            AgentSuggestCall(target: "taught:Alarm sheet", newText: newText, reason: "clearer", roleRead: nil,
+                             taughtRead: [AgentTaughtRead(name: edited.name, hash: AgentTaughtRules.hash(edited))], web: false, personal: false)
+        }
+        let badSuggest = lg.suggest(call("Open the alarm 902211 sheet\nUse PIN 4829"), bot: legacyID, job: nil)
+        let goodSuggest = lg.suggest(call("Open the alarm 902211 sheet\nList the open tasks by date"), bot: legacyID, job: nil)
+        let card = lg.messages(legacyID).last { $0.suggestion != nil }
+        let applied = card.map { lg.applySuggestion($0.id, bot: legacyID) } ?? "no card"
+        check("repair4 1: a suggestion and its Apply check only the changed lines (an old step doesn't block; a new code is refused)",
+              badSuggest.isError && !goodSuggest.isError && applied == nil
+              && lg.taught(legacyID).first?.steps == ["Open the alarm 902211 sheet", "List the open tasks by date"])
+
+        // MARK: 4. The sheet checks a changed role for secrets, like a suggestion
+        let roley = bots.create(name: "Roley", role: "explains maths", model: "haiku")!
+        let refusedUpdate = bots.update(roley.id, name: "Renamed", role: "my locker is 4829")
+        let after4 = bots.bots.first { $0.id == roley.id }
+        check("repair4 4: a changed role with a code is refused in the sheet; nothing changes (not the name either)",
+              !refusedUpdate && after4?.name == "Roley" && after4?.role == "explains maths"
+              && bots.create(name: "Pinny", role: "PIN 4829", model: "haiku") == nil)
+        check("repair4 4: the sheet shows the fixed line, for a new agent and an edit",
+              AgentSuggest.sheetProblemLine(role: "gate code 4829", rules: "", old: roley) == AgentMemory.secretLine
+              && AgentSuggest.sheetProblemLine(role: "gate code 4829", rules: "", old: nil) == AgentMemory.secretLine
+              && AgentSuggest.roleProblem("gate code 4829") == AgentMemory.secretLine)
+        let legacyRename = lg.update(legacyID, name: "Legacy two", role: "alarm 902211 guard")
+        check("repair4 4: only a changed role is checked: an older unchanged role never blocks the other fields; an ordinary role saves",
+              legacyRename && lg.bots.first { $0.id == legacyID }?.name == "Legacy two"
+              && bots.update(roley.id, role: "safe, careful tutor for the 2026 exams") && bots.bots.first { $0.id == roley.id }?.role == "safe, careful tutor for the 2026 exams")
+
+        // MARK: 2. The lost-rules state travels with the rules
+        let l2 = folder("lost-travels")
+        let lostID = UUID()
+        write("[" + agentFile(lostID, "Lost", extra: ",\"rules\":\"Never message anyone\"") + "]", l2.appendingPathComponent("agents.json"))
+        let p2 = makePool()
+        let lb2 = AgentBots(pool: p2, folder: l2)
+        lb2.reviewer = CountReviewer()
+        let callee = lb2.create(name: "Callee", role: "", model: "haiku")!
+        let target = lb2.create(name: "Target", role: "", model: "haiku")!
+        plan.scripts["Lost"] = { _, t in t.confirmRule = { _ in true }; seen.r = [t.call("ask_agent", ["name": "Callee", "task": "check in"]).text]; return "ok" }
+        plan.scripts["Callee"] = { _, t in seen.flag = t.rulesUnchecked; seen.check = t.ruleCheck("message_send", send); return "fine" }
+        _ = lb2.send("ask Callee to check in", to: lostID)
+        pump({ p2.jobs.isEmpty })
+        let calleeFlag = seen.flag, calleeCheck = seen.check
+        seen.flag = nil
+        plan.scripts["Target"] = { _, t in seen.r = [t.call("ask_agent", ["name": "Callee", "task": "check in"]).text]; return "ok" }
+        _ = lb2.send("ask Callee to check in", to: target.id)
+        pump({ p2.jobs.isEmpty })
+        check("repair4 2: an agent asked by a caller in the lost-rules state is in it too (its risky step asks); a normal caller passes none",
+              calleeFlag == true && calleeCheck == .ask(AgentRules.lostLine) && seen.flag == false)
+        var routine = AgentSchedule(botID: target.id, task: "check in", when: AgentWhen.parse("daily 18:00", now: Date(), calendar: .current).when!, created: Date())
+        routine.creator = lostID
+        _ = lb2.schedules.add(routine)
+        plan.scripts["Target"] = { _, t in seen.flag = t.rulesUnchecked; return "ok" }
+        seen.flag = nil
+        _ = lb2.runRoutine(routine, data: nil, catchUp: false)
+        pump({ p2.jobs.isEmpty })
+        let liveCreator = seen.flag
+        _ = lb2.delete(lostID)
+        let frozen = lb2.schedules.schedules.first { $0.id == routine.id }
+        seen.flag = nil
+        _ = lb2.runRoutine(frozen ?? routine, data: nil, catchUp: false)
+        pump({ p2.jobs.isEmpty })
+        check("repair4 2: a routine made by an agent in the lost-rules state runs in it; after the creator's delete the frozen copy keeps it (on disk too)",
+              liveCreator == true && frozen?.creatorRulesUnchecked == true && seen.flag == true
+              && AgentScheduleStore(folder: l2).schedules.first { $0.id == routine.id }?.creatorRulesUnchecked == true)
+
+        // MARK: 3. The lost-rules state asks for risky tools and private reads only; one yes covers a tool
+        let l3 = folder("lost-kinds")
+        let lost3 = UUID(), part3 = UUID()
+        write("[" + agentFile(lost3, "Lost3", extra: ",\"rules\":\"Never message anyone\"") + ","
+              + agentFile(part3, "Part3", extra: ",\"rules\":[\"Ask before any spend\",5]") + "]", l3.appendingPathComponent("agents.json"))
+        let p3 = makePool()
+        let lb3 = AgentBots(pool: p3, folder: l3)
+        let rev3 = CountReviewer()
+        lb3.reviewer = rev3
+        plan.scripts["Lost3"] = { _, t in
+            let names = t.visibleList.compactMap { $0["name"] as? String }
+            seen.walk = names.filter { n in
+                !AgentTools.ruleFree.contains(n) && n != "note_save" && ((t.ruleCheck(n, [:]) == .pass) != AgentTools.lostRulesHarmless.contains(n))
+            }
+            seen.privateAsk = AgentTools.personalTools.union(["message_send", "run_script", "calendar_add", "schedule_task", "remember", "ask_agent"])
+                .allSatisfy { t.ruleCheck($0, [:]) == .ask(AgentRules.lostLine) }
+            seen.chromeAsk = t.ruleCheck(AgentTools.chromePrefix + "get_page_text", [:]) == .ask(AgentRules.lostLine)
+            seen.noteOwn = t.ruleCheck("note_save", ["note": "Physics", "text": "buy milk"]) == .pass
+            seen.noteOther = t.ruleCheck("note_save", ["note": "Physics", "text": "something else entirely"]) == .ask(AgentRules.lostLine)
+            t.confirmRule = { _ in seen.asked += 1; return true }
+            _ = t.call("calendar_list", ["days": 1])
+            _ = t.call("calendar_list", ["days": 2])
+            seen.afterYes = t.ruleCheck("calendar_list", [:])
+            seen.otherAfterYes = t.ruleCheck("reminders_list", [:])
+            let computer = AgentTools.chromePrefix + "computer"
+            t.debugLostYes(computer, ["action": "screenshot"])
+            seen.check2 = t.ruleCheck(computer, ["action": "type", "text": "x"])
+            seen.check = t.ruleCheck(computer, ["action": "screenshot"])
+            return "ok"
+        }
+        plan.scripts["Part3"] = { _, t in seen.check = t.ruleCheck("timer_start", ["minutes": 5]); seen.check2 = t.ruleCheck("mail_read", [:]); return "ok" }
+        _ = lb3.send("save buy milk to my Physics note", to: lost3)
+        pump({ p3.jobs.isEmpty })
+        check("repair4 3: walking every tool of the run: only the harmless ones (timers, app open, music) pass; all others ask",
+              seen.walk.isEmpty)
+        check("repair4 3: the fixed risky tools, private reads (mail, contacts, calendar, files, agent messages) and Chrome reads ask",
+              seen.privateAsk && seen.chromeAsk)
+        check("repair4 3: note_save passes with the user's own text only", seen.noteOwn && seen.noteOther)
+        check("repair4 3: one yes covers that tool for the rest of the run (one question for two reads); another tool still asks",
+              seen.asked == 1 && seen.afterYes == .pass && seen.otherAfterYes == .ask(AgentRules.lostLine))
+        check("repair4 3: a yes to a Chrome screenshot does not cover typing (the computer tool is keyed by its action)",
+              seen.check == .pass && seen.check2 == .ask(AgentRules.lostLine))
+        _ = lb3.send("set a timer", to: part3)
+        pump({ p3.jobs.isEmpty })
+        check("repair4 3: with some rules left, a harmless tool goes to the reviewer; a private read still asks",
+              seen.check == .pass && rev3.calls == 1 && seen.check2 == .ask(AgentRules.lostLine))
+        check("repair4 3: the chat line and the dialog line say what asks (risky steps, private data, one yes)",
+              [AgentBots.droppedRulesLine(1), AgentRules.lostLine].allSatisfy { $0.contains("risky step") && $0.contains("private data") && $0.contains("one yes") }
+              && AgentBots.droppedRulesLine(1, all: true).contains("all of them were lost") && AgentBots.droppedRulesLine(1, all: true).contains("sheet")
+              && !AgentBots.droppedRulesLine(1).contains("every risky step"))
+
+        // MARK: 5. Locked files on delete; notices once until the state changes
+        let l5 = folder("locked-delete")
+        let goneID = UUID()
+        let badChat = "{ not a list"
+        write("[" + agentFile(goneID, "Gone") + "]", l5.appendingPathComponent("agents.json"))
+        let chat5 = l5.appendingPathComponent("chat-\(goneID.uuidString).json")
+        write(badChat, chat5)
+        chmod(l5.path, 0o555)
+        let lb5 = AgentBots(pool: makePool(), folder: l5)
+        chmod(l5.path, 0o755)
+        let noCopyAtLoad = bads(chat5).isEmpty && lb5.lockedFiles.contains(chat5)
+        let deleted5 = lb5.delete(goneID)
+        check("repair4 5: deleting an agent whose chat file is locked keeps a .bad copy (made now when the load couldn't make one)",
+              noCopyAtLoad && deleted5 && bads(chat5).count == 1 && bads(chat5).first.map(read) == badChat && !fm.fileExists(atPath: chat5.path))
+        let l5b = folder("locked-copied")
+        let gone2 = UUID()
+        write("[" + agentFile(gone2, "Gone") + "]", l5b.appendingPathComponent("agents.json"))
+        let mem5 = l5b.appendingPathComponent("memory-\(gone2.uuidString).json")
+        write("42", mem5)
+        let lb5b = AgentBots(pool: makePool(), folder: l5b)
+        _ = lb5b.delete(gone2)
+        check("repair4 5: a locked memory file copied at load: the delete keeps that one .bad copy",
+              bads(mem5).count == 1 && bads(mem5).first.map(read) == "42")
+        let l5c = folder("agents-locked")
+        let agents5 = l5c.appendingPathComponent("agents.json")
+        write("[" + agentFile(UUID(), "Merlin") + "]", agents5)
+        chmod(agents5.path, 0o000)
+        func lockedNoticeShown() -> Bool {
+            let b = AgentBots(pool: makePool(), folder: l5c)
+            return b.defaultBot.map { b.messages($0.id).contains { $0.text == AgentBots.botsFileLockedLine } } ?? false
+        }
+        let firstLaunch = lockedNoticeShown(), secondLaunch = lockedNoticeShown()
+        chmod(agents5.path, 0o644)
+        let fineLaunch = lockedNoticeShown()
+        chmod(agents5.path, 0o000)
+        let lockedAgain = lockedNoticeShown()
+        chmod(agents5.path, 0o644)
+        check("repair4 5: the agents-file notice shows one time; again only after the state changed (fine, then locked again)",
+              firstLaunch && !secondLaunch && !fineLaunch && lockedAgain)
+        let l5d = folder("rules-locked")
+        let ruled = UUID()
+        write("[" + agentFile(ruled, "Ruled", extra: ",\"rules\":[\"Ask before any spend\",5]") + "]", l5d.appendingPathComponent("agents.json"))
+        chmod(l5d.path, 0o555)
+        let r1 = AgentBots(pool: makePool(), folder: l5d).messages(ruled).filter { $0.text == AgentBots.droppedRulesLine(1) }.count
+        let r2 = AgentBots(pool: makePool(), folder: l5d).messages(ruled).filter { $0.text == AgentBots.droppedRulesLine(1) }.count
+        chmod(l5d.path, 0o755)
+        check("repair4 5: the dropped-rules line of a locked agents file shows one time, not at every launch", r1 == 1 && r2 == 0)
+
+        // MARK: 6. Event triggers: access at creation, failed reads during polls (fakes only: no real prompt or read)
+        final class Acc {
+            var cal: AgentEventAccess.State = .notAsked; var calYes = false; var calAsks = 0
+            var mailState: AgentEventAccess.State = .notAsked; var mailYes = false; var mailAsks: [Bool] = []
+            var running = true; var mailList: [AgentEvents.Mail]? = []; var mailReads = 0
+            var events: [AgentEvents.Event] = []; var files: [String]? = ["a.pdf"]; var fileReads = 0
+        }
+        let acc = Acc()
+        let access = AgentEventAccess(calendar: { acc.cal },
+                                      askCalendar: { acc.calAsks += 1; acc.cal = acc.calYes ? .granted : .denied; return acc.calYes },
+                                      mail: { ask in
+                                          acc.mailAsks.append(ask)
+                                          if ask && acc.mailState == .notAsked { acc.mailState = acc.mailYes ? .granted : .denied }
+                                          return acc.mailState })
+        let raw = AgentEventBackends(mailRunning: { acc.running }, recentMail: { acc.mailReads += 1; return acc.mailList }, mailText: { _ in nil },
+                                     events: { _, _ in acc.events }, files: { _ in acc.fileReads += 1; return acc.files })
+        let ev = AgentEventBackends.guarded(raw, access: access)
+        func prep(_ w: AgentWhen) -> String? { AgentEvents.prepare(w, access: access, backends: ev) }
+        let calNo = prep(.eventStart("any")), asks1 = acc.calAsks
+        acc.cal = .notAsked; acc.calYes = true
+        let calYes = prep(.eventStart("physics")), asks2 = acc.calAsks
+        acc.cal = .denied
+        let calDenied = prep(.eventStart("any"))
+        check("repair4 6a: Calendar is asked at creation (once, when not asked yet); a no or a denied access refuses with the Calendars line",
+              calNo == AgentEvents.calendarDeniedLine && asks1 == 1 && calYes == nil && asks2 == 2
+              && calDenied == AgentEvents.calendarDeniedLine && acc.calAsks == 2 && calNo?.contains("Privacy & Security → Calendars") == true)
+        acc.running = false
+        let mailClosed = prep(.mailFrom("tutor")), asksClosed = acc.mailAsks
+        acc.running = true
+        let mailNo = prep(.mailFrom("tutor")), firstAsk = acc.mailAsks.first
+        acc.mailState = .granted; acc.mailList = nil; acc.mailReads = 0
+        let mailUnread = prep(.mailFrom("tutor")), readsTried = acc.mailReads
+        acc.mailList = []
+        let mailOK = prep(.mailFrom("tutor"))
+        check("repair4 6a: Mail closed: refused with one line and no request; Mail open: the Automation request, then one test read (one retry)",
+              mailClosed == AgentEvents.mailClosedLine && asksClosed.isEmpty && mailNo == AgentEvents.mailDeniedLine && firstAsk == true
+              && mailUnread == AgentEvents.mailDeniedLine && readsTried == 2 && mailOK == nil && AgentEvents.mailDeniedLine.contains("Automation"))
+        let watchDir = folder("watched")
+        acc.files = nil
+        let folderNo = prep(.fileIn(watchDir.path)), noFolder = prep(.fileIn(watchDir.path + "/missing"))
+        acc.files = ["a.pdf"]
+        check("repair4 6a: a folder: the test read refuses with the Files and Folders line; a missing folder is refused; a readable one passes",
+              folderNo?.contains("Files and Folders") == true && noFolder?.hasPrefix("There is no folder") == true && prep(.fileIn(watchDir.path)) == nil)
+        // Creation in a user run (the creation dialog path): refused with one line in the chat, nothing set up.
+        let watcher = bots.create(name: "Watcher", role: "", model: "haiku")!
+        var prepared: [AgentWhen] = []
+        AgentBots.schedulePrepare = { w in prepared.append(w); return prep(w) }
+        acc.cal = .denied
+        plan.scripts["Watcher"] = { _, t in
+            t.schedules?.confirm = { _ in true }
+            seen.r = [t.call("schedule_task", ["task": "open my notes", "when": "event start physics"]).text]
+            return "ok"
+        }
+        run("every time a physics event starts, open my notes", watcher)
+        let refusedMade = bots.schedules.schedules.contains { $0.botID == watcher.id }
+        let refusedLine = bots.messages(watcher.id).contains { $0.text == AgentEvents.calendarDeniedLine }
+        acc.cal = .granted
+        run("every time a physics event starts, open my notes", watcher)
+        check("repair4 6a: a denied access at creation: no trigger and one chat line naming the setting; with access the trigger is made",
+              !refusedMade && refusedLine && seen.r.first?.contains("Nothing was set up") == false
+              && bots.schedules.schedules.contains { $0.botID == watcher.id } && prepared.count == 2)
+        // A run stopped while the access prompt waits sets nothing up.
+        let stopper = bots.create(name: "Stopper", role: "", model: "haiku")!
+        final class TB { var t: AgentTools? }
+        let tb = TB()
+        AgentBots.schedulePrepare = { _ in tb.t?.cancelled = true; return nil }
+        plan.scripts["Stopper"] = { _, t in
+            tb.t = t; t.schedules?.confirm = { _ in true }
+            seen.r = [t.call("schedule_task", ["task": "open my notes", "when": "event start maths"]).text]
+            return "ok"
+        }
+        run("every time a maths event starts, open my notes", stopper)
+        check("repair4 6a: a run stopped while the creation prompt waits sets nothing up",
+              !bots.schedules.schedules.contains { $0.botID == stopper.id })
+        AgentBots.schedulePrepare = savedPrepare
+        // Polls: a failed read moves nothing, backs off, and the third puts one line in the chat.
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/London")!
+        func at(_ s: String) -> Date {
+            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.calendar = cal; f.timeZone = cal.timeZone
+            f.dateFormat = "yyyy-MM-dd HH:mm"
+            return f.date(from: s)!
+        }
+        let pollStore = AgentScheduleStore(folder: folder("poll"))
+        let fileRoutine = AgentSchedule(botID: watcher.id, task: "sort the new files", when: .fileIn(watchDir.path), created: at("2026-12-02 12:00"))
+        _ = pollStore.add(fileRoutine)
+        var clock = at("2026-12-02 13:00")
+        final class Lines { var list: [String] = []; var runs: [String?] = [] }
+        let lines = Lines()
+        let sch = AgentScheduler(store: pollStore, events: ev, now: { clock }, calendar: cal) { _, data, _ in lines.runs.append(data); return (true, "") }
+        sch.postLine = { _, l in lines.list.append(l) }
+        let asksBeforePolls = (acc.calAsks, acc.mailAsks.filter { $0 }.count)
+        acc.files = nil; acc.fileReads = 0
+        func stored() -> AgentSchedule? { pollStore.schedules.first { $0.id == fileRoutine.id } }
+        sch.tick()
+        let fail1 = stored()
+        clock = at("2026-12-02 13:05"); sch.tick()
+        let readsInWait = acc.fileReads
+        clock = at("2026-12-02 13:16"); sch.tick()
+        clock = at("2026-12-02 14:17"); sch.tick()
+        let linesAt3 = lines.list
+        clock = at("2026-12-02 18:18"); sch.tick()
+        check("repair4 6b: a failed read keeps lastPoll and the cursor, counts, and waits 15 min, 1 h, then 4 h",
+              fail1?.lastPoll == nil && fail1?.seen == nil && fail1?.readFails == 1 && fail1?.waitUntil == at("2026-12-02 13:15")
+              && readsInWait == 1 && acc.fileReads == 4 && stored()?.readFails == 4 && stored()?.waitUntil == at("2026-12-02 22:18"))
+        check("repair4 6b: after 3 failed reads the agent's chat gets one line (not again at the 4th)",
+              linesAt3 == ["I cannot read the folder. Check the permission in System Settings > Privacy & Security."] && lines.list.count == 1
+              && AgentEvents.failedReadLine(.mailFrom("x")).hasPrefix("I cannot read Mail.") && AgentEvents.failedReadLine(.eventStart("x")).hasPrefix("I cannot read Calendar."))
+        acc.files = ["a.pdf"]
+        clock = at("2026-12-02 22:19"); sch.tick()
+        check("repair4 6b: a good read clears the count and moves lastPoll", stored()?.readFails == nil && stored()?.lastPoll == at("2026-12-02 22:19")
+              && stored()?.seen == ["a.pdf"])
+        // A calendar event during the outage is not lost.
+        let calStore = AgentScheduleStore(folder: folder("poll-cal"))
+        let calRoutine = AgentSchedule(botID: watcher.id, task: "open my notes", when: .eventStart("physics"), created: at("2026-12-02 12:00"))
+        _ = calStore.add(calRoutine)
+        clock = at("2026-12-02 13:00")
+        acc.cal = .granted; acc.events = []
+        let calSch = AgentScheduler(store: calStore, events: ev, now: { clock }, calendar: cal) { _, data, _ in lines.runs.append(data); return (true, "") }
+        calSch.tick()
+        acc.cal = .denied
+        clock = at("2026-12-02 13:01"); calSch.tick()
+        let calFail = calStore.schedules.first
+        acc.cal = .granted
+        acc.events = [AgentEvents.Event(id: "p1", title: "Physics lesson", start: at("2026-12-02 13:05"))]
+        lines.runs = []
+        clock = at("2026-12-02 13:17"); calSch.tick()
+        check("repair4 6b: a calendar event that started during a failed read fires at the next good read (the look-back stays)",
+              calFail?.lastPoll == at("2026-12-02 13:00") && calFail?.pendingSince != nil && calFail?.readFails == 1
+              && lines.runs.count == 1 && lines.runs.first??.contains("Physics lesson") == true)
+        // Mail during polls: no Automation request, a not-yet-allowed Mail is a failed read.
+        let mailStore = AgentScheduleStore(folder: folder("poll-mail"))
+        _ = mailStore.add(AgentSchedule(botID: watcher.id, task: "summarise it", when: .mailFrom("tutor"), created: at("2026-12-02 12:00")))
+        acc.mailState = .notAsked; acc.mailReads = 0
+        clock = at("2026-12-02 14:00")
+        AgentScheduler(store: mailStore, events: ev, now: { clock }, calendar: cal) { _, _, _ in (true, "") }.tick()
+        check("repair4 6c: no poll starts a permission request (Calendar asks and Mail asks unchanged); Mail not allowed yet is a failed read with no Mail read",
+              acc.calAsks == asksBeforePolls.0 && acc.mailAsks.filter { $0 }.count == asksBeforePolls.1 && acc.mailReads == 0
+              && mailStore.schedules.first?.readFails == 1 && mailStore.schedules.first?.lastPoll == nil)
+        check("repair4 6c: in a test run the live creation check is off (no real prompt from any test)",
+              AgentBots.schedulePrepare(.eventStart("any")) == nil && AgentBots.schedulePrepare(.mailFrom("x")) == nil)
         pool.bots = bots
     }
 }

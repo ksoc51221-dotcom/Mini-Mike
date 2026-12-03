@@ -171,7 +171,7 @@ enum AgentRules {
     }
     static let uncheckedLine = "Your rules: Merlin couldn't check this step against them, so it asks you."
     /// Repair 3, finding 4: the agent's rules could not all be read, and Merlin has not saved its sheet since.
-    static let lostLine = "Your rules: some of this agent's rules were lost, so each step asks you until you save the agent's sheet."
+    static let lostLine = "Your rules: some of this agent's rules were lost, so it asks you before a risky step or a read of your private data (one yes covers that tool for this task) until you save the agent's sheet."
     static let capLine = "Your rules: this task used its \(maxReviews) rule checks, so each step asks you."
 
     /// The forced dialog's title for a step (plain words, the tool's own names kept out where possible).

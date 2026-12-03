@@ -204,7 +204,16 @@ final class AgentBots: ObservableObject {
     /// Round 13, slice 6: the group chats (groups.json in the same folder). Only the Agents window changes them.
     let groups: AgentGroupStore
     /// Checks an event routine's source at creation (tests replace it).
-    nonisolated(unsafe) static var schedulePrepare: (AgentWhen) -> String? = AgentEvents.livePrepare
+    /// Repair 4, finding 6: the live check (it may show a macOS prompt) only in a normal launch; a test flag gets none.
+    nonisolated(unsafe) static var schedulePrepare: (AgentWhen) -> String? = { w in
+        Migration.isNormalLaunch(CommandLine.arguments) ? AgentEvents.livePrepare(w) : nil
+    }
+    /// Repair 4, finding 6: a fixed line in an agent's chat from the routine clock (the failed-read line).
+    func postRoutineLine(_ text: String, to id: UUID) {
+        guard bots.contains(where: { $0.id == id }) else { return }
+        append(AgentMessage(id: UUID(), role: .agent, text: text, date: Date(), state: .failed), to: id)
+        markUnread(id)
+    }
 
     let pool: AgentPool
     private let folder: URL
@@ -226,9 +235,11 @@ final class AgentBots: ObservableObject {
         if !bots.contains(where: { $0.name == AgentBot.defaultName }) {
             _ = create(name: AgentBot.defaultName, role: "Your everyday helper", model: "sonnet")
         }
-        if botsLockedNotice, let b = defaultBot {
+        // Repair 4, finding 5: one time until the state changes (a launch with the file fine clears it).
+        if botsLockedNotice, newNotice("agents-locked"), let b = defaultBot {
             append(AgentMessage(id: UUID(), role: .agent, text: Self.botsFileLockedLine, date: Date()), to: b.id)
         }
+        Self.noticeStore.set(Array(noticesNow).sorted(), forKey: noticeKey)
     }
 
     static var defaultFolder: URL {
@@ -250,7 +261,8 @@ final class AgentBots: ObservableObject {
     func create(name: String, role: String = "", model: String = "sonnet") -> AgentBot? {
         let n = Self.clean(name)
         guard !n.isEmpty, bots.count < Self.maxBots, bot(named: n) == nil,
-              role.trimmingCharacters(in: .whitespacesAndNewlines).count <= AgentSuggest.maxRole else { return nil }
+              role.trimmingCharacters(in: .whitespacesAndNewlines).count <= AgentSuggest.maxRole,
+              AgentSuggest.roleSecret(role, old: nil) == nil else { return nil }
         let b = AgentBot(id: UUID(), name: n, role: role.trimmingCharacters(in: .whitespacesAndNewlines),
                          model: AgentBot.models.contains(model) ? model : "sonnet", created: Date())
         bots.append(b)
@@ -281,6 +293,8 @@ final class AgentBots: ObservableObject {
     @discardableResult
     func update(_ id: UUID, name: String? = nil, role: String? = nil, model: String? = nil) -> Bool {
         guard let i = bots.firstIndex(where: { $0.id == id }) else { return false }
+        // Repair 4, finding 4: the role is checked first (a refusal changes nothing), with the suggestion's secret check.
+        if let role, AgentSuggest.roleSecret(role, old: bots[i].role) != nil { return false }
         if let name {
             let n = Self.clean(name)
             guard !n.isEmpty, bot(named: n).map({ $0.id == id }) ?? true else { return false }
@@ -307,17 +321,47 @@ final class AgentBots: ObservableObject {
         deletedBots.insert(id)
         if let job = runningJob(id) { pool.stop(job.id) }
         // Pre-install review 5: its rules as they are now stay with the routines it made for other agents.
-        schedules.freezeCreator(id, rules: b.rules ?? [])
+        schedules.freezeCreator(id, rules: b.rules ?? [], unchecked: b.rulesUnchecked == true)
         bots.removeAll { $0.id == id }
         chats[id] = nil
-        try? FileManager.default.removeItem(at: chatFile(id))
+        removeKeepingBad(chatFile(id))
         memory[id] = nil
-        try? FileManager.default.removeItem(at: memoryFile(id))
+        removeKeepingBad(memoryFile(id))
         schedules.removeAll(bot: id)
         groups.removeMember(id)
         unread[id] = nil
         saveBots()
         return true
+    }
+
+    /// Repair 4, finding 5: a locked chat or memory file keeps a .bad copy when its agent is deleted (the copy is
+    /// made now if the load could not make one); without a copy the file stays where it is.
+    private func removeKeepingBad(_ url: URL) {
+        let fm = FileManager.default
+        if lockedFiles.contains(url) {
+            let prefix = url.lastPathComponent + ".bad-"
+            let copied = ((try? fm.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []).contains { $0.hasPrefix(prefix) }
+            guard copied || AgentFileDrops.keepBadCopy(of: url) != nil else { return }
+            lockedFiles.remove(url)
+        }
+        try? fm.removeItem(at: url)
+    }
+
+    /// Repair 4, finding 5: where the notices already shown are kept (by the folder), so a notice whose state did not
+    /// change since the last launch is not shown again. Tests set their own store.
+    nonisolated(unsafe) static var noticeStore: UserDefaults = Migration.isNormalLaunch(CommandLine.arguments)
+        ? .standard : (UserDefaults(suiteName: "merlin.agents.notices.flagged") ?? .standard)
+    private var noticeKey: String { "merlin.agents.notices." + folder.path }
+    /// The notices of this load (their keys), and the ones shown at the last launch.
+    private var noticesNow: Set<String> = []
+    private lazy var noticesBefore: Set<String> = Set(Self.noticeStore.stringArray(forKey: noticeKey) ?? [])
+
+    /// True the first time a notice's state is seen (shown at no launch since it began); it is kept as shown.
+    private func newNotice(_ key: String) -> Bool {
+        let before = noticesBefore
+        noticesNow.insert(key)
+        Self.noticeStore.set(Array(noticesNow).sorted(), forKey: noticeKey)
+        return !before.contains(key)
     }
 
     /// The agent with this name (case and spaces don't matter).
@@ -355,6 +399,8 @@ final class AgentBots: ObservableObject {
         var time: TimeInterval
         /// Repair 2, R1: the caller's rules (its whole chain's).
         var rules: [String] = []
+        /// Repair 4, finding 2: the caller's lost-rules state travels with its rules.
+        var rulesUnchecked = false
         var onEnd: (AgentJobView) -> Void
     }
 
@@ -429,8 +475,12 @@ final class AgentBots: ObservableObject {
         let chatPrivate = !flaggedTexts.isEmpty
         // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
         // routine under the rules of the agent whose chat made it, read now; a handoff goes to "Merlin", the starter.
-        let creatorRules: [String] = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
-            .map { s in s.creatorRules ?? rules(s.creator ?? s.botID) } ?? []
+        let routineSched = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
+        let creatorRules: [String] = routineSched.map { s in s.creatorRules ?? rules(s.creator ?? s.botID) } ?? []
+        // Repair 4, finding 2: the lost-rules state goes with the rules (a frozen copy, or the creator's now).
+        let creatorUnchecked: Bool = routineSched.map { s in
+            s.creatorRules != nil ? s.creatorRulesUnchecked == true : bots.first { $0.id == (s.creator ?? s.botID) }?.rulesUnchecked == true
+        } ?? false
         let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, b.rules ?? []])
         let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: chatShown, facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
@@ -466,7 +516,7 @@ final class AgentBots: ObservableObject {
         opts.rules = runRules
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer
         // Repair 3, finding 4: lost rules Merlin has not checked: every risky step asks.
-        opts.rulesUnchecked = b.rulesUnchecked == true
+        opts.rulesUnchecked = b.rulesUnchecked == true || ask?.rulesUnchecked == true || creatorUnchecked
         // The tool only in an attended run, and only for a task Merlin's typed words of this run name.
         if attended {
             opts.taughtLookup = { [weak self] name in
@@ -729,7 +779,9 @@ final class AgentBots: ObservableObject {
         guard let i = bots.firstIndex(where: { $0.id == bot }) else { return "This agent is gone." }
         var list = bots[i].taught ?? []
         let steps = AgentTaughtRules.steps(from: text)
-        if let why = AgentTaughtRules.problem(name: name, steps: steps, others: list.filter { $0.id != editing }) { return why }
+        // Repair 4, finding 1: an edit checks only the lines it changed for secrets.
+        let before = editing.flatMap { e in list.first { $0.id == e } }.map { [$0.name] + $0.steps } ?? []
+        if let why = AgentTaughtRules.problem(name: name, steps: steps, others: list.filter { $0.id != editing }, unchanged: before) { return why }
         let n = AgentTaughtRules.cleanName(name)
         if let editing, let j = list.firstIndex(where: { $0.id == editing }) {
             list[j].name = n
@@ -791,7 +843,7 @@ final class AgentBots: ObservableObject {
     static func droppedRulesLine(_ n: Int, all: Bool = false) -> String {
         let what = all ? "This agent's rules couldn't be read, so all of them were lost"
             : "\(n == 1 ? "One of this agent's rules" : "\(n) of this agent's rules") couldn't be read and \(n == 1 ? "was" : "were") dropped"
-        return what + ". Until you open the agent's sheet and save it, every risky step of this agent asks you first."
+        return what + ". Until you open the agent's sheet and save it, this agent asks you before each risky step and before it reads your private data (one yes covers that tool for the rest of the task)."
     }
 
     private func saveMemory(_ id: UUID) {
@@ -924,7 +976,8 @@ final class AgentBots: ObservableObject {
                 }
             }
             // Pre-install review 3: a dropped rule is said in the agent's chat (once: the cleaned file no longer has it).
-            if let c = bots.first(where: { $0.id == b.id }), c.droppedRules > 0 {
+            if let c = bots.first(where: { $0.id == b.id }), c.droppedRules > 0,
+               newNotice("rules-\(b.id.uuidString)-\(c.droppedRules)-\(c.allRulesLost)") {
                 append(AgentMessage(id: UUID(), role: .agent, text: Self.droppedRulesLine(c.droppedRules, all: c.allRulesLost), date: Date()), to: b.id)
                 markUnread(b.id)
             }

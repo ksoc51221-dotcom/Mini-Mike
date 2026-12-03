@@ -33,6 +33,8 @@ struct AgentAskCaller {
     var name: String
     /// Repair 2, R1: the rules the caller runs under (its chain's and its own): the asked agent runs under them too.
     var rules: [String] = []
+    /// Repair 4, finding 2: the caller's run is in the lost-rules state: the asked agent asks too.
+    var rulesUnchecked = false
 }
 
 enum AgentAsk {
@@ -110,6 +112,7 @@ extension AgentBots {
             let from = info.botID.flatMap { id in bots.first { $0.id == id }?.name } ?? info.name
             let setup = AskSetup(from: from, parent: caller, chain: info.chain + [info.botID].compactMap { $0 }, marks: marks,
                                  budget: info.moneyLeft, time: info.timeLeft - AgentAsk.margin, rules: info.rules,
+                                 rulesUnchecked: info.rulesUnchecked,
                                  onEnd: { job in w.lock.lock(); w.job = job; w.lock.unlock(); w.sem.signal() })
             w.bot = b
             w.limit = info.timeLeft + AgentAsk.waitSlack

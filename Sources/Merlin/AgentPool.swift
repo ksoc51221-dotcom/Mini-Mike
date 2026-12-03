@@ -382,7 +382,7 @@ final class AgentPool: ObservableObject {
         if let t = opts.timeCap { limit = min(limit, t) }
         let time = limit - (loops[caller]?.elapsed ?? 0)
         return AgentAskCaller(origin: opts.origin ?? .user, botID: job.botID, chain: opts.chain, busy: callees[caller] != nil,
-                              moneyLeft: money, timeLeft: time, name: job.name, rules: opts.rules)
+                              moneyLeft: money, timeLeft: time, name: job.name, rules: opts.rules, rulesUnchecked: opts.rulesUnchecked)
     }
 
     /// The marks of a job that ended (once): its caller takes them.
