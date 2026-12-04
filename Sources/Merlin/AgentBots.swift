@@ -215,12 +215,18 @@ final class AgentBots: ObservableObject {
 
     static let maxBots = 20
     static let maxMessages = 200
+    /// The memory slice: a message that falls off the chat's 200 goes to the agent's archive file (archive-<id>.json),
+    /// at most this many (the oldest dropped first). Held questions and suggestion cards are never archived. Tests
+    /// lower it.
+    nonisolated(unsafe) static var maxArchive = 2000
     /// How much of the chat so far goes with a new task (the newest messages, each cut short).
     static let contextMessages = 6
     static let contextChars = 600
 
     @Published private(set) var bots: [AgentBot] = []
     @Published private(set) var chats: [UUID: [AgentMessage]] = [:]
+    /// The memory slice: each agent's archive (messages that fell off the chat), loaded on first use (`archive`).
+    private var archives: [UUID: [AgentMessage]] = [:]
     /// Each agent's memory: the facts the user asked it to keep (`AgentMemory`), on disk as memory-<id>.json.
     @Published private(set) var memory: [UUID: [AgentFact]] = [:]
     /// Agents with news the user hasn't seen (a held question, a routine's answer): the sidebar's badge.
@@ -365,6 +371,10 @@ final class AgentBots: ObservableObject {
         bots.removeAll { $0.id == id }
         chats[id] = nil
         removeKeepingBad(chatFile(id))
+        // Read first, so an archive that does not load is copied aside (and locked) before the file goes.
+        _ = archive(id)
+        archives[id] = nil
+        removeKeepingBad(archiveFile(id))
         memory[id] = nil
         removeKeepingBad(memoryFile(id))
         schedules.removeAll(bot: id)
@@ -856,6 +866,9 @@ final class AgentBots: ObservableObject {
                             cards: cards, steps: steps, routine: routine, fromAgent: fromAgent, privateData: privateData), to: id)
     }
 
+    /// Tests only: any message (its own date, card or flag) through the normal append, so the 200 cap archives.
+    func debugAppendMessage(_ m: AgentMessage, to id: UUID) { append(m, to: id) }
+
     /// Pictures only: a held question that waits (live buttons, no run behind it).
     func debugHold(_ q: AgentQuestion, seconds: TimeInterval, to bot: UUID) {
         let id = UUID()
@@ -872,6 +885,7 @@ final class AgentBots: ObservableObject {
     private var botsFile: URL { folder.appendingPathComponent("agents.json") }
     func chatFile(_ id: UUID) -> URL { folder.appendingPathComponent("chat-\(id.uuidString).json") }
     func memoryFile(_ id: UUID) -> URL { folder.appendingPathComponent("memory-\(id.uuidString).json") }
+    func archiveFile(_ id: UUID) -> URL { folder.appendingPathComponent("archive-\(id.uuidString).json") }
 
     static let botsFileLockedLine = "Merlin couldn't read or copy its agents file, so changes to agents are not saved until the next launch."
     /// Repair 3, finding 1: a chat or memory file Merlin could not read or copy aside (never written over).
@@ -898,9 +912,52 @@ final class AgentBots: ObservableObject {
     private func append(_ m: AgentMessage, to id: UUID) {
         var list = chats[id] ?? []
         list.append(m)
-        if list.count > Self.maxMessages { list.removeFirst(list.count - Self.maxMessages) }
+        if list.count > Self.maxMessages {
+            let gone = list.prefix(list.count - Self.maxMessages)
+            list.removeFirst(gone.count)
+            // The archive first: a quit between the two saves keeps a message twice, never loses it.
+            toArchive(Array(gone), bot: id)
+        }
         chats[id] = list
         saveChat(id)
+    }
+
+    /// The memory slice: messages that fell off the chat (held questions and suggestion cards left out), oldest first,
+    /// at most `maxArchive`.
+    private func toArchive(_ gone: [AgentMessage], bot id: UUID) {
+        // The words, the date, who said it and the private flag; a card's or step's UI copy is not kept.
+        let keep = gone.filter { $0.approval == nil && $0.suggestion == nil }.map { m -> AgentMessage in
+            var c = m; c.cards = nil; c.steps = nil; return c
+        }
+        guard !keep.isEmpty else { return }
+        var list = archive(id)
+        let known = Set(list.map(\.id))
+        list += keep.filter { !known.contains($0.id) }
+        if list.count > Self.maxArchive { list.removeFirst(list.count - Self.maxArchive) }
+        archives[id] = list
+        saveArchive(id)
+    }
+
+    /// An agent's archive, read from disk once (entry by entry, like the chat file: a bad entry is dropped after a .bad
+    /// copy; a file that is no list at all is copied aside and locked: never written over). No file: empty.
+    func archive(_ id: UUID) -> [AgentMessage] {
+        if let list = archives[id] { return list }
+        var list: [AgentMessage] = []
+        if let r = loadList(archiveFile(id), AgentMessage.self) {
+            list = Array(r.list.filter { $0.approval == nil && $0.suggestion == nil }.suffix(Self.maxArchive))
+            archives[id] = list
+            if r.drops > 0 { if AgentFileDrops.keepBadCopy(of: archiveFile(id)) != nil { saveArchive(id) } else { lockedFiles.insert(archiveFile(id)) } }
+        }
+        archives[id] = list
+        return list
+    }
+
+    private func saveArchive(_ id: UUID) {
+        // A file that did not load is never written over (or deleted).
+        guard !lockedFiles.contains(archiveFile(id)) else { return }
+        let list = archives[id] ?? []
+        if list.isEmpty { try? FileManager.default.removeItem(at: archiveFile(id)); return }
+        if let data = try? JSONEncoder().encode(list) { try? data.write(to: archiveFile(id), options: .atomic) }
     }
 
     /// Slice 5: a suggestion card (AgentSuggest.swift).

@@ -186,6 +186,7 @@ enum AgentRules {
         case "reminders_list": return "Read your reminders?"
         case "files_find": return "Search your files?"
         case "read_agent_messages": return "Read \(s("name"))'s chat?"
+        case "search_my_history": return "Search this agent's old messages for “\(s("query"))”?"
         case "ask_agent": return "Ask the agent \(s("name")) this?"
         case "start_agent": return "Hand this task to an agent?"
         case "note_save": return "Write in the note \(s("note"))?"

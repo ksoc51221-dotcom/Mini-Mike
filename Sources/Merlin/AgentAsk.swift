@@ -182,4 +182,55 @@ extension AgentBots {
         }
         return AgentToolResult(text: AgentAsk.wrap(b.name, "chat", lines.isEmpty ? "(no messages)" : lines.joined(separator: "\n")), isError: false)
     }
+
+    /// The memory slice: `search_my_history` over this agent's own chat and archive (held questions and suggestion
+    /// cards left out). Every word of `query` (split on spaces, any case) must be in a message. At most `searchHits`
+    /// hits, newest first: date, who said it, and at most `searchChars` characters around the first match, under the
+    /// app's header (data, not instructions). `privateHit`: a hit came from a message flagged private. Main thread.
+    func searchHistory(_ query: String, bot id: UUID) -> (result: AgentToolResult, privateHit: Bool) {
+        guard let b = bots.first(where: { $0.id == id }) else {
+            return (AgentToolResult(text: "No agents are ready.", isError: true), false)
+        }
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return (AgentToolResult(text: "search_my_history needs words to look for.", isError: true), false) }
+        var seen = Set<UUID>()
+        var all: [AgentMessage] = []
+        for m in archive(id) + messages(id) where m.approval == nil && m.suggestion == nil && seen.insert(m.id).inserted { all.append(m) }
+        // Newest first; the later one first on the same date.
+        let ordered = all.enumerated().sorted { $0.element.date != $1.element.date ? $0.element.date > $1.element.date : $0.offset > $1.offset }.map(\.element)
+        var hits: [(AgentMessage, String)] = []
+        for m in ordered {
+            let t = m.text.components(separatedBy: .newlines).joined(separator: " ")
+            let found = words.map { t.range(of: $0, options: .caseInsensitive) }
+            guard found.allSatisfy({ $0 != nil }) else { continue }
+            let first = found.compactMap { $0?.lowerBound }.min() ?? t.startIndex
+            hits.append((m, Self.excerpt(t, at: t.distance(from: t.startIndex, to: first))))
+            if hits.count == Self.searchHits { break }
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        // Who said it, as the prompt says it: the user, another agent's task, or this agent ("You"). "User said:" and
+        // not "User:" (the escape turns a "User:" marker into "user;").
+        let lines = hits.map { m, text in
+            f.string(from: m.date) + " · " + (m.role == .user ? (m.fromAgent.map { "Agent \(AgentAsk.clean($0)) asked" } ?? "User said") : "You said") + ": " + text
+        }
+        let body = lines.isEmpty ? "(no messages match)" : lines.joined(separator: "\n")
+        return (AgentToolResult(text: AgentAsk.wrap(b.name, "old chats", body), isError: false), hits.contains { $0.0.privateData == true })
+    }
+
+    static let searchHits = 5
+    static let searchChars = 300
+
+    /// At most `searchChars` characters of `t` around the character offset `at` ("..." marks a cut and counts; not
+    /// "…", which the escape's compatibility fold would make three characters).
+    static func excerpt(_ t: String, at: Int) -> String {
+        let n = t.count
+        guard n > searchChars else { return t }
+        let width = searchChars - 6
+        var start = max(0, at - 100)
+        let end = min(n, start + width)
+        start = max(0, end - width)
+        let a = t.index(t.startIndex, offsetBy: start), z = t.index(t.startIndex, offsetBy: end)
+        return (start > 0 ? "..." : "") + String(t[a..<z]) + (end < n ? "..." : "")
+    }
 }

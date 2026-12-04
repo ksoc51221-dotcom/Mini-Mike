@@ -464,6 +464,13 @@ final class AgentPool: ObservableObject {
                 let read = { bots?.readChat(name, last: last) ?? AgentToolResult(text: "No agents are ready.", isError: true) }
                 return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
             }
+            // The memory slice: the run's own agent only (a job with no agent gets no tool).
+            if let botID = job.botID {
+                tools.searchHistory = { [weak bots] query in
+                    let search = { bots?.searchHistory(query, bot: botID) ?? (AgentToolResult(text: "No agents are ready.", isError: true), false) }
+                    return Thread.isMainThread ? search() : DispatchQueue.main.sync(execute: search)
+                }
+            }
         }
         jobTools[id] = tools
         unattendedMoney[id] = moneyUnattended
