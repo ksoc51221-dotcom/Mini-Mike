@@ -827,7 +827,7 @@ struct AgentChatView: View {
                     .background(Ink.container, in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 16,
                                                                           bottomTrailingRadius: 16, topTrailingRadius: 16, style: .continuous))
                     if let cards = m.cards, !cards.isEmpty { cardGrid(cards, play: play) }
-                    if AgentSelfTaught.offers(m) { saveAsTask(m) }
+                    if AgentSelfTaught.offers(m, in: store.messages(bot.id)) { saveAsTask(m) }
                 }
                 .frame(maxWidth: 540, alignment: .leading)
                 Spacer(minLength: 40)
@@ -1862,7 +1862,7 @@ extension AgentsWindow {
             // Slice A: a suggested NEW taught task (every step shown, all added lines), under an answer with "Save as a task".
             store.debugAppend(.user, "find two sources for paragraph 3 and add them to my Essay note", to: essay.id)
             store.debugAppend(.agent, "I added two sources for paragraph 3 to your **Essay** note.", cost: 0.03,
-                              steps: ["Searching “minimum wage employment evidence”", "Checked by your rules", "Reading: econlib.org",
+                              steps: ["Searching: minimum wage employment evidence", "Checked by your rules", "Reading: econlib.org",
                                       "Reading: britannica.com", "Writing in Essay"], to: essay.id)
             card("new:Find essay sources", "", "Search the web for evidence on the paragraph's claim\nRead the two best sources\n"
                  + "Write each source with its link in my Essay note", "You asked for sources three times this week.", web: true, .open)

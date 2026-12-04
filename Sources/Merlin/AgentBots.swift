@@ -598,8 +598,10 @@ final class AgentBots: ObservableObject {
             // An empty role counts as read (there is nothing to cut).
             let roleWhole = b.role.count <= AgentSuggest.maxRole && (b.role.isEmpty || prompt.contains(b.role))
             opts.roleRead = roleWhole ? AgentSuggest.sha(b.role) : nil
+            // Repair A1, fault 2: a NEW task only from Merlin's own run in this chat (no routine, no quick-loop handoff).
+            let mayProposeNew = origin == .user && handoff == nil
             opts.suggest = { [weak self] call in
-                self?.suggest(call, bot: id, job: ref.job) ?? AgentToolResult(text: "No agents are ready.", isError: true)
+                self?.suggest(call, bot: id, job: ref.job, mayProposeNew: mayProposeNew) ?? AgentToolResult(text: "No agents are ready.", isError: true)
             }
         }
         // An unattended run's questions wait here, in this agent's chat.

@@ -62,6 +62,8 @@ enum AgentSuggest {
     /// Repair 3, finding 6: the fixed refusal of a private run.
     static let privateRefusal = "Not suggested: this task used private data, so it can't suggest changes. Suggest in a later task that reads no private data."
     static let outOfDateLine = "This text changed after the suggestion. Nothing was changed."
+    /// Repair A1, fault 2: the refusal of `new:` in a routine, a handoff or any run Merlin didn't start in this chat.
+    static let newOnlyUserLine = "only a task the user starts in this agent's chat can suggest a new taught task. You may still suggest a change to your role or to a taught task you read in full."
     static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. If the steps you just did make a task the user will likely ask for again, you may instead suggest it as a new taught task (target new:<short name>, the steps one a line). It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
 
     static func sha(_ s: String) -> String { SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined() }
@@ -187,7 +189,9 @@ extension AgentBots {
 
     /// The tool's call (main thread): checks everything, then posts the card in this agent's chat ONLY. The line is
     /// for the model. It never changes the role or a taught task.
-    func suggest(_ c: AgentSuggestCall, bot id: UUID, job: UUID?) -> AgentToolResult {
+    /// Repair A1, fault 2: `mayProposeNew` only for Merlin's own run in this agent's chat (a user run, not a handoff,
+    /// an asked agent or a group run); a routine keeps the role and `taught:` targets only.
+    func suggest(_ c: AgentSuggestCall, bot id: UUID, job: UUID?, mayProposeNew: Bool = false) -> AgentToolResult {
         func no(_ why: String) -> AgentToolResult { AgentToolResult(text: "Not suggested: " + why, isError: true) }
         guard let b = bots.first(where: { $0.id == id }) else { return no("this agent is gone.") }
         let target = c.target.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -227,20 +231,17 @@ extension AgentBots {
         } else if target.lowercased().hasPrefix("new:") {
             // Slice A: a new taught task from the steps this run did. Same gates as above (who may suggest, a private
             // run, one a run, 5 open); the steps go through the Teach sheet's rules now and `teach` again on Apply.
+            // Repair A1, fault 2: only Merlin's own run in this agent's chat may propose a whole new task.
+            guard mayProposeNew else { return no(AgentSuggest.newOnlyUserLine) }
             let name = AgentTaughtRules.cleanName(String(target.dropFirst(4)))
             let list = b.taught ?? []
-            if let t = list.first(where: { $0.name.lowercased() == name.lowercased() }) {
-                // A name in use: the card is an edit of that task, with the old and the new steps as a diff.
-                if AgentTaughtRules.steps(from: c.newText).contains(where: { !t.steps.contains($0) && AgentMemory.holdsSecret($0) }) {
-                    return no("the text can't hold a password, a code or a card number.")
-                }
-                if let why = AgentSuggest.taughtProblem(c.newText, task: t, others: list.filter { $0.id != t.id }) { return no(why) }
-                s.target = "taught:" + t.name; s.taughtID = t.id
-                s.baseText = AgentSuggest.text(t); s.baseHash = AgentTaughtRules.hash(t)
-            } else {
-                if let why = AgentSuggest.newTaskProblem(name: name, text: c.newText, others: list) { return no(why) }
-                s.target = "new:" + name
+            // Repair A1, fault 1: a name in use is refused (never an edit card: that would skip the read-in-full check).
+            let key = AgentTaughtRules.nameKey(name)
+            if list.contains(where: { AgentTaughtRules.nameKey($0.name) == key }) {
+                return no("A task with that name exists. Read it in full and use taught:\(name).")
             }
+            if let why = AgentSuggest.newTaskProblem(name: name, text: c.newText, others: list) { return no(why) }
+            s.target = "new:" + name
         } else {
             return no("the target is “role”, “taught:<name>” or “new:<name>”. Rules can't be suggested; the user types them.")
         }
