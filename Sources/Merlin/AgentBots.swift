@@ -150,6 +150,9 @@ struct AgentMessage: Identifiable, Codable, Equatable {
     /// Round 13, slice 5: an agent's suggested change (a card with Apply / Dismiss). Not conversation: it never goes
     /// into a prompt or another agent's read. Optional: older files lack it.
     var suggestion: AgentSuggestion? = nil
+    /// Repair A2: a task the quick loop handed over (`start_agent`): model-written text, not Merlin's own words, so no
+    /// "Save as a task" under its answer. Optional: older files lack it (false).
+    var handoff: Bool? = nil
 }
 
 /// Pre-install review 1: a message is read field by field. A bad card drops only that card; a bad held question or
@@ -189,6 +192,7 @@ extension AgentMessage {
         routine = opt(String.self, .routine)
         fromAgent = opt(String.self, .fromAgent)
         privateData = opt(Bool.self, .privateData)
+        handoff = opt(Bool.self, .handoff)
     }
 }
 
@@ -542,7 +546,7 @@ final class AgentBots: ObservableObject {
         // Slice 6: Merlin's group message stays in the group (not in this agent's chat).
         if group == nil {
             append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
-                                privateData: taskPrivate ? true : nil), to: id)
+                                privateData: taskPrivate ? true : nil, handoff: handoff != nil ? true : nil), to: id)
         }
         var opts = AgentPool.JobOptions()
         opts.model = b.model
