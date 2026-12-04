@@ -570,6 +570,7 @@ extension FeatureTests {
         agentSelfTaughtChecks(check, mail: fakeMail, mac: fakeMac)
         agentChatSearchChecks(check, mail: fakeMail, mac: fakeMac)
         agentRepairA1Checks(check, mail: fakeMail, mac: fakeMac)
+        agentRepairB1Checks(check, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6588,7 +6589,8 @@ extension FeatureTests {
         fill(jl, o.id, 205)
         let jText = (try? String(contentsOf: jl.archiveFile(o.id), encoding: .utf8)) ?? ""
         check("chatsearch: an archive that is no list is copied aside, locked and never written over",
-              jEmpty && jText == junk && bad(jl.archiveFile(o.id)) && jl.lockedFiles.contains(jl.archiveFile(o.id)) && jl.archive(o.id).count == 6)
+              jEmpty && jText == junk && bad(jl.archiveFile(o.id)) && jl.lockedFiles.contains(jl.archiveFile(o.id)) && jl.archive(o.id).isEmpty
+              && jl.messages(o.id).count == 206)
         let lossyDir = folder("lossy")
         let lb = AgentBots(pool: makePool(), folder: lossyDir)
         let l = lb.create(name: "Lossy", role: "", model: "haiku")!
@@ -6725,5 +6727,155 @@ extension FeatureTests {
               dr.steps == want && !AgentSelfTaught.offers(fewAfter, in: [typed, fewAfter])
               && AgentSelfTaught.draft(ans(["Reading: bad host/with path", "Reading: " + String(repeating: "a", count: 254)]), in: []).steps == ["Read a web page"])
         pool.bots = bots
+    }
+}
+
+// MARK: Repair B1: the four review faults of slice B (archive save failures, the load cap, the search query cap and accents)
+
+extension FeatureTests {
+    static func agentRepairB1Checks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
+        AgentDialog.hidden = true
+        let savedCap = AgentBots.maxArchive
+        defer { AgentDialog.hidden = false; AgentBots.maxArchive = savedCap }
+        AgentBots.maxArchive = 2000
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-repairB1-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        let suite = "merlin.repairB1.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        func newTools() -> AgentTools {
+            AgentTools(runner: runner, confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) },
+                       trackTitle: { _ in nil }, mail: mail, mac: mac)
+        }
+        func makePool() -> AgentPool {
+            let p = AgentPool(profile: .worker, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+            p.makeRunner = { _ in let r = FakeAgentRunner(script: { _, _ in "ok" }); r.cost = 0; return r }
+            return p
+        }
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func msg(_ role: AgentMessage.Role, _ text: String, _ minute: Int) -> AgentMessage {
+            AgentMessage(id: UUID(), role: role, text: text, date: base.addingTimeInterval(Double(minute) * 60))
+        }
+        func fill(_ bots: AgentBots, _ id: UUID, _ n: Int, from: Int = 0) {
+            for i in from..<(from + n) { bots.debugAppendMessage(msg(i % 2 == 0 ? .user : .agent, "filler \(i)", i), to: id) }
+        }
+        func texts(_ list: [AgentMessage]) -> [String] { list.map(\.text) }
+        func fillers(_ r: Range<Int>) -> [String] { r.map { "filler \($0)" } }
+        func diskArchive(_ url: URL) -> [String] {
+            guard let data = try? Data(contentsOf: url), let list = try? JSONDecoder().decode([AgentMessage].self, from: data) else { return [] }
+            return texts(list)
+        }
+        let junk = "{not json"
+
+        // MARK: A: an archive that did not load (locked) keeps the overflow in the chat
+        let lockDir = folder("locked")
+        let lb0 = AgentBots(pool: makePool(), folder: lockDir)
+        let lk = lb0.create(name: "Locked", role: "", model: "haiku")!
+        try? Data(junk.utf8).write(to: lb0.archiveFile(lk.id))
+        let lb = AgentBots(pool: makePool(), folder: lockDir)
+        fill(lb, lk.id, 205)
+        let lockedText = (try? String(contentsOf: lb.archiveFile(lk.id), encoding: .utf8)) ?? ""
+        let lbAgain = AgentBots(pool: makePool(), folder: lockDir)
+        check("repairB1: A: a locked archive keeps every overflow message in the chat (none lost), also after a reload",
+              lb.lockedFiles.contains(lb.archiveFile(lk.id)) && lockedText == junk
+              && texts(lb.messages(lk.id)) == fillers(0..<205) && texts(lbAgain.messages(lk.id)) == fillers(0..<205))
+        // The archive file is fixed by hand: the next load moves the whole overflow into it, and the chat is back at 200.
+        try? Data("[]".utf8).write(to: lb.archiveFile(lk.id))
+        let lbFixed = AgentBots(pool: makePool(), folder: lockDir)
+        let lbFixedAgain = AgentBots(pool: makePool(), folder: lockDir)
+        check("repairB1: A: once the archive loads again, the kept overflow moves into it and the chat is back at 200",
+              texts(lbFixed.messages(lk.id)) == fillers(5..<205) && diskArchive(lbFixed.archiveFile(lk.id)) == fillers(0..<5)
+              && texts(lbFixedAgain.messages(lk.id)) == fillers(5..<205) && texts(lbFixedAgain.archive(lk.id)) == fillers(0..<5))
+
+        // MARK: A: a failed archive write (not locked) keeps the overflow in the chat until a later save works
+        let wDir = folder("unwritable")
+        let wb = AgentBots(pool: makePool(), folder: wDir)
+        let w = wb.create(name: "Writer", role: "", model: "haiku")!
+        _ = wb.archive(w.id) // no file: an empty archive, read once (not locked)
+        let wFile = wb.archiveFile(w.id)
+        try? fm.createDirectory(at: wFile.appendingPathComponent("block"), withIntermediateDirectories: true)
+        fill(wb, w.id, 201)
+        var isDir: ObjCBool = false
+        let stillDir = fm.fileExists(atPath: wFile.path, isDirectory: &isDir) && isDir.boolValue
+        check("repairB1: A: an archive write that fails keeps the overflow message in the chat",
+              stillDir && !wb.lockedFiles.contains(wFile) && texts(wb.messages(w.id)) == fillers(0..<201))
+        try? fm.removeItem(at: wFile)
+        fill(wb, w.id, 1, from: 201)
+        let wRead = AgentBots(pool: makePool(), folder: wDir)
+        check("repairB1: A: the next save that works moves the whole overflow into the archive",
+              texts(wb.messages(w.id)) == fillers(2..<202) && texts(wb.archive(w.id)) == fillers(0..<2)
+              && diskArchive(wFile) == fillers(0..<2) && texts(wRead.messages(w.id)) == fillers(2..<202))
+
+        // MARK: B: a chat file over 200 at load sends the dropped part to the archive (cards dropped as before)
+        let bDir = folder("load")
+        let bb0 = AgentBots(pool: makePool(), folder: bDir)
+        let bl = bb0.create(name: "Loader", role: "", model: "haiku")!
+        let held = AgentMessage(id: UUID(), role: .agent, text: "Send it?", date: base,
+                                approval: AgentApproval(title: "Send it?", detail: "x", yes: "Send", no: "Don't", deadline: base))
+        let sugg = AgentMessage(id: UUID(), role: .agent, text: "A better role", date: base.addingTimeInterval(1),
+                                suggestion: AgentSuggestion(target: "role", taughtID: nil, reason: "r", baseText: "", baseHash: "", newText: "n",
+                                                            readWeb: false, readPrivate: false, status: .open))
+        let big = [held, sugg] + (0..<203).map { i in msg(i % 2 == 0 ? .user : .agent, "filler \(i)", 2 + i) }
+        if let data = try? JSONEncoder().encode(big) { try? data.write(to: bb0.chatFile(bl.id), options: .atomic) }
+        let bb = AgentBots(pool: makePool(), folder: bDir)
+        let onDisk = (try? JSONDecoder().decode([AgentMessage].self, from: Data(contentsOf: bb.chatFile(bl.id)))) ?? []
+        check("repairB1: B: at load, the messages past 200 go to the archive (held and suggestion cards dropped), not lost",
+              texts(bb.messages(bl.id)) == fillers(3..<203) && texts(bb.archive(bl.id)) == fillers(0..<3)
+              && diskArchive(bb.archiveFile(bl.id)) == fillers(0..<3) && texts(onDisk) == fillers(3..<203))
+
+        // MARK: C: the query is cut to 10 words and 200 characters, and the answer says so
+        let cDir = folder("query")
+        let cb = AgentBots(pool: makePool(), folder: cDir)
+        let cq = cb.create(name: "Query", role: "", model: "haiku")!
+        cb.debugAppendMessage(msg(.user, "alpha bravo charlie delta echo foxtrot golf hotel india juliet", 0), to: cq.id)
+        cb.debugAppendMessage(msg(.user, "long " + String(repeating: "q", count: 200) + " end", 1), to: cq.id)
+        let t = newTools()
+        var opts = AgentPool.JobOptions()
+        opts.origin = .user
+        AgentPool.configure(t, task: "x", options: opts)
+        t.searchHistory = { q in cb.searchHistory(q, bot: cq.id) }
+        let many = t.call("search_my_history", ["query": "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima"])
+        check("repairB1: C: a query over 10 words is cut to the first 10, and the answer says so (outside the data block)",
+              !many.isError && many.text.contains("foxtrot golf hotel india juliet") && !many.text.contains("(no messages match)")
+              && many.text.hasPrefix("Your search was cut to the first 10 words.\n[From agent Query · old chats"))
+        let longQ = t.call("search_my_history", ["query": String(repeating: "q", count: 250)])
+        check("repairB1: C: a query over 200 characters is cut to the first 200, and the answer says so",
+              !longQ.isError && longQ.text.contains("long qqq") && longQ.text.hasPrefix("Your search was cut to the first 200 characters.\n[From agent"))
+        let short = t.call("search_my_history", ["query": "alpha juliet"])
+        check("repairB1: C: a query within the caps is not cut and gets no note",
+              !short.isError && short.text.hasPrefix("[From agent Query · old chats") && short.text.contains("alpha bravo"))
+
+        // MARK: D: any accent
+        cb.debugAppendMessage(msg(.user, "Под ёлкой лежит подарок", 2), to: cq.id)
+        cb.debugAppendMessage(msg(.agent, "Meet at the Café Lumière at noon", 3), to: cq.id)
+        check("repairB1: D: the search ignores accents (\"елкой\" finds \"ёлкой\", \"cafe lumiere\" finds \"Café Lumière\")",
+              cb.searchHistory("елкой", bot: cq.id).result.text.contains("Под ёлкой") && cb.searchHistory("CAFE lumiere", bot: cq.id).result.text.contains("Café Lumière")
+              && cb.searchHistory("ёлкой", bot: cq.id).result.text.contains("Под ёлкой"))
+
+        // MARK: Guard: an overflow of cards only still trims while the archive is locked (cards are never archived)
+        let gDir = folder("cards")
+        let gb0 = AgentBots(pool: makePool(), folder: gDir)
+        let g = gb0.create(name: "Cards", role: "", model: "haiku")!
+        try? Data(junk.utf8).write(to: gb0.archiveFile(g.id))
+        let gb = AgentBots(pool: makePool(), folder: gDir)
+        _ = gb.archive(g.id) // read now, so it is locked before the card falls off
+        gb.debugAppendMessage(held, to: g.id)
+        fill(gb, g.id, 200, from: 1)
+        check("repairB1: a held card that falls off is dropped as before, also while the archive is locked",
+              gb.lockedFiles.contains(gb.archiveFile(g.id)) && texts(gb.messages(g.id)) == fillers(1..<201))
     }
 }

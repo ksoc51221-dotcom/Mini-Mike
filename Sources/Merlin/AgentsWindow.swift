@@ -450,7 +450,7 @@ struct AgentChatView: View {
                 ScrollView {
                     // Repair 6: a VStack, not a LazyVStack. Under a long answer the LazyVStack's prefetch queued a new layout
                     // transaction after each one (LazyLayoutViewCache.signalPrefetch), so the main thread never got free and
-                    // the next run never started. A chat holds at most 200 messages (AgentBots.maxMessages).
+                    // the next run never started. A chat holds at most 200 messages (AgentBots.maxMessages), more only while its archive can't be saved.
                     VStack(alignment: .leading, spacing: 12) {
                         if messages.isEmpty && job == nil { empty }
                         ForEach(messages) { m in

@@ -915,29 +915,35 @@ final class AgentBots: ObservableObject {
         var list = chats[id] ?? []
         list.append(m)
         if list.count > Self.maxMessages {
-            let gone = list.prefix(list.count - Self.maxMessages)
-            list.removeFirst(gone.count)
-            // The archive first: a quit between the two saves keeps a message twice, never loses it.
-            toArchive(Array(gone), bot: id)
+            // The archive first: a quit between the two saves keeps a message twice, never loses it. Repair B1, A: an
+            // archive that did not save (locked, or the write failed) keeps the overflow in the chat (more than 200 for a
+            // while); the next save that works moves all of it.
+            let gone = Array(list.prefix(list.count - Self.maxMessages))
+            if toArchive(gone, bot: id) { list.removeFirst(gone.count) }
         }
         chats[id] = list
         saveChat(id)
     }
 
     /// The memory slice: messages that fell off the chat (held questions and suggestion cards left out), oldest first,
-    /// at most `maxArchive`.
-    private func toArchive(_ gone: [AgentMessage], bot id: UUID) {
+    /// at most `maxArchive`. True: the archive file holds them (or nothing was left to keep), so the chat may drop them.
+    /// False: the archive did not save; the archive in memory stays as on disk and the caller keeps the messages.
+    @discardableResult
+    private func toArchive(_ gone: [AgentMessage], bot id: UUID) -> Bool {
         // The words, the date, who said it and the private flag; a card's or step's UI copy is not kept.
         let keep = gone.filter { $0.approval == nil && $0.suggestion == nil }.map { m -> AgentMessage in
             var c = m; c.cards = nil; c.steps = nil; return c
         }
-        guard !keep.isEmpty else { return }
-        var list = archive(id)
+        guard !keep.isEmpty else { return true }
+        let before = archive(id)
+        var list = before
         let known = Set(list.map(\.id))
         list += keep.filter { !known.contains($0.id) }
         if list.count > Self.maxArchive { list.removeFirst(list.count - Self.maxArchive) }
         archives[id] = list
-        saveArchive(id)
+        if saveArchive(id) { return true }
+        archives[id] = before
+        return false
     }
 
     /// An agent's archive, read from disk once (entry by entry, like the chat file: a bad entry is dropped after a .bad
@@ -954,12 +960,23 @@ final class AgentBots: ObservableObject {
         return list
     }
 
-    private func saveArchive(_ id: UUID) {
+    /// True only when the archive file really holds `archives[id]` (an empty archive: no file).
+    @discardableResult
+    private func saveArchive(_ id: UUID) -> Bool {
         // A file that did not load is never written over (or deleted).
-        guard !lockedFiles.contains(archiveFile(id)) else { return }
+        let url = archiveFile(id)
+        guard !lockedFiles.contains(url) else { return false }
         let list = archives[id] ?? []
-        if list.isEmpty { try? FileManager.default.removeItem(at: archiveFile(id)); return }
-        if let data = try? JSONEncoder().encode(list) { try? data.write(to: archiveFile(id), options: .atomic) }
+        if list.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return !FileManager.default.fileExists(atPath: url.path)
+        }
+        do {
+            try JSONEncoder().encode(list).write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Slice 5: a suggestion card (AgentSuggest.swift).
@@ -1059,8 +1076,17 @@ final class AgentBots: ObservableObject {
         for b in saved {
             // Pre-install review 1: each message and each fact on its own (a bad card drops only itself).
             if let r = loadList(chatFile(b.id), AgentMessage.self) {
-                chats[b.id] = Array(r.list.suffix(Self.maxMessages))
+                // Repair B1, B: the messages past 200 go to the archive (the same path as a new message's overflow); if
+                // it did not save, they stay in the chat.
+                var list = r.list
+                var trimmed = false
+                if list.count > Self.maxMessages {
+                    let gone = Array(list.prefix(list.count - Self.maxMessages))
+                    if toArchive(gone, bot: b.id) { list.removeFirst(gone.count); trimmed = true }
+                }
+                chats[b.id] = list
                 if r.drops > 0 { if AgentFileDrops.keepBadCopy(of: chatFile(b.id)) != nil { saveChat(b.id) } else { lockedFiles.insert(chatFile(b.id)) } }
+                else if trimmed { saveChat(b.id) }
             }
             if let r = loadList(memoryFile(b.id), AgentFact.self) {
                 memory[b.id] = Array(r.list.suffix(AgentMemory.maxFacts))

@@ -605,8 +605,18 @@ final class AgentTools {
     /// Call it off the main thread (the tool server does); tests call it on the main thread. An unattended run's
     /// thread carries the unattended mark for the whole call: a dialog outside `asking` says no.
     func call(_ name: String, _ args: [String: Any]) -> AgentToolResult {
-        let r = AgentHold.unattended(origin.isUnattended) { callTool(name, args) }
+        // Repair B1, C: a search query is cut before anything sees it (the rule check, its question, the search), so
+        // the user is asked about the query that runs; the answer says it was cut (outside the data block).
+        var args = args
+        var cutNote: String?
+        if name == "search_my_history", let q = args["query"] as? String {
+            let c = AgentBots.cappedQuery(q)
+            args["query"] = c.query
+            cutNote = c.note
+        }
+        var r = AgentHold.unattended(origin.isUnattended) { callTool(name, args) }
         if !r.isError { makeCards(name, args, r.text) }
+        if let cutNote, !r.isError { r = AgentToolResult(text: cutNote + "\n" + r.text, isError: false) }
         return r
     }
 

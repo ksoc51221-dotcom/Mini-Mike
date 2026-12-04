@@ -184,7 +184,7 @@ extension AgentBots {
     }
 
     /// The memory slice: `search_my_history` over this agent's own chat and archive (held questions and suggestion
-    /// cards left out). Every word of `query` (split on spaces, any case) must be in a message. At most `searchHits`
+    /// cards left out). Every word of `query` (split on spaces, any case, any accent: "cafe" finds "café") must be in a message. At most `searchHits`
     /// hits, newest first: date, who said it, and at most `searchChars` characters around the first match, under the
     /// app's header (data, not instructions). `privateHit`: a hit came from a message flagged private. Main thread.
     func searchHistory(_ query: String, bot id: UUID) -> (result: AgentToolResult, privateHit: Bool) {
@@ -201,7 +201,7 @@ extension AgentBots {
         var hits: [(AgentMessage, String)] = []
         for m in ordered {
             let t = m.text.components(separatedBy: .newlines).joined(separator: " ")
-            let found = words.map { t.range(of: $0, options: .caseInsensitive) }
+            let found = words.map { t.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) }
             guard found.allSatisfy({ $0 != nil }) else { continue }
             let first = found.compactMap { $0?.lowerBound }.min() ?? t.startIndex
             hits.append((m, Self.excerpt(t, at: t.distance(from: t.startIndex, to: first))))
@@ -220,6 +220,24 @@ extension AgentBots {
 
     static let searchHits = 5
     static let searchChars = 300
+    /// Repair B1, C: a query longer than this is cut (words first, then characters), and the answer says so.
+    static let searchMaxWords = 10
+    static let searchMaxQueryChars = 200
+
+    /// The query as searched: at most `searchMaxWords` words, then at most `searchMaxQueryChars` characters. `note`:
+    /// the line the answer starts with when it was cut (nil: not cut).
+    static func cappedQuery(_ query: String) -> (query: String, note: String?) {
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        var q = words.prefix(searchMaxWords).joined(separator: " ")
+        var cuts: [String] = []
+        if words.count > searchMaxWords { cuts.append("the first \(searchMaxWords) words") }
+        if q.count > searchMaxQueryChars {
+            q = String(q.prefix(searchMaxQueryChars)).trimmingCharacters(in: .whitespaces)
+            cuts.append("the first \(searchMaxQueryChars) characters")
+        }
+        guard !cuts.isEmpty else { return (query, nil) }
+        return (q, "Your search was cut to " + cuts.joined(separator: ", then to ") + ".")
+    }
 
     /// At most `searchChars` characters of `t` around the character offset `at` ("..." marks a cut and counts; not
     /// "…", which the escape's compatibility fold would make three characters).
