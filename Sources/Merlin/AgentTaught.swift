@@ -236,7 +236,7 @@ enum AgentSelfTaught {
     static func offers(_ m: AgentMessage, in chat: [AgentMessage]) -> Bool {
         guard m.role == .agent, m.state == .done, m.approval == nil, m.suggestion == nil, m.privateData != true,
               let i = chat.firstIndex(where: { $0.id == m.id }), let task = chat[..<i].last(where: { $0.role == .user }),
-              task.routine == nil, task.fromAgent == nil, task.privateData != true, task.handoff != true else { return false }
+              task.routine == nil, task.fromAgent == nil, task.privateData != true, task.handoff == false else { return false }
         return steps(m.steps ?? []).count >= minSteps
     }
 

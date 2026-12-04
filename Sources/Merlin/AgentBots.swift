@@ -150,8 +150,9 @@ struct AgentMessage: Identifiable, Codable, Equatable {
     /// Round 13, slice 5: an agent's suggested change (a card with Apply / Dismiss). Not conversation: it never goes
     /// into a prompt or another agent's read. Optional: older files lack it.
     var suggestion: AgentSuggestion? = nil
-    /// Repair A2: a task the quick loop handed over (`start_agent`): model-written text, not Merlin's own words, so no
-    /// "Save as a task" under its answer. Optional: older files lack it (false).
+    /// Repair A2/A3: false = Merlin typed this task in the agent's own chat; true = the quick loop handed it over
+    /// (`start_agent`, model-written text). "Save as a task" shows only under an answer to a false one. Optional: older
+    /// files and other task kinds lack it, and then no button shows.
     var handoff: Bool? = nil
 }
 
@@ -546,7 +547,10 @@ final class AgentBots: ObservableObject {
         // Slice 6: Merlin's group message stays in the group (not in this agent's chat).
         if group == nil {
             append(AgentMessage(id: UUID(), role: .user, text: task, date: Date(), routine: routine, fromAgent: ask?.from,
-                                privateData: taskPrivate ? true : nil, handoff: handoff != nil ? true : nil), to: id)
+                                privateData: taskPrivate ? true : nil,
+                                // Repair A3: explicit both ways. false only for Merlin's own typed task in this chat; true for a
+                                // hand-off; nil (no button) for a routine, event or asked agent's task.
+                                handoff: handoff != nil ? true : (origin == .user && ask == nil && routine == nil ? false : nil)), to: id)
         }
         var opts = AgentPool.JobOptions()
         opts.model = b.model
@@ -869,7 +873,8 @@ final class AgentBots: ObservableObject {
     func debugAppend(_ role: AgentMessage.Role, _ text: String, cost: Double? = nil, cards: [AgentCard]? = nil, steps: [String]? = nil,
                      routine: String? = nil, fromAgent: String? = nil, privateData: Bool? = nil, to id: UUID) {
         append(AgentMessage(id: UUID(), role: role, text: text, date: Date(), state: role == .agent ? .done : nil, costUSD: cost,
-                            cards: cards, steps: steps, routine: routine, fromAgent: fromAgent, privateData: privateData), to: id)
+                            cards: cards, steps: steps, routine: routine, fromAgent: fromAgent, privateData: privateData,
+                            handoff: role == .user && routine == nil && fromAgent == nil ? false : nil), to: id)
     }
 
     /// Tests only: any message (its own date, card or flag) through the normal append, so the 200 cap archives.
