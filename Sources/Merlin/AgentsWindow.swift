@@ -431,6 +431,8 @@ struct AgentChatView: View {
     @State private var sendBursts = 0
     /// The answer of a long task that just ended well: its mark gets the small celebration.
     @State private var celebrate: UUID?
+    /// Slice A: the "Save as a task" draft open in the Teach sheet (one sheet for the whole chat, not one per row).
+    @State private var saveDraft: AgentSelfTaught.Draft?
 
     /// Exactly these four, for every agent (a click fills the field; it doesn't send).
     static let quickStarts = ["Plan my study tonight", "Reply to my newest message", "Find sources for my essay", "What is on my calendar tomorrow"]
@@ -493,6 +495,7 @@ struct AgentChatView: View {
             if AgentsWindow.isOpen { store.markRead(bot.id) }
         }
         .onChange(of: messages.last?.id) { _, id in celebrateIfLong(messages.last, id: id) }
+        .sheet(item: $saveDraft) { d in AgentTeachSheet(store: store, bot: bot.id, task: nil, draft: d) }
     }
 
     /// The small celebration: once, for an answer of a task that ran over 20 s and ended well, while the window is open.
@@ -824,6 +827,7 @@ struct AgentChatView: View {
                     .background(Ink.container, in: UnevenRoundedRectangle(topLeadingRadius: 4, bottomLeadingRadius: 16,
                                                                           bottomTrailingRadius: 16, topTrailingRadius: 16, style: .continuous))
                     if let cards = m.cards, !cards.isEmpty { cardGrid(cards, play: play) }
+                    if AgentSelfTaught.offers(m) { saveAsTask(m) }
                 }
                 .frame(maxWidth: 540, alignment: .leading)
                 Spacer(minLength: 40)
@@ -865,6 +869,24 @@ struct AgentChatView: View {
                 .padding(.leading, 6)
             }
         }
+    }
+
+    /// Slice A: "Save as a task": opens the Teach sheet with a draft from this run's steps (built in code). Nothing is
+    /// kept until Merlin clicks Save there.
+    private func saveAsTask(_ m: AgentMessage) -> some View {
+        Button { saveDraft = AgentSelfTaught.draft(m, in: store.messages(bot.id)) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "text.badge.plus").font(.system(size: 10, weight: .semibold))
+                Text("Save as a task").font(Font.geist(11.5, .medium))
+            }
+            .foregroundStyle(Ink.onVariant)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Ink.container.opacity(0.7), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressStyle())
+        .help("Teach these steps as a task you can ask for by name")
+        .accessibilityLabel("Save as a task")
     }
 
     /// The result cards: two columns, each a kind icon on a tinted tile, the title, the subtitle and two lines of detail.
@@ -1495,6 +1517,8 @@ struct AgentTeachSheet: View {
     @ObservedObject var store: AgentBots
     let bot: UUID
     let task: AgentTaught?
+    /// Slice A: a "Save as a task" draft (a new task; every step shown, nothing kept until Save).
+    var draft: AgentSelfTaught.Draft? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var steps = ""
@@ -1502,7 +1526,14 @@ struct AgentTeachSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(task == nil ? "Teach a task" : "Edit \(task?.name ?? "")").font(Font.geist(15, .semibold))
+            Text(draft != nil ? "Save as a task" : (task == nil ? "Teach a task" : "Edit \(task?.name ?? "")")).font(Font.geist(15, .semibold))
+            if let draft {
+                // Slice A: the steps came from a run (a web page or a mail it read can plant words in them).
+                Text(draft.privateData ? "This task read private data. Check each step before you save: the steps guide later tasks."
+                                       : "Made from this task's steps. Check each one before you save: the steps guide later tasks.")
+                    .font(Font.geist(11.5)).foregroundStyle(draft.privateData ? Color.orange : Ink.onVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TextField("Name (for example: Weekly report)", text: $name).textFieldStyle(.roundedBorder)
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $steps).accessibilityLabel("Steps")
@@ -1516,7 +1547,7 @@ struct AgentTeachSheet: View {
                         .allowsHitTesting(false)
                 }
             }
-            .frame(height: 150)
+            .frame(height: editorHeight)
             .background(Ink.container, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Ink.outline.opacity(0.18), lineWidth: 1))
             Text("Up to \(AgentTaughtRules.maxSteps) steps. The steps are a guide: the agent still asks before it sends, adds or clicks. No passwords or codes.")
@@ -1539,9 +1570,21 @@ struct AgentTeachSheet: View {
         .padding(18)
         .frame(width: 400)
         .onAppear {
-            name = task?.name ?? ""
-            steps = task?.steps.joined(separator: "\n") ?? ""
+            name = draft?.name ?? task?.name ?? ""
+            steps = draft?.steps.joined(separator: "\n") ?? task?.steps.joined(separator: "\n") ?? ""
         }
+    }
+
+    /// Slice A: a draft's editor grows with its text so every step shows at once (about 52 characters a line at this
+    /// width); a typed task keeps the compact 150.
+    private var editorHeight: CGFloat {
+        guard draft != nil else { return 150 }
+        return Self.draftEditorHeight(steps)
+    }
+
+    static func draftEditorHeight(_ text: String) -> CGFloat {
+        let lines = AgentTaughtRules.steps(from: text).reduce(0) { $0 + max(1, Int((Double($1.count) / 52).rounded(.up))) }
+        return min(max(150, CGFloat(lines) * 17 + 16), 560)
     }
 }
 
@@ -1604,11 +1647,15 @@ extension AgentsWindow {
     /// `Merlin --agentsshot <png>`: the window drawn off screen with sample agents (for review pictures). Writes three
     /// pictures: <png> (an agent at work, with its chat), <png>-empty.png (a new agent) and <png>-dark.png.
     /// The Teach sheet and the Taught list, drawn side by side (a sheet can't show in an off-screen window).
-    private static func drawTeach(store: AgentBots, bot: AgentBot, dark: Bool = false, rules: Bool = false, to out: URL) {
-        let size = rules ? NSSize(width: 460, height: 700) : NSSize(width: 860, height: 380)
+    private static func drawTeach(store: AgentBots, bot: AgentBot, dark: Bool = false, rules: Bool = false,
+                                  draft: AgentSelfTaught.Draft? = nil, to out: URL) {
+        let size = rules ? NSSize(width: 460, height: 700) : (draft != nil ? NSSize(width: 440, height: 820) : NSSize(width: 860, height: 380))
         let view = ThemedRoot {
             HStack(alignment: .top, spacing: 20) {
-                if rules {
+                if let draft {
+                    // Slice A: "Save as a task": the sheet with a draft from a run's steps, every step shown.
+                    AgentTeachSheet(store: store, bot: bot.id, task: nil, draft: draft)
+                } else if rules {
                     // Round 13, slice 4: the edit sheet with its Rules field.
                     AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _ in true }
                 } else {
@@ -1812,6 +1859,13 @@ extension AgentsWindow {
                  + "Count the words against the limit\nList spelling mistakes\nList the three most important fixes first\nWrite the list in my Essay note\n"
                  + "Say how long the fixes should take",
                  "Each time I list a weak paragraph you ask why, and claims without a source were the main problem today.", web: true, .open)
+            // Slice A: a suggested NEW taught task (every step shown, all added lines), under an answer with "Save as a task".
+            store.debugAppend(.user, "find two sources for paragraph 3 and add them to my Essay note", to: essay.id)
+            store.debugAppend(.agent, "I added two sources for paragraph 3 to your **Essay** note.", cost: 0.03,
+                              steps: ["Searching “minimum wage employment evidence”", "Checked by your rules", "Reading: econlib.org",
+                                      "Reading: britannica.com", "Writing in Essay"], to: essay.id)
+            card("new:Find essay sources", "", "Search the web for evidence on the paragraph's claim\nRead the two best sources\n"
+                 + "Write each source with its link in my Essay note", "You asked for sources three times this week.", web: true, .open)
         }
         // Round 13, slice 6: a group chat (mention chips, answers with marks, the hint, a refusal, one member thinking)
         // and an empty group.
@@ -1869,6 +1923,14 @@ extension AgentsWindow {
             drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))
             drawTeach(store: store, bot: tutor, rules: true, to: URL(fileURLWithPath: base + "-rules.png"))
             drawTeach(store: store, bot: tutor, dark: true, rules: true, to: URL(fileURLWithPath: base + "-rules-dark.png"))
+            // Slice A: a long draft (12 steps, some of them long) so the picture shows the editor grow; one private.
+            let long = (1...12).map { i in i % 3 == 0
+                ? "Step \(i): read the newest page of the source and write its main claim, its date and its author in my Essay note under Sources"
+                : "Step \(i): search the web for evidence on the claim" }
+            drawTeach(store: store, bot: tutor, draft: AgentSelfTaught.Draft(name: "Find essay sources", steps: long, privateData: false),
+                      to: URL(fileURLWithPath: base + "-teach-draft.png"))
+            drawTeach(store: store, bot: tutor, dark: true, draft: AgentSelfTaught.Draft(name: "Find essay sources", steps: Array(long.prefix(5)), privateData: true),
+                      to: URL(fileURLWithPath: base + "-teach-draft-dark.png"))
             // The New and Edit sheets with the Model list closed and open, light and dark.
             for dark in [false, true] {
                 let t = dark ? "-dark" : ""

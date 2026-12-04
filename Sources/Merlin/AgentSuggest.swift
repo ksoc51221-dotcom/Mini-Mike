@@ -11,7 +11,7 @@ import Foundation
 /// A suggestion card, kept on its chat message (`AgentMessage.suggestion`).
 struct AgentSuggestion: Codable, Equatable {
     enum Status: String, Codable { case open, applied, dismissed, outOfDate }
-    /// "role" or "taught:<name>".
+    /// "role", "taught:<name>" or (slice A) "new:<name>" for a new taught task made from the run's own steps.
     var target: String
     /// The taught task's id (nil for the role): a rename or a delete makes the card out of date.
     var taughtID: UUID?
@@ -29,8 +29,13 @@ struct AgentSuggestion: Codable, Equatable {
 
     var isRole: Bool { target == "role" }
     var taughtName: String? { target.hasPrefix("taught:") ? String(target.dropFirst(7)) : nil }
-    /// "role" or "taught task Weekly report".
-    var title: String { "Suggested change to " + (taughtName.map { "taught task \($0)" } ?? "role") }
+    /// Slice A: the name of a suggested NEW taught task (nil: a change to the role or to a task that exists).
+    var newTaskName: String? { target.hasPrefix("new:") ? String(target.dropFirst(4)) : nil }
+    /// "role", "taught task Weekly report" or "Suggested new taught task Weekly report".
+    var title: String {
+        if let n = newTaskName { return "Suggested new taught task \(n)" }
+        return "Suggested change to " + (taughtName.map { "taught task \($0)" } ?? "role")
+    }
     var diff: [AgentSuggest.Line] { AgentSuggest.diff(baseText, newText) }
 }
 
@@ -57,7 +62,7 @@ enum AgentSuggest {
     /// Repair 3, finding 6: the fixed refusal of a private run.
     static let privateRefusal = "Not suggested: this task used private data, so it can't suggest changes. Suggest in a later task that reads no private data."
     static let outOfDateLine = "This text changed after the suggestion. Nothing was changed."
-    static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
+    static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. If the steps you just did make a task the user will likely ask for again, you may instead suggest it as a new taught task (target new:<short name>, the steps one a line). It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
 
     static func sha(_ s: String) -> String { SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined() }
 
@@ -105,10 +110,26 @@ enum AgentSuggest {
         if text.count > maxTaught { return "The new steps can have at most \(maxTaught) characters." }
         let steps = AgentTaughtRules.steps(from: text)
         if let why = AgentTaughtRules.problem(name: task.name, steps: steps, others: others, strictName: false) { return why }
+        return formatProblem(text)
+    }
+
+    /// The text must be exactly the steps the sheet would keep (so what shows is what is written).
+    static func formatProblem(_ text: String) -> String? {
+        let steps = AgentTaughtRules.steps(from: text)
         if steps.joined(separator: "\n") != text || steps.contains(where: { AgentEvents.inline($0) != $0 }) {
             return "Write the steps one a line, with no empty lines, extra spaces or hidden characters."
         }
         return nil
+    }
+
+    /// Slice A: why a NEW taught task can't be suggested (nil: it can): the Teach sheet's own rules (the strict name
+    /// rule, a name in use, 1 to 20 steps, the step and total lengths, the secret check on every line), the room for
+    /// one more task, and the exact one-a-line text.
+    static func newTaskProblem(name: String, text: String, others: [AgentTaught]) -> String? {
+        if text.count > maxTaught { return "The new steps can have at most \(maxTaught) characters." }
+        if others.count >= AgentTaughtRules.maxTasks { return "This agent keeps \(AgentTaughtRules.maxTasks) taught tasks already." }
+        if let why = AgentTaughtRules.problem(name: name, steps: AgentTaughtRules.steps(from: text), others: others) { return why }
+        return formatProblem(text)
     }
 
     /// One line of the diff.
@@ -156,6 +177,10 @@ extension AgentBots {
     /// The current text and hash of a suggestion's target (nil: the taught task is gone or renamed).
     private func current(_ s: AgentSuggestion, bot: AgentBot) -> (text: String, hash: String)? {
         if s.isRole { return (bot.role, AgentSuggest.sha(bot.role)) }
+        // Slice A: a new task's card is out of date once a task with its name exists (made in the sheet or by another card).
+        if let n = s.newTaskName {
+            return (bot.taught ?? []).contains { $0.name.lowercased() == n.lowercased() } ? nil : ("", "")
+        }
         guard let t = (bot.taught ?? []).first(where: { $0.id == s.taughtID }), t.name == s.taughtName else { return nil }
         return (AgentSuggest.text(t), AgentTaughtRules.hash(t))
     }
@@ -199,8 +224,25 @@ extension AgentBots {
             if let why = AgentSuggest.taughtProblem(c.newText, task: t, others: list.filter { $0.id != t.id }) { return no(why) }
             s.target = "taught:" + t.name; s.taughtID = t.id
             s.baseText = AgentSuggest.text(t); s.baseHash = AgentTaughtRules.hash(t)
+        } else if target.lowercased().hasPrefix("new:") {
+            // Slice A: a new taught task from the steps this run did. Same gates as above (who may suggest, a private
+            // run, one a run, 5 open); the steps go through the Teach sheet's rules now and `teach` again on Apply.
+            let name = AgentTaughtRules.cleanName(String(target.dropFirst(4)))
+            let list = b.taught ?? []
+            if let t = list.first(where: { $0.name.lowercased() == name.lowercased() }) {
+                // A name in use: the card is an edit of that task, with the old and the new steps as a diff.
+                if AgentTaughtRules.steps(from: c.newText).contains(where: { !t.steps.contains($0) && AgentMemory.holdsSecret($0) }) {
+                    return no("the text can't hold a password, a code or a card number.")
+                }
+                if let why = AgentSuggest.taughtProblem(c.newText, task: t, others: list.filter { $0.id != t.id }) { return no(why) }
+                s.target = "taught:" + t.name; s.taughtID = t.id
+                s.baseText = AgentSuggest.text(t); s.baseHash = AgentTaughtRules.hash(t)
+            } else {
+                if let why = AgentSuggest.newTaskProblem(name: name, text: c.newText, others: list) { return no(why) }
+                s.target = "new:" + name
+            }
         } else {
-            return no("the target is “role” or “taught:<name>”. Rules can't be suggested; the user types them.")
+            return no("the target is “role”, “taught:<name>” or “new:<name>”. Rules can't be suggested; the user types them.")
         }
         guard s.newText != s.baseText else { return no("the new text is the same as the old one.") }
         appendSuggestion(AgentMessage(id: UUID(), role: .agent, text: s.title, date: Date(), jobID: job, suggestion: s), to: id)
@@ -221,6 +263,10 @@ extension AgentBots {
         if s.isRole {
             if let why = AgentSuggest.roleProblem(s.newText) { return why }
             setRole(s.newText, bot: id, now: now)
+        } else if let n = s.newTaskName {
+            // Slice A: only through the Teach sheet's own save (every rule again, and the 20-task limit).
+            if let why = AgentSuggest.newTaskProblem(name: n, text: s.newText, others: b.taught ?? []) { return why }
+            if let why = teach(name: n, steps: s.newText, bot: id, editing: nil, now: now) { return why }
         } else {
             let list = b.taught ?? []
             guard let t = list.first(where: { $0.id == s.taughtID }) else { return AgentSuggest.outOfDateLine }

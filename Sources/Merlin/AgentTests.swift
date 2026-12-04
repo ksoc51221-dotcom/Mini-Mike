@@ -567,6 +567,7 @@ extension FeatureTests {
         agentRepair3Checks(check, mail: fakeMail, mac: fakeMac)
         agentRepair4Checks(check, mail: fakeMail, mac: fakeMac)
         agentModelChecks(check, mail: fakeMail, mac: fakeMac)
+        agentSelfTaughtChecks(check, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6025,6 +6026,275 @@ extension FeatureTests {
               && mailStore.schedules.first?.readFails == 1 && mailStore.schedules.first?.lastPoll == nil)
         check("repair4 6c: in a test run the live creation check is off (no real prompt from any test)",
               AgentBots.schedulePrepare(.eventStart("any")) == nil && AgentBots.schedulePrepare(.mailFrom("x")) == nil)
+        pool.bots = bots
+    }
+}
+
+// MARK: Slice A: self-made taught tasks (a new-task suggestion card, "Save as a task"); fakes and temp folders only
+
+extension FeatureTests {
+    static func agentSelfTaughtChecks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
+        AgentDialog.hidden = true
+        defer { AgentDialog.hidden = false }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-selftaught-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        func write(_ text: String, _ url: URL) { try? Data(text.utf8).write(to: url) }
+        let suite = "merlin.selftaught.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        func newTools() -> AgentTools {
+            AgentTools(runner: runner, confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) },
+                       trackTitle: { _ in nil }, mail: mail, mac: mac)
+        }
+        typealias Script = (FakeAgentRunner, AgentTools) -> String
+        final class Plan { var scripts: [String: Script] = [:] }
+        let plan = Plan()
+        func makePool() -> AgentPool {
+            let p = AgentPool(profile: .worker, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+            p.makeRunner = { job in let r = FakeAgentRunner(script: plan.scripts[job.name] ?? { _, _ in "ok" }); r.cost = 0; return r }
+            let cal = Calendar.current
+            p.now = { cal.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) ?? Date() }
+            return p
+        }
+        let pool = makePool()
+        func pump(_ done: () -> Bool, _ limit: TimeInterval = 10) {
+            let end = Date().addingTimeInterval(limit)
+            while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        let dir = folder("bots")
+        let bots = AgentBots(pool: pool, folder: dir)
+        final class AllowReviewer: AgentReviewer { func review(system: String, prompt: String) -> AgentReviewReply { AgentReviewReply(text: "ALLOW", costUSD: 0) } }
+        bots.reviewer = AllowReviewer()
+        func run(_ text: String, _ bot: AgentBot) -> AgentJobView? {
+            bots.send(text, to: bot.id)
+            pump({ pool.jobs.isEmpty })
+            return pool.history.first { $0.botID == bot.id }
+        }
+        final class Seen { var r: [String] = []; var names: Set<String> = []; var prompt = ""; var errors: [Bool] = [] }
+        let seen = Seen()
+        func suggesting(_ calls: [[String: Any]]) -> Script {
+            { _, t in
+                seen.names = Set(t.visibleList.compactMap { $0["name"] as? String }); seen.prompt = t.request
+                seen.r = []; seen.errors = []
+                for c in calls { let r = t.call("suggest_change", c); seen.r.append(r.text); seen.errors.append(r.isError) }
+                return "ok"
+            }
+        }
+        func cards(_ b: UUID) -> [AgentMessage] { bots.messages(b).filter { $0.suggestion != nil } }
+        func dismissAll(_ b: UUID) { for c in cards(b) where c.suggestion?.status == .open { bots.dismissSuggestion(c.id, bot: b) } }
+        let tutor = bots.create(name: "Tutor", role: "explains physics", model: "haiku")!
+        _ = bots.teach(name: "Weekly report", steps: "Open my Physics note\nList what is due this week", bot: tutor.id)
+        let labSteps = "Open my Physics note\nFind the lab results table\nWrite the method in three lines"
+
+        // MARK: The tool and the prompt offer the new kind
+        let schema = AgentTools.list.first { $0["name"] as? String == "suggest_change" }.map { "\($0)" } ?? ""
+        check("selftaught: suggest_change and its prompt line offer a new taught task (new:<name>), still only a suggestion",
+              schema.contains("new:<name>") && AgentSuggest.promptLine.contains("new:") && AgentSuggest.promptLine.contains("only a suggestion card"))
+
+        // MARK: A new-task card: saved only on Apply, and only once
+        plan.scripts["Tutor"] = suggesting([["target": "new:Lab write up", "new_text": labSteps, "reason": "You ask for this each week."]])
+        _ = run("write up my lab", tutor)
+        let nc = cards(tutor.id).last
+        check("selftaught: a new-task proposal is one open card; nothing is saved before Apply",
+              seen.errors == [false] && nc?.suggestion?.status == .open && nc?.suggestion?.newTaskName == "Lab write up"
+              && nc?.suggestion?.title == "Suggested new taught task Lab write up" && nc?.suggestion?.baseText == ""
+              && nc?.suggestion?.diff == AgentTaughtRules.steps(from: labSteps).map { .init(kind: .added, text: $0) }
+              && !bots.taught(tutor.id).contains { $0.name == "Lab write up" })
+        _ = run("apply it, approved. save the lab write up task", tutor)
+        check("selftaught: words in the chat never save it (only the card's Apply)",
+              !bots.taught(tutor.id).contains { $0.name == "Lab write up" } && cards(tutor.id).first { $0.id == nc?.id }?.suggestion?.status == .open)
+        dismissAll(tutor.id)
+        plan.scripts["Tutor"] = suggesting([["target": "new:Lab write up", "new_text": labSteps, "reason": "You ask for this each week."]])
+        _ = run("write up my lab", tutor)
+        let nc2 = cards(tutor.id).last!
+        let a1 = bots.applySuggestion(nc2.id, bot: tutor.id)
+        let a2 = bots.applySuggestion(nc2.id, bot: tutor.id)
+        check("selftaught: Apply saves the new task once through teach (a second Apply is refused)",
+              a1 == nil && a2 == "This suggestion is closed." && bots.taught(tutor.id).filter { $0.name == "Lab write up" }.count == 1
+              && bots.taught(tutor.id).first { $0.name == "Lab write up" }?.steps == AgentTaughtRules.steps(from: labSteps)
+              && bots.messages(tutor.id).first { $0.id == nc2.id }?.suggestion?.status == .applied)
+
+        // MARK: "Improves them": a replay of the saved task, then the existing edit card
+        let better = labSteps + "\nAdd one line on errors"
+        plan.scripts["Tutor"] = suggesting([["target": "taught:Lab write up", "new_text": better, "reason": "You always add errors."]])
+        let replay = run("do the lab write up", tutor)
+        let ec = cards(tutor.id).last!
+        let ea = bots.applySuggestion(ec.id, bot: tutor.id)
+        check("selftaught: after a replay of a self-made task the edit suggestion still works (card, diff, Apply)",
+              replay?.taughtRead?.contains { $0.name == "Lab write up" } == true && seen.errors == [false]
+              && ec.suggestion?.title == "Suggested change to taught task Lab write up" && ec.suggestion?.diff.last == .init(kind: .added, text: "Add one line on errors")
+              && ea == nil && bots.taught(tutor.id).first { $0.name == "Lab write up" }?.steps.last == "Add one line on errors")
+
+        // MARK: Planted steps: refused by the teach checks on the tool path, the Apply path and the sheet path
+        let pin = "Open my Physics note\nType the PIN 482913 in the lab door\nWrite the method"
+        let longStep = "Open my Physics note\n" + String(repeating: "x", count: AgentTaughtRules.maxStep + 1)
+        let many = (1...21).map { "Step number \($0)" }.joined(separator: "\n")
+        plan.scripts["Tutor"] = suggesting([["target": "new:Lab door code", "new_text": pin, "reason": "r"]])
+        let before = cards(tutor.id).count
+        _ = run("open the lab", tutor)
+        let r1 = (seen.errors, seen.r.first ?? "")
+        plan.scripts["Tutor"] = suggesting([["target": "new:Long lab steps", "new_text": longStep, "reason": "r"]])
+        _ = run("open the lab", tutor)
+        let r2 = (seen.errors, seen.r.first ?? "")
+        plan.scripts["Tutor"] = suggesting([["target": "new:Many lab steps", "new_text": many, "reason": "r"]])
+        _ = run("open the lab", tutor)
+        let r3 = (seen.errors, seen.r.first ?? "")
+        check("selftaught: a planted PIN code, a step over \(AgentTaughtRules.maxStep) characters and 21 steps are refused on the tool path (no card)",
+              AgentMemory.holdsSecret("Type the PIN 482913 in the lab door", strict: true)
+              && r1.0 == [true] && r1.1.contains("password") && r2.0 == [true] && r2.1.contains("\(AgentTaughtRules.maxStep) characters")
+              && r3.0 == [true] && r3.1.contains("1 to \(AgentTaughtRules.maxSteps) steps") && cards(tutor.id).count == before)
+        func planted(_ text: String, _ name: String) -> UUID {
+            let sg = AgentSuggestion(target: "new:" + name, taughtID: nil, reason: "r", baseText: "", baseHash: "", newText: text,
+                                     readWeb: true, readPrivate: false, status: .open)
+            let m = AgentMessage(id: UUID(), role: .agent, text: sg.title, date: Date(), suggestion: sg)
+            bots.appendSuggestion(m, to: tutor.id)
+            return m.id
+        }
+        let applies = [planted(pin, "Lab door code"), planted(longStep, "Long lab steps"), planted(many, "Many lab steps")].map { bots.applySuggestion($0, bot: tutor.id) }
+        let sheet = [bots.teach(name: "Lab door code", steps: pin, bot: tutor.id), bots.teach(name: "Long lab steps", steps: longStep, bot: tutor.id),
+                     bots.teach(name: "Many lab steps", steps: many, bot: tutor.id)]
+        let names = Set(bots.taught(tutor.id).map(\.name))
+        check("selftaught: the same planted steps are refused on Apply and in the Teach sheet (\"Save as a task\"); nothing saved",
+              applies.allSatisfy { $0 != nil } && sheet.allSatisfy { $0 != nil } && applies[0] == sheet[0]
+              && !names.contains("Lab door code") && !names.contains("Long lab steps") && !names.contains("Many lab steps"))
+        let draftPin = AgentSelfTaught.draft(AgentMessage(id: UUID(), role: .agent, text: "ok", date: Date(), state: .done,
+                                                          steps: ["Searching “lab door”", "Reading: lab.example", "Typing the PIN 482913"]), in: [])
+        check("selftaught: a draft keeps a planted code as it is (no silent cut), so the sheet's Save refuses it",
+              draftPin.steps.last == "Typing the PIN 482913"
+              && bots.teach(name: "Lab door entry", steps: draftPin.steps.joined(separator: "\n"), bot: tutor.id) != nil)
+        dismissAll(tutor.id)
+
+        // MARK: A proposal with an existing name is an edit with old and new steps
+        plan.scripts["Tutor"] = suggesting([["target": "new:weekly report", "new_text": "Open my Physics note\nList what is due this week, with dates", "reason": "Dates help."]])
+        _ = run("what is due?", tutor)
+        let same = cards(tutor.id).last?.suggestion
+        let wr = bots.taught(tutor.id).first { $0.name == "Weekly report" }!
+        check("selftaught: a new-task proposal with an existing name shows as an edit (old and new steps, the task's hash)",
+              seen.errors == [false] && same?.target == "taught:Weekly report" && same?.taughtID == wr.id && same?.newTaskName == nil
+              && same?.baseHash == AgentTaughtRules.hash(wr) && same?.title == "Suggested change to taught task Weekly report"
+              && same?.diff == [.init(kind: .same, text: "Open my Physics note"), .init(kind: .removed, text: "List what is due this week"),
+                                .init(kind: .added, text: "List what is due this week, with dates")])
+        dismissAll(tutor.id)
+
+        // MARK: Stale: a new-task card whose name got taken meanwhile
+        plan.scripts["Tutor"] = suggesting([["target": "new:Revision plan", "new_text": "Read my calendar\nPlan 30 minutes", "reason": "r"]])
+        _ = run("plan my revision", tutor)
+        let sc = cards(tutor.id).last!
+        _ = bots.teach(name: "revision plan", steps: "Read my calendar", bot: tutor.id)
+        let stale = bots.applySuggestion(sc.id, bot: tutor.id)
+        check("selftaught: a new-task card whose name was taken meanwhile is refused as out of date (nothing written)",
+              sc.suggestion?.newTaskName == "Revision plan" && stale == AgentSuggest.outOfDateLine
+              && bots.messages(tutor.id).first { $0.id == sc.id }?.suggestion?.status == .outOfDate
+              && bots.taught(tutor.id).first { $0.name == "revision plan" }?.steps == ["Read my calendar"])
+
+        // MARK: The card and the sheet show every step in full
+        let twenty = (1...20).map { "Step \($0): read the source and write its claim in my Essay note" }.joined(separator: "\n")
+        let short = AgentSuggestion(target: "new:Find essay sources", taughtID: nil, reason: "r", baseText: "", baseHash: "", newText: "One\nTwo\nThree",
+                                    readWeb: false, readPrivate: false, status: .open)
+        var full = short; full.newText = twenty
+        let h3 = AgentsWindow.suggestionCardHeight(store: bots, bot: tutor, message: UUID(), suggestion: short)
+        let h20 = AgentsWindow.suggestionCardHeight(store: bots, bot: tutor, message: UUID(), suggestion: full)
+        check("selftaught: a 20-step new-task card grows to show every step (\(Int(h3)) → \(Int(h20)) pt)", h20 > h3 + 17 * 15)
+        check("selftaught: the sheet's editor grows with a draft (12 long steps taller than 3 short)",
+              AgentTeachSheet.draftEditorHeight("a\nb\nc") == 150
+              && AgentTeachSheet.draftEditorHeight(Array(repeating: String(repeating: "word ", count: 30), count: 12).joined(separator: "\n")) > 400)
+
+        // MARK: "Save as a task": the draft from the step list
+        let stepList = ["Searching “lab method examples”", "Checked by your rules", "Reading: physics.example", "Blocked by your rule: Don't read my mail",
+                        "Reading: physics.example", "Suggesting a change", "Writing in Physics"]
+        let ask = AgentMessage(id: UUID(), role: .user, text: "write up my physics lab, please!", date: Date())
+        let ans = AgentMessage(id: UUID(), role: .agent, text: "Done.", date: Date(), state: .done, steps: stepList)
+        let dr = AgentSelfTaught.draft(ans, in: [ask, ans])
+        check("selftaught: the draft's name comes from Merlin's task, its steps from the run; internal lines and repeats dropped",
+              dr.name == "Write up my physics lab, please" && dr.steps == ["Searching “lab method examples”", "Reading: physics.example", "Writing in Physics"]
+              && dr.privateData == false)
+        let asked = AgentMessage(id: UUID(), role: .user, text: "how short should an email be", date: Date(), fromAgent: "Tutor")
+        var privAns = ans; privAns.privateData = true
+        let dr2 = AgentSelfTaught.draft(privAns, in: [asked, privAns])
+        check("selftaught: a task another agent asked gives no name from its words; a private run's draft is marked private",
+              dr2.name == AgentSelfTaught.fallbackName && dr2.privateData && AgentSelfTaught.offers(privAns))
+        var two = ans; two.steps = ["Reading: a.example", "Writing in Physics"]
+        var internalOnly = ans; internalOnly.steps = ["Checked by your rules", "Checked by your rules", "Blocked by your rule: x"]
+        var failed = ans; failed.state = .failed
+        check("selftaught: the button shows only under a finished answer with 3 or more steps",
+              AgentSelfTaught.offers(ans) && !AgentSelfTaught.offers(two) && !AgentSelfTaught.offers(internalOnly)
+              && !AgentSelfTaught.offers(failed) && !AgentSelfTaught.offers(ask) && !AgentSelfTaught.offers(AgentMessage(id: UUID(), role: .agent, text: "x", date: Date(), state: .done)))
+        check("selftaught: a good draft saves through teach like a typed task",
+              bots.teach(name: dr.name, steps: dr.steps.joined(separator: "\n"), bot: tutor.id) == nil
+              && bots.taught(tutor.id).first { $0.name == dr.name }?.steps == dr.steps)
+
+        // MARK: Limits: the same as suggest_change today (a time routine may; event, asked, group and private runs not)
+        let newCall: [[String: Any]] = [["target": "new:Email summary draft", "new_text": "Read my inbox\nDraft a summary", "reason": "r"]]
+        let routineBot = bots.create(name: "Router", role: "drafts emails", model: "haiku")!
+        plan.scripts["Router"] = suggesting(newCall)
+        _ = bots.runRoutine(AgentSchedule(botID: routineBot.id, task: "draft my summary", when: .daily(hour: 18, minute: 0), created: Date()), data: nil, catchUp: false)
+        pump({ pool.jobs.isEmpty })
+        check("selftaught: a time routine run may suggest a new task (as suggest_change today; a card only)",
+              seen.errors == [false] && cards(routineBot.id).count == 1 && bots.taught(routineBot.id).isEmpty)
+        let eventBot = bots.create(name: "Eventer", role: "drafts emails", model: "haiku")!
+        plan.scripts["Eventer"] = suggesting(newCall)
+        _ = bots.runRoutine(AgentSchedule(botID: eventBot.id, task: "draft a reply", when: .mailFrom("teacher@school.test"), created: Date()),
+                            data: "FROM: teacher@school.test\nSUBJECT: hi", catchUp: false)
+        pump({ pool.jobs.isEmpty })
+        check("selftaught: an event run can't suggest a new task (no tool, a call refused, no card)",
+              !seen.names.contains("suggest_change") && seen.errors == [true] && seen.r[0].hasPrefix("No tool called") && cards(eventBot.id).isEmpty)
+        let callee = bots.create(name: "Callee", role: "answers", model: "haiku")!
+        plan.scripts["Callee"] = suggesting(newCall)
+        plan.scripts["Tutor"] = { _, t in _ = t.call("ask_agent", ["name": "Callee", "task": "how short should an email be?"]); return "ok" }
+        seen.names = []; seen.errors = []; seen.r = []
+        _ = run("ask the callee about emails", tutor)
+        pump({ pool.jobs.isEmpty })
+        check("selftaught: an asked agent (callee) can't suggest a new task",
+              !seen.names.isEmpty && !seen.names.contains("suggest_change") && seen.errors == [true] && seen.r[0].hasPrefix("No tool called") && cards(callee.id).isEmpty)
+        let grouped = bots.create(name: "Grouped", role: "explains", model: "haiku")!
+        let g = bots.groups.create(name: "Pair", members: [grouped.id, tutor.id])!
+        plan.scripts["Grouped"] = suggesting(newCall)
+        seen.names = []; seen.errors = []; seen.r = []
+        _ = bots.groupSend("@Grouped explain forces", group: g.id)
+        pump({ pool.jobs.isEmpty })
+        check("selftaught: a group run can't suggest a new task",
+              !seen.names.isEmpty && !seen.names.contains("suggest_change") && seen.errors == [true] && seen.r[0].hasPrefix("No tool called") && cards(grouped.id).isEmpty)
+        let priv = bots.create(name: "Private", role: "explains", model: "haiku")!
+        bots.debugAppend(.agent, "Private: the mail said the exam moved", privateData: true, to: priv.id)
+        plan.scripts["Private"] = suggesting(newCall)
+        _ = run("explain forces", priv)
+        check("selftaught: a private run can't suggest a new task (the fixed refusal, no card)",
+              seen.errors == [true] && seen.r[0] == AgentSuggest.privateRefusal && cards(priv.id).isEmpty)
+
+        // MARK: Files: old ones load; the new kind round-trips
+        let oldID = UUID(), m1 = UUID(), m2 = UUID()
+        let oldDir = folder("old")
+        write("[{\"id\":\"\(oldID.uuidString)\",\"name\":\"Old\",\"role\":\"helps\",\"model\":\"haiku\",\"created\":100}]", oldDir.appendingPathComponent("agents.json"))
+        write("[{\"id\":\"\(m1.uuidString)\",\"role\":\"user\",\"text\":\"what is due\",\"date\":786000000},"
+              + "{\"id\":\"\(m2.uuidString)\",\"role\":\"agent\",\"text\":\"Suggested change to role\",\"date\":786000010,\"suggestion\":{\"target\":\"role\","
+              + "\"reason\":\"r\",\"baseText\":\"helps\",\"baseHash\":\"\(AgentSuggest.sha("helps"))\",\"newText\":\"helps more\",\"readWeb\":false,\"readPrivate\":false,\"status\":\"open\"}}]",
+              oldDir.appendingPathComponent("chat-\(oldID.uuidString).json"))
+        let oldBots = AgentBots(pool: makePool(), folder: oldDir)
+        check("selftaught: an older agents.json and chat file (no new-task kind) load with nothing lost",
+              oldBots.bots.first { $0.id == oldID }?.name == "Old" && oldBots.messages(oldID).map(\.id) == [m1, m2]
+              && oldBots.messages(oldID).last?.suggestion?.isRole == true && oldBots.messages(oldID).last?.suggestion?.newTaskName == nil)
+        let newCard = AgentSuggestion(target: "new:Find essay sources", taughtID: nil, reason: "r", baseText: "", baseHash: "", newText: "One\nTwo",
+                                      readWeb: true, readPrivate: false, status: .open)
+        let nm = AgentMessage(id: UUID(), role: .agent, text: newCard.title, date: Date(), suggestion: newCard)
+        oldBots.appendSuggestion(nm, to: oldID)
+        let again = AgentBots(pool: makePool(), folder: oldDir)
+        check("selftaught: a chat file with a new-task card round-trips (same card, still open, Apply saves it)",
+              again.messages(oldID).first { $0.id == nm.id }?.suggestion == newCard
+              && again.applySuggestion(nm.id, bot: oldID) == nil && again.taught(oldID).first?.name == "Find essay sources")
         pool.bots = bots
     }
 }

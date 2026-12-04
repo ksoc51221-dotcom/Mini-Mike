@@ -132,3 +132,65 @@ enum AgentTaughtRules {
             + list.prefix(maxTasks).map { "“\(AgentEvents.inline($0.name))”" }.joined(separator: ", ") + "."
     }
 }
+
+/// Slice A: "Save as a task" under a finished answer. A draft for the Teach sheet, built in code from the run's step
+/// list (no model, no tokens). Merlin sees and edits every step; only the sheet's Save (`AgentBots.teach`, every rule)
+/// keeps it. The draft is never cut or trimmed to fit: a step over a limit must meet the sheet's refusal.
+enum AgentSelfTaught {
+    static let minSteps = 3
+    static let fallbackName = "Saved task"
+
+    struct Draft: Identifiable, Equatable {
+        let id = UUID()
+        var name: String
+        var steps: [String]
+        /// The run read private data (the sheet says so in one line).
+        var privateData: Bool
+        static func == (a: Draft, b: Draft) -> Bool { a.name == b.name && a.steps == b.steps && a.privateData == b.privateData }
+    }
+
+    /// App-written lines of a step list: Merlin's own checks, not something the agent did for the task.
+    static func isInternal(_ line: String) -> Bool {
+        line == "Checked by your rules" || line.hasPrefix("Blocked by your rule") || line == "Suggesting a change"
+            || line.hasPrefix("Reading the taught task ")
+    }
+
+    /// The draft's steps: each line on one line (no control marks), internal lines and a repeat in a row dropped.
+    static func steps(_ list: [String]) -> [String] {
+        var out: [String] = []
+        for raw in list {
+            let l = AgentEvents.inline(raw).trimmingCharacters(in: .whitespaces)
+            guard !l.isEmpty, !isInternal(l), out.last != l else { continue }
+            out.append(l)
+        }
+        return out
+    }
+
+    /// The draft's name: the first words of Merlin's task (at most 6 words and 40 characters), else "Saved task".
+    static func name(_ task: String?) -> String {
+        var n = ""
+        for w in AgentTaughtRules.cleanName(task ?? "").split(separator: " ").prefix(6) {
+            let next = n.isEmpty ? String(w) : n + " " + w
+            if next.count > AgentTaughtRules.maxName { break }
+            n = next
+        }
+        n = n.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+        guard let first = n.first else { return fallbackName }
+        return first.uppercased() + n.dropFirst()
+    }
+
+    /// The button shows under a finished answer whose run had 3 or more steps (and at least one is not internal).
+    static func offers(_ m: AgentMessage) -> Bool {
+        m.role == .agent && m.state == .done && m.approval == nil && m.suggestion == nil
+            && (m.steps?.count ?? 0) >= minSteps && !steps(m.steps ?? []).isEmpty
+    }
+
+    /// The draft of an answer: its steps, and a name from the nearest earlier message when that one is Merlin's own
+    /// (not a task another agent asked).
+    static func draft(_ m: AgentMessage, in chat: [AgentMessage]) -> Draft {
+        let i = chat.firstIndex { $0.id == m.id } ?? chat.count
+        let task = chat[..<i].last { $0.role == .user }
+        return Draft(name: task?.fromAgent == nil ? name(task?.text) : fallbackName, steps: steps(m.steps ?? []),
+                     privateData: m.privateData == true)
+    }
+}
