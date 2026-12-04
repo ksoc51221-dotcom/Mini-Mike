@@ -207,14 +207,16 @@ struct AgentsView: View {
         } message: {
             Text("The agents and their own chats stay. This can't be undone.")
         }
-        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, rules in
+        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules in
             guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
+            store.setEffort(effort, bot: b.id)
             _ = store.setRules(rules, bot: b.id)
             selected = b.id
             return true
         } }
-        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, rules in
+        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules in
             guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return false }
+            store.setEffort(effort, bot: b.id)
             return store.setRules(rules, bot: b.id) == nil
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -361,7 +363,7 @@ struct AgentsView: View {
     private func row(_ b: AgentBot) -> some View {
         let isSel = selectedGroup == nil && b.id == (selected ?? store.defaultBot?.id)
         let job = store.runningJob(b.id)
-        let subtitle = job.map { $0.state == .waiting ? "Waiting for your yes" : $0.step } ?? (b.role.isEmpty ? b.model.capitalized : b.role)
+        let subtitle = job.map { $0.state == .waiting ? "Waiting for your yes" : $0.step } ?? (b.role.isEmpty ? AgentBot.modelTitle(b.model) : b.role)
         let unread = isSel ? 0 : (store.unread[b.id] ?? 0)
         return Button {
             withAnimation(AgentMotion.arriveOrFade) { selected = b.id; selectedGroup = nil }
@@ -511,10 +513,10 @@ struct AgentChatView: View {
             Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
             Spacer(minLength: 8)
             routinesButton
-            Text(bot.model.capitalized).font(Font.geist(11, .medium)).foregroundStyle(Ink.onVariant)
+            Text(AgentBot.modelTitle(bot.model)).font(Font.geist(11, .medium)).foregroundStyle(Ink.onVariant)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Ink.container, in: Capsule())
-                .help(bot.model == "haiku" ? "Haiku: fast and cheap" : "Sonnet: careful, for most tasks")
+                .help(AgentBot.modelHelp(bot.model))
         }
         .padding(.horizontal, 20)
         .frame(height: 52)
@@ -1149,14 +1151,37 @@ private struct AgentEditSheet: View {
     let bot: AgentBot?
     /// The store of an agent being edited: its memory shows in the sheet. Nil for a new agent.
     var store: AgentBots? = nil
-    /// (name, role, model, rules text) → saved? (false: the name is empty or in use, or the rules are too long).
-    let save: (String, String, String, String) -> Bool
+    /// (name, role, model, effort (nil: Automatic), rules text) → saved? (false: the name is empty or in use, or the
+    /// rules are too long).
+    let save: (String, String, String, String?, String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var role = ""
     @State private var model = "sonnet"
+    @State private var effort: String?
     @State private var rules = ""
     @State private var problem = false
+    /// The open list (nil: none) and its highlighted row.
+    @State private var open: AgentSheetList?
+    @State private var highlight = 0
+    @FocusState private var focus: AgentSheetList?
+    @Environment(\.colorScheme) private var scheme
+
+    /// `openList`: a still picture's open list (off screen only); the window always starts closed.
+    init(title: String, bot: AgentBot?, store: AgentBots? = nil, openList: AgentSheetList? = nil,
+         save: @escaping (String, String, String, String?, String) -> Bool) {
+        self.title = title
+        self.bot = bot
+        self.store = store
+        self.save = save
+        _name = State(initialValue: bot?.name ?? "")
+        _role = State(initialValue: bot?.role ?? "")
+        let m = bot?.model ?? "sonnet"
+        _model = State(initialValue: m)
+        _effort = State(initialValue: bot?.effort)
+        _open = State(initialValue: openList)
+        _highlight = State(initialValue: openList.map { AgentSheetList.selectedIndex($0, model: m, effort: bot?.effort) } ?? 0)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1164,12 +1189,11 @@ private struct AgentEditSheet: View {
             TextField("Name (for example: Physics tutor)", text: $name).textFieldStyle(.roundedBorder)
                 .disabled(bot?.name == AgentBot.defaultName)
             TextField("Role, optional (for example: explains physics step by step)", text: $role).textFieldStyle(.roundedBorder)
-            Picker("Model", selection: $model) {
-                Text("Sonnet: careful, for most tasks").tag("sonnet")
-                Text("Haiku: fast and cheap, for short tasks").tag("haiku")
+            VStack(alignment: .leading, spacing: 8) {
+                trigger(.model, value: AgentBot.modelTitle(model), detail: Self.detail(AgentBot.modelHelp(model)))
+                trigger(.effort, value: effort == nil ? "Automatic" : AgentBot.effortTitle(effort, model: model),
+                        detail: effort == nil ? AgentBot.autoEffort(model).capitalized : nil)
             }
-            Text("The role picks the agent's symbol: physics, email, essay, notes, research, code and more.")
-                .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
             AgentRulesField(text: $rules)
             if let bot, let store {
                 AgentMemorySection(store: store, bot: bot.id)
@@ -1180,21 +1204,199 @@ private struct AgentEditSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                // While a list is open, Return and Escape belong to the list.
+                Button("Cancel") { dismiss() }.keyboardShortcut(open == nil ? .cancelAction : nil)
                 Button(bot == nil ? "Create" : "Save") {
-                    if save(name, role, model, rules) { dismiss() } else { problem = true }
+                    if save(name, role, model, effort, rules) { dismiss() } else { problem = true }
                 }
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(open == nil ? .defaultAction : nil)
             }
         }
         .padding(20)
         .frame(width: 420)
+        .overlayPreferenceValue(AgentSheetAnchors.self) { anchors in
+            GeometryReader { proxy in
+                if let open, let a = anchors[open] {
+                    let r = proxy[a]
+                    // A click anywhere else closes the list.
+                    Color.clear.contentShape(Rectangle()).onTapGesture { close() }.accessibilityHidden(true)
+                    list(open)
+                        .frame(width: r.width)
+                        .offset(x: r.minX, y: r.maxY + 4)
+                        .transition(AgentEditSheet.listTransition)
+                }
+            }
+        }
+        .onKeyPress(phases: .down) { press in key(press) }
         .onAppear {
-            name = bot?.name ?? ""
-            role = bot?.role ?? ""
-            model = bot?.model ?? "sonnet"
             rules = bot.flatMap { b in store?.rules(b.id) ?? b.rules }?.joined(separator: "\n") ?? ""
         }
+    }
+
+    /// "careful, for most tasks" from "Sonnet: careful, for most tasks".
+    private static func detail(_ help: String) -> String {
+        help.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? help
+    }
+
+    /// Short (≤ 0.15 s), ease-out, no bounce; a fade only under Reduce Motion.
+    private static var listTransition: AnyTransition {
+        Motion.reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .top))
+    }
+
+    /// The label and the button that shows the value; a click opens its list under it.
+    private func trigger(_ which: AgentSheetList, value: String, detail: String?) -> some View {
+        let isOpen = open == which
+        return HStack(spacing: 10) {
+            Text(which.label).font(Font.geist(12, .semibold)).foregroundStyle(Ink.onSurface)
+                .frame(width: 44, alignment: .leading)
+            HStack(spacing: 6) {
+                Text(value).font(Font.geist(12.5, .medium)).foregroundStyle(Ink.onSurface)
+                if let detail {
+                    Text(detail).font(Font.geist(12.5)).foregroundStyle(Ink.onVariant).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.onVariant)
+                    .rotationEffect(.degrees(isOpen && !Motion.reduceMotion ? 180 : 0))
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Ink.container, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isOpen || focus == which ? Ink.outline.opacity(0.45) : Ink.outline.opacity(0.18), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .anchorPreference(key: AgentSheetAnchors.self, value: .bounds) { [which: $0] }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($focus, equals: which)
+            .onTapGesture { isOpen ? close() : show(which, byKey: false) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(which.label)
+            .accessibilityValue(detail.map { "\(value), \($0)" } ?? value)
+            .accessibilityHint(isOpen ? "Closes the list" : "Opens the list")
+            .accessibilityAction { isOpen ? close() : show(which, byKey: true) }
+        }
+    }
+
+    /// The open list: each row a button with its full words, a check mark on the chosen one.
+    private func list(_ which: AgentSheetList) -> some View {
+        let rows = which.rows(model: model)
+        let chosen = AgentSheetList.selectedIndex(which, model: model, effort: effort)
+        return VStack(alignment: .leading, spacing: 1) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                Button { pick(which, i, byKey: false) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onSurface)
+                            .opacity(i == chosen ? 1 : 0)
+                            .frame(width: 12)
+                        Text("\(Text(row.title).foregroundStyle(Ink.onSurface).font(Font.geist(12.5, .medium)))\(Text(row.detail).foregroundStyle(Ink.onVariant).font(Font.geist(12.5)))")
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(i == highlight ? Ink.high : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { if $0 { highlight = i } }
+                .accessibilityLabel(row.title + row.detail)
+                .accessibilityAddTraits(i == chosen ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        // Light: a white surface over the grey fields (as a macOS menu); dark: the raised surface.
+        .background(scheme == .dark ? Ink.container : Ink.side, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Ink.outline.opacity(0.3), lineWidth: 1))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.12), radius: 12, y: 5)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(which.label + " choices")
+    }
+
+    /// A click opens with a short fade; a key opens at once (no animation on a keyboard action).
+    private func show(_ which: AgentSheetList, byKey: Bool) {
+        highlight = AgentSheetList.selectedIndex(which, model: model, effort: effort)
+        focus = which
+        withAnimation(byKey || Motion.still ? nil : .easeOut(duration: 0.15)) { open = which }
+    }
+
+    private func close(byKey: Bool = false) {
+        withAnimation(byKey || Motion.still ? nil : .easeOut(duration: 0.12)) { open = nil }
+    }
+
+    private func pick(_ which: AgentSheetList, _ index: Int, byKey: Bool) {
+        switch which {
+        case .model: model = AgentBot.models[index] // an Automatic effort follows the model by itself
+        case .effort: effort = index == 0 ? nil : AgentBot.efforts[index - 1]
+        }
+        close(byKey: byKey)
+    }
+
+    private func key(_ press: KeyPress) -> KeyPress.Result {
+        guard let open else {
+            // A focused button opens its list with Space, Return or Down.
+            guard let f = focus, [.space, .return, .downArrow].contains(press.key) else { return .ignored }
+            show(f, byKey: true)
+            return .handled
+        }
+        switch AgentSheetList.keyAction(press.key) {
+        case .move(let d): highlight = AgentSheetList.step(highlight, by: d, count: open.rows(model: model).count)
+        case .pick: pick(open, highlight, byKey: true); focus = open
+        case .close: close(byKey: true); focus = open
+        case .none: return .ignored
+        }
+        return .handled
+    }
+}
+
+/// The sheet's two lists: Model and Effort (their rows, and what the keys do). Pure, so the tests can read them.
+enum AgentSheetList: Hashable {
+    case model, effort
+
+    var label: String { self == .model ? "Model" : "Effort" }
+
+    /// (title, detail): "Opus" + ": deepest, for hard tasks"; "Automatic" + " · Medium" (the level for this model).
+    func rows(model: String) -> [(title: String, detail: String)] {
+        switch self {
+        case .model:
+            return AgentBot.models.map { m in
+                let help = AgentBot.modelHelp(m)
+                let title = AgentBot.modelTitle(m)
+                return (title, String(help.dropFirst(title.count)))
+            }
+        case .effort:
+            return [("Automatic", " · " + AgentBot.autoEffort(model).capitalized)] + AgentBot.efforts.map { ($0.capitalized, "") }
+        }
+    }
+
+    static func selectedIndex(_ list: AgentSheetList, model: String, effort: String?) -> Int {
+        switch list {
+        case .model: return AgentBot.models.firstIndex(of: model) ?? 1
+        case .effort: return effort.flatMap { AgentBot.efforts.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+        }
+    }
+
+    enum KeyAction: Equatable { case move(Int), pick, close, none }
+
+    static func keyAction(_ key: KeyEquivalent) -> KeyAction {
+        switch key {
+        case .upArrow: return .move(-1)
+        case .downArrow: return .move(1)
+        case .return, .space: return .pick
+        case .escape: return .close
+        default: return .none
+        }
+    }
+
+    /// Up and Down stop at the ends (no wrap).
+    static func step(_ index: Int, by delta: Int, count: Int) -> Int { min(max(index + delta, 0), max(count - 1, 0)) }
+}
+
+/// Where each list's button is in the sheet (the open list draws under it, above the rest of the sheet).
+private struct AgentSheetAnchors: PreferenceKey {
+    static var defaultValue: [AgentSheetList: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [AgentSheetList: Anchor<CGRect>], nextValue: () -> [AgentSheetList: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
     }
 }
 
@@ -1208,7 +1410,7 @@ private struct AgentMemorySection: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Memory").font(Font.geist(12, .semibold)).foregroundStyle(Ink.onSurface)
             if facts.isEmpty {
-                Text("Say “remember that …” to add one.").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+                Text("None yet").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1252,8 +1454,7 @@ private struct AgentTaughtSection: View {
                     .help("Write a task's steps once; then say its name")
             }
             if list.isEmpty {
-                Text("Teach a task: give it a name and write its steps. Then say “do <name>”.")
-                    .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
+                Text("None yet").font(Font.geist(11)).foregroundStyle(Ink.onVariant)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1409,7 +1610,7 @@ extension AgentsWindow {
             HStack(alignment: .top, spacing: 20) {
                 if rules {
                     // Round 13, slice 4: the edit sheet with its Rules field.
-                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _ in true }
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _ in true }
                 } else {
                     AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
                     AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
@@ -1420,6 +1621,40 @@ extension AgentsWindow {
             .background(Color(nsColor: .windowBackgroundColor)) // a sheet's own background (the picture has no window)
         }.frame(width: size.width, height: size.height)
         let host = NSHostingView(rootView: view)
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = host.appearance
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out)
+        }
+        print("AGENTSSHOT \(out.path)")
+    }
+
+    /// The New sheet (bot nil) or the Edit sheet, drawn alone at its own size, with a list open or closed (the
+    /// `openList` start state exists only for these pictures).
+    private static func drawSheet(store: AgentBots, bot: AgentBot?, dark: Bool, open: AgentSheetList?, to out: URL) {
+        let view = ThemedRoot {
+            Group {
+                if let bot {
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store,
+                                   openList: open) { _, _, _, _, _ in true }
+                } else {
+                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _ in true }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(nsColor: .windowBackgroundColor)) // a sheet's own background (the picture has no window)
+        }
+        let probe = NSHostingView(rootView: view.frame(width: 420))
+        let height = ceil(max(probe.fittingSize.height, 200))
+        let size = NSSize(width: 420, height: height)
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
         host.frame = NSRect(origin: .zero, size: size)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -1511,7 +1746,8 @@ extension AgentsWindow {
         Motion.still = true // every effect at its final frame: the picture never waits for a clock
         let tutor = store.create(name: "Physics tutor", role: "explains physics step by step", model: "sonnet")
         let helper = store.create(name: "Email helper", role: "drafts my emails", model: "haiku")
-        let essay = store.create(name: "Essay coach", role: "reads my essay drafts", model: "sonnet")
+        if let tutor { store.setEffort("high", bot: tutor.id) }
+        let essay = store.create(name: "Essay coach", role: "reads my essay drafts", model: "opus")
         if let m = store.defaultBot {
             store.debugAppend(.user, "what do I have this week for physics?", to: m.id)
             store.debugAppend(.agent, "Your teacher wants **chapter 4** read by Monday, and the physics test is on **Thursday at 10:00**. I put both in your Physics note.",
@@ -1633,6 +1869,15 @@ extension AgentsWindow {
             drawTeach(store: store, bot: tutor, dark: true, to: URL(fileURLWithPath: base + "-teach-dark.png"))
             drawTeach(store: store, bot: tutor, rules: true, to: URL(fileURLWithPath: base + "-rules.png"))
             drawTeach(store: store, bot: tutor, dark: true, rules: true, to: URL(fileURLWithPath: base + "-rules-dark.png"))
+            // The New and Edit sheets with the Model list closed and open, light and dark.
+            for dark in [false, true] {
+                let t = dark ? "-dark" : ""
+                drawSheet(store: store, bot: nil, dark: dark, open: nil, to: URL(fileURLWithPath: base + "-sheet-new\(t).png"))
+                drawSheet(store: store, bot: nil, dark: dark, open: .model, to: URL(fileURLWithPath: base + "-sheet-new-model\(t).png"))
+                drawSheet(store: store, bot: tutor, dark: dark, open: nil, to: URL(fileURLWithPath: base + "-sheet-edit\(t).png"))
+                drawSheet(store: store, bot: tutor, dark: dark, open: .model, to: URL(fileURLWithPath: base + "-sheet-edit-model\(t).png"))
+            }
+            drawSheet(store: store, bot: nil, dark: false, open: .effort, to: URL(fileURLWithPath: base + "-sheet-new-effort.png"))
         }
         try? FileManager.default.removeItem(at: dir)
         d.removePersistentDomain(forName: "merlin.agents.shot")
@@ -1678,8 +1923,6 @@ private struct AgentRulesField: View {
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(over ? Ink.error.opacity(0.6) : Ink.outline.opacity(0.18), lineWidth: 1))
             .animation(AgentMotion.hover, value: over)
-            Text("Before each send, web visit or private read, a quick check compares the step with these. Only you can change them.")
-                .font(Font.geist(11)).foregroundStyle(Ink.onVariant)
         }
     }
 }

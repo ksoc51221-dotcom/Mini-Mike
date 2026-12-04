@@ -181,6 +181,8 @@ final class AgentPool: ObservableObject {
     /// What a chat agent asks of one job: its model, the full prompt (role and chat so far), and where the result goes.
     struct JobOptions {
         var model: String?
+        /// The agent's effort ("low", "medium", "high"; `AgentBot.runEffort`). Nil: the CLI's own default.
+        var effort: String?
         var prompt: String?
         var saveToNote = true
         var onEnd: ((AgentJobView) -> Void)?
@@ -494,6 +496,7 @@ final class AgentPool: ObservableObject {
             $0.started = Date()
         }
         var jobProfile = profile
+        jobProfile.effort = opts.effort.flatMap { AgentBot.efforts.contains($0) ? $0 : nil }
         if profile.budgetUSD != nil { jobProfile.budgetUSD = budget }
         if let cap = opts.timeCap { jobProfile.timeLimit = min(jobProfile.timeLimit, cap) }
         if let parent {

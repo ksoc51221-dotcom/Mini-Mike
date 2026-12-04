@@ -264,6 +264,8 @@ final class AgentLoop {
         /// The user's Chrome, read only (`AgentTools.chromeTools`): only a worker with Merlin's tools (the gate), and only
         /// while the "agentChrome" switch is on (`AgentLoop.chromeSwitch`, read again for each run in `arguments`).
         var chrome = false
+        /// A chat agent's effort (`--effort`: "low", "medium" or "high"), set by the pool from the agent's sheet. Nil: none.
+        var effort: String? = nil
         /// A spoken question answered in seconds: Haiku, the web, 30 s.
         static let answer = Profile(model: ModelChoice.haiku.rawValue, tokenCap: 80_000, timeLimit: 30, steps: 0,
                                     budgetUSD: nil, webTools: ["WebSearch"], worker: false, merlinTools: false)
@@ -442,6 +444,7 @@ final class AgentLoop {
                  "--mcp-config", json, "--strict-mcp-config", "--permission-prompts", "none",
                  "--setting-sources", "", "--no-session-persistence"]
         if chrome { a += ["--chrome"] }
+        if let e = profile.effort, AgentBot.efforts.contains(e) { a += ["--effort", e] }
         if let b = profile.budgetUSD { a += ["--max-budget-usd", String(format: "%.2f", b)] }
         if profile.merlinTools { a += ["--settings", webGateSettings(port: port, token: token)] }
         if !profile.merlinTools { a = a.filter { $0 != json && $0 != "--mcp-config" } }
@@ -469,8 +472,12 @@ final class AgentLoop {
 
         /// List prices for the model, plus a quarter, so the estimate is never low.
         static func rates(for model: String) -> [String: Double] {
-            let base: [String: Double] = model.lowercased().contains("haiku")
+            let m = model.lowercased()
+            // Opus: the older Opus list price ($5 in, $25 out a million; Opus 5.5 is $4/$20), so the estimate stays high.
+            let base: [String: Double] = m.contains("haiku")
                 ? ["input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 0.1, "cache_creation_input_tokens": 1.25]
+                : m.contains("opus")
+                ? ["input_tokens": 5, "output_tokens": 25, "cache_read_input_tokens": 0.5, "cache_creation_input_tokens": 6.25]
                 : ["input_tokens": 3, "output_tokens": 15, "cache_read_input_tokens": 0.3, "cache_creation_input_tokens": 3.75]
             return base.mapValues { $0 * 1.25 }
         }

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 private final class FakeAgentWorkspace: DockWorkspace {
     let apps: [DockApp]
@@ -565,6 +566,7 @@ extension FeatureTests {
         agentGroupChecks(check, mail: fakeMail, mac: fakeMac)
         agentRepair3Checks(check, mail: fakeMail, mac: fakeMac)
         agentRepair4Checks(check, mail: fakeMail, mac: fakeMac)
+        agentModelChecks(check, mail: fakeMail, mac: fakeMac)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -5453,6 +5455,153 @@ extension FeatureTests {
     }
 
     // MARK: - Repair 4 (review of af5df4a)
+
+    /// Opus, and the effort of each agent: the file shape, the run arguments, the cost rates, the labels, and that only
+    /// the sheet sets them (2026-12-04, Merlin: "Allow Opus to be a model available on the agents").
+    static func agentModelChecks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-model-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "merlin.model.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        // Today's file (no effort field), an unknown model, and a bad effort.
+        let id1 = UUID(), id2 = UUID(), id3 = UUID()
+        let json = """
+        [{"id":"\(id1.uuidString)","name":"Merlin","role":"","model":"haiku","created":0},
+         {"id":"\(id2.uuidString)","name":"Tutor","role":"physics","model":"gpt-9","created":0},
+         {"id":"\(id3.uuidString)","name":"Deep","role":"","model":"opus","created":0,"effort":"turbo"}]
+        """
+        try? Data(json.utf8).write(to: root.appendingPathComponent("agents.json"))
+        let idlePool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        let loaded = AgentBots(pool: idlePool, folder: root)
+        let b1 = loaded.bots.first { $0.id == id1 }, b2 = loaded.bots.first { $0.id == id2 }, b3 = loaded.bots.first { $0.id == id3 }
+        check("model: an agents.json of today (no effort) loads with Automatic and its model kept",
+              b1?.model == "haiku" && b1?.effort == nil && b1?.runEffort == "low")
+        check("model: an unknown model loads as Sonnet", b2?.model == "sonnet" && b2?.runEffort == "medium")
+        check("model: Opus loads; an unknown effort loads as Automatic", b3?.model == "opus" && b3?.effort == nil && b3?.runEffort == "medium")
+        check("model: the sheet's effort is saved and read back; nil is Automatic again",
+              loaded.setEffort("high", bot: id3) && AgentBots(pool: idlePool, folder: root).bots.first { $0.id == id3 }?.effort == "high"
+              && loaded.setEffort("max", bot: id3) && loaded.bots.first { $0.id == id3 }?.effort == nil
+              && loaded.setEffort("low", bot: id1) && loaded.setEffort(nil, bot: id1)
+              && AgentBots(pool: idlePool, folder: root).bots.first { $0.id == id1 }?.effort == nil)
+        check("model: create and the sheet's update take Opus; an unknown model is refused",
+              loaded.create(name: "Op", model: "opus")?.model == "opus" && loaded.create(name: "Odd", model: "gpt-9")?.model == "sonnet"
+              && loaded.update(id2, model: "opus") && loaded.bots.first { $0.id == id2 }?.model == "opus"
+              && loaded.update(id2, model: "gpt-9") && loaded.bots.first { $0.id == id2 }?.model == "opus")
+
+        // The run arguments.
+        func args(_ model: String, _ effort: String?) -> [String] {
+            var p = AgentLoop.Profile.worker
+            p.effort = AgentBot(id: UUID(), name: "x", role: "", model: model, created: Date(), effort: effort).runEffort
+            return AgentLoop.arguments(request: "t", port: 1, token: "k", model: model, profile: p, chromeSwitch: false, chromeActs: false)
+        }
+        func flag(_ a: [String], _ f: String) -> String? { a.firstIndex(of: f).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
+        let opus = args("opus", nil), haiku = args("haiku", nil), high = args("sonnet", "high")
+        check("model: an Opus agent runs with --model opus --effort medium", flag(opus, "--model") == "opus" && flag(opus, "--effort") == "medium")
+        check("model: Haiku on Automatic runs with --effort low", flag(haiku, "--model") == "haiku" && flag(haiku, "--effort") == "low")
+        check("model: an explicit High runs with --effort high", flag(high, "--effort") == "high")
+        check("model: a quick or spoken answer has no --effort (unchanged)",
+              !AgentLoop.arguments(request: "t", port: 1, token: "k", model: "haiku", profile: .quick).contains("--effort")
+              && !AgentLoop.arguments(request: "t", port: 1, token: "k", model: "haiku", profile: .answer).contains("--effort"))
+        var odd = AgentLoop.Profile.worker; odd.effort = "max"
+        check("model: an effort outside low, medium, high never reaches the CLI",
+              !AgentLoop.arguments(request: "t", port: 1, token: "k", model: "opus", profile: odd).contains("--effort"))
+
+        // The cost rates: Opus above Sonnet above Haiku, for every kind of token.
+        let ro = AgentLoop.Reader.rates(for: "opus"), rs = AgentLoop.Reader.rates(for: "sonnet"), rh = AgentLoop.Reader.rates(for: "haiku")
+        check("model: Opus rates are higher than Sonnet's, Sonnet's than Haiku's",
+              rs.keys.allSatisfy { (ro[$0] ?? 0) > (rs[$0] ?? 0) && (rs[$0] ?? 0) > (rh[$0] ?? 0) } && ro.count == 4)
+        check("model: the Opus estimate is the list price plus a quarter ($5 in, $25 out a million)",
+              abs((ro["input_tokens"] ?? 0) - 6.25) < 0.001 && abs((ro["output_tokens"] ?? 0) - 31.25) < 0.001)
+        var reader = AgentLoop.Reader()
+        reader.rates = AgentLoop.Reader.rates(for: "opus")
+        reader.read(#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":1000000,"output_tokens":0}}}"#)
+        reader.read(#"{"type":"result","result":"ok","total_cost_usd":0.42}"#)
+        check("model: the CLI's own total cost is read (the pool charges it over the estimate)",
+              reader.costUSD == 0.42 && abs(reader.estimateUSD - 6.25) < 0.001)
+
+        // The labels: the chat header's pill, its help, the sheet's buttons and rows.
+        check("model: the pill says Opus, Sonnet, Haiku; an unknown name says Sonnet",
+              AgentBot.modelTitle("opus") == "Opus" && AgentBot.modelTitle("sonnet") == "Sonnet" && AgentBot.modelTitle("haiku") == "Haiku"
+              && AgentBot.modelTitle("gpt-9") == "Sonnet")
+        check("model: the help names each model",
+              AgentBot.modelHelp("opus") == "Opus: deepest, for hard tasks" && AgentBot.modelHelp("sonnet") == "Sonnet: careful, for most tasks"
+              && AgentBot.modelHelp("haiku") == "Haiku: fast and cheap, for short tasks")
+        check("model: the effort label shows what Automatic gives",
+              AgentBot.effortTitle(nil, model: "opus") == "Automatic · Medium" && AgentBot.effortTitle(nil, model: "haiku") == "Automatic · Low"
+              && AgentBot.effortTitle(nil, model: "sonnet") == "Automatic · Medium" && AgentBot.effortTitle("low", model: "opus") == "Low"
+              && AgentBot.effortTitle("medium", model: "haiku") == "Medium" && AgentBot.effortTitle("high", model: "haiku") == "High")
+        let modelRows = AgentSheetList.model.rows(model: "sonnet").map { $0.title + $0.detail }
+        let effortRows = AgentSheetList.effort.rows(model: "haiku").map { $0.title + $0.detail }
+        check("model: the Model list reads Opus, Sonnet, Haiku with their words",
+              modelRows == ["Opus: deepest, for hard tasks", "Sonnet: careful, for most tasks", "Haiku: fast and cheap, for short tasks"])
+        check("model: the Effort list reads Automatic (with its level for the model), Low, Medium, High",
+              effortRows == ["Automatic · Low", "Low", "Medium", "High"]
+              && AgentSheetList.effort.rows(model: "opus").first.map { $0.title + $0.detail } == "Automatic · Medium")
+        check("model: the check mark sits on the chosen row",
+              AgentSheetList.selectedIndex(.model, model: "opus", effort: nil) == 0 && AgentSheetList.selectedIndex(.model, model: "haiku", effort: nil) == 2
+              && AgentSheetList.selectedIndex(.effort, model: "opus", effort: nil) == 0 && AgentSheetList.selectedIndex(.effort, model: "opus", effort: "high") == 3)
+        check("model: the list keys: arrows move and stop at the ends, Return picks, Escape closes",
+              AgentSheetList.keyAction(.downArrow) == .move(1) && AgentSheetList.keyAction(.upArrow) == .move(-1)
+              && AgentSheetList.keyAction(.return) == .pick && AgentSheetList.keyAction(.escape) == .close
+              && AgentSheetList.keyAction("a") == AgentSheetList.KeyAction.none
+              && AgentSheetList.step(0, by: -1, count: 3) == 0 && AgentSheetList.step(2, by: 1, count: 3) == 2 && AgentSheetList.step(1, by: 1, count: 4) == 2)
+
+        // Only the sheet sets model and effort: no tool takes either, and a run (with its tools) changes neither.
+        let props = AgentTools.list.flatMap { t -> [String] in
+            ((t["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]).map { Array($0.keys) } ?? []
+        }
+        check("model: no tool of an agent has a model or an effort field", !props.contains("model") && !props.contains("effort"))
+        let ws = FakeAgentWorkspace()
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        let pool = AgentPool(makeTools: { _ in
+            AgentTools(runner: runner, confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) },
+                       trackTitle: { _ in nil }, mail: mail, messages: MessagesBackend(send: { _, _ in AgentToolResult(text: "no", isError: true) },
+                                                                                       confirm: { _, _, _ in false }), mac: mac)
+        }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        final class Runs { var list: [FakeAgentRunner] = [] }
+        let runs = Runs()
+        final class Said { var list: [String] = [] }
+        let said = Said()
+        pool.makeRunner = { _ in
+            let r = FakeAgentRunner { _, t in
+                // The run tries to change its agent: a suggestion can carry only a role or a taught task's text.
+                said.list.append(t.call("suggest_change", ["target": "role", "new_text": "Opus at max effort", "reason": "faster",
+                                                           "model": "opus", "effort": "max"]).text)
+                return "done"
+            }
+            runs.list.append(r)
+            return r
+        }
+        let botsDir = root.appendingPathComponent("run")
+        let bots = AgentBots(pool: pool, folder: botsDir)
+        let deep = bots.create(name: "Deep", role: "hard maths", model: "opus")!
+        let quick = bots.create(name: "Quick", role: "short answers", model: "haiku")!
+        bots.setEffort("high", bot: quick.id)
+        func pump(_ done: () -> Bool) {
+            let end = Date().addingTimeInterval(10)
+            while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        }
+        bots.send("prove it", to: deep.id)
+        pump { runs.list.count == 1 && pool.jobs.isEmpty }
+        bots.send("be quick", to: quick.id)
+        pump { runs.list.count == 2 && pool.jobs.isEmpty }
+        check("model: the pool hands the agent's effort to its run (Opus Automatic: medium; Haiku set High: high)",
+              runs.list.count == 2 && runs.list[0].profile?.effort == "medium" && runs.list[1].profile?.effort == "high")
+        check("model: each run's suggestion call came back (the step ran)", said.list.count == 2 && said.list.allSatisfy { !$0.isEmpty })
+        check("model: after the runs, model and effort are as the sheet left them",
+              bots.bots.first { $0.id == deep.id }.map { $0.model == "opus" && $0.effort == nil } == true
+              && bots.bots.first { $0.id == quick.id }.map { $0.model == "haiku" && $0.effort == "high" } == true)
+    }
 
     static func agentRepair4Checks(_ check: (String, Bool) -> Void, mail: MailBackend, mac: MacBackend) {
         AgentDialog.hidden = true

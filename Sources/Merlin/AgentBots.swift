@@ -3,7 +3,7 @@ import Combine
 
 // Merlin's agents as chatbots (2026-11-27, Merlin: "it's just chatbots that I can create, and I can tell that specific
 // chatbot to do a task I want"). Each agent has a name, an optional role ("physics tutor"), a model (Sonnet by default,
-// or Haiku) and its own chat, kept on disk. A message to an agent is a task: it runs as one job of `AgentPool`, with
+// Opus or Haiku; an effort, Automatic by default; both set only in its sheet) and its own chat, kept on disk. A message to an agent is a task: it runs as one job of `AgentPool`, with
 // every rule of the pool (3 at once, $1.00 a task, $3.00 a day, the yes dialogs, the private-data rule, Stop). The
 // agent's answer, its steps and its cost go back into its chat. The default agent "Merlin" always exists: a task with no
 // agent named goes to it; "ask <name> to …" goes to that agent.
@@ -12,7 +12,7 @@ struct AgentBot: Identifiable, Codable, Equatable {
     let id: UUID
     var name: String
     var role: String
-    /// "sonnet" or "haiku".
+    /// "opus", "sonnet" or "haiku" (an unknown name loads as "sonnet"). Only the agent's sheet sets it.
     var model: String
     var created: Date
     /// Round 13, slice 3: the tasks Merlin taught this agent in its sheet (only the sheet writes them). Optional: older
@@ -30,11 +30,37 @@ struct AgentBot: Identifiable, Codable, Equatable {
     /// Repair 3, finding 4: a load dropped rules that Merlin has not checked since: every risky step of this agent asks
     /// until a save of its sheet. Saved (the cleaned file no longer shows the drop). Optional: older files lack it.
     var rulesUnchecked: Bool? = nil
+    /// The effort Merlin picked in the sheet: "low", "medium" or "high"; nil: Automatic (`autoEffort`). Only the sheet
+    /// sets it. Optional: older files lack it.
+    var effort: String? = nil
 
-    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited, rulesUnchecked }
+    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited, rulesUnchecked, effort }
 
     static let defaultName = "Merlin"
-    static let models = ["sonnet", "haiku"]
+    /// In the sheet's order: deepest first.
+    static let models = ["opus", "sonnet", "haiku"]
+    static let efforts = ["low", "medium", "high"]
+
+    /// The effort Automatic gives a model: Haiku low, Sonnet and Opus medium.
+    static func autoEffort(_ model: String) -> String { model == "haiku" ? "low" : "medium" }
+    /// The effort a run of this agent uses (`--effort`).
+    var runEffort: String { effort.flatMap { Self.efforts.contains($0) ? $0 : nil } ?? Self.autoEffort(model) }
+
+    /// "Opus", "Sonnet", "Haiku": the chat header's pill and the sidebar.
+    static func modelTitle(_ model: String) -> String { models.contains(model) ? model.capitalized : "Sonnet" }
+    /// The sheet's row and the pill's help.
+    static func modelHelp(_ model: String) -> String {
+        switch model {
+        case "opus": return "Opus: deepest, for hard tasks"
+        case "haiku": return "Haiku: fast and cheap, for short tasks"
+        default: return "Sonnet: careful, for most tasks"
+        }
+    }
+    /// "Automatic · Medium" (nil effort), or "Low", "Medium", "High".
+    static func effortTitle(_ effort: String?, model: String) -> String {
+        guard let effort, efforts.contains(effort) else { return "Automatic · " + autoEffort(model).capitalized }
+        return effort.capitalized
+    }
 }
 
 /// Repair 2, finding 1: an agent is read field by field, so one bad taught task or a bad "rules" value drops only that
@@ -46,7 +72,8 @@ extension AgentBot {
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? ""
-        model = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "sonnet"
+        let m = (try? c.decodeIfPresent(String.self, forKey: .model)) ?? "sonnet"
+        model = AgentBot.models.contains(m) ? m : "sonnet"
         created = (try? c.decodeIfPresent(Date.self, forKey: .created)) ?? Date(timeIntervalSinceReferenceDate: 0)
         if c.contains(.taught), (try? c.decodeNil(forKey: .taught)) != true {
             if let list = try? c.decode([AgentLossy<AgentTaught>].self, forKey: .taught) {
@@ -65,6 +92,8 @@ extension AgentBot {
         } else { rules = nil }
         roleEdited = try? c.decodeIfPresent(Date.self, forKey: .roleEdited)
         rulesUnchecked = (try? c.decodeIfPresent(Bool.self, forKey: .rulesUnchecked)) == true ? true : nil
+        // An unknown effort loads as Automatic.
+        effort = (try? c.decodeIfPresent(String.self, forKey: .effort)).flatMap { AgentBot.efforts.contains($0) ? $0 : nil }
     }
 }
 
@@ -275,6 +304,17 @@ final class AgentBots: ObservableObject {
 
     /// Saves an agent's rules from its sheet (Merlin's typed text; nothing else calls it): nil when saved, else why
     /// not (more than 10 lines or 1,000 characters).
+    /// The effort of an agent (nil: Automatic). Only the agent's sheet calls this; no tool, suggestion or routine does.
+    @discardableResult
+    func setEffort(_ effort: String?, bot: UUID) -> Bool {
+        guard let i = bots.firstIndex(where: { $0.id == bot }) else { return false }
+        let e = effort.flatMap { AgentBot.efforts.contains($0) ? $0 : nil }
+        guard bots[i].effort != e else { return true }
+        bots[i].effort = e
+        saveBots()
+        return true
+    }
+
     func setRules(_ text: String, bot: UUID) -> String? {
         if let why = AgentRules.problem(text) { return why }
         guard let i = bots.firstIndex(where: { $0.id == bot }) else { return "That agent is gone." }
@@ -496,6 +536,7 @@ final class AgentBots: ObservableObject {
         }
         var opts = AgentPool.JobOptions()
         opts.model = b.model
+        opts.effort = b.runEffort
         opts.prompt = prompt
         opts.saveToNote = false
         opts.origin = origin
