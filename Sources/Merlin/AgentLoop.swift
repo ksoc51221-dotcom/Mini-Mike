@@ -67,6 +67,61 @@ enum AgentRequest {
         return !words.contains(where: pointing.contains)
     }
 
+    /// Round 17: verbs that ask for a tool on their own when a name or words follow ("message Sam I'm late"):
+    /// a message tool covers them. "text me …" / "email me …" stay as before (often a chat request).
+    static let toolVerbs: Set<String> = ["message", "imessage", "whatsapp", "text", "email"]
+
+    /// Round 17: what the app does when the loop hands words back as QUESTION. A request to DO something that a tool
+    /// covers never goes to a plain chat (a chat has no tools and answers "I cannot"): Merlin asks ONE short question
+    /// with an example, and the next press takes the answer (`followUpTask`). Anything else goes to a chat as before.
+    enum AfterQuestion: Equatable { case chat, ask(String) }
+
+    static func afterQuestion(_ spoken: String, context: ActionContext) -> AfterQuestion {
+        let text = CommandCenter.cleaned(spoken)
+        guard looksLikeRequest(text, context: context) || CalendarIntent.isRequest(text) else { return .chat }
+        return .ask(followUp(text))
+    }
+
+    /// One short question, with an example, for a request whose details are missing.
+    static func followUp(_ text: String) -> String {
+        let w = Set(core(text).split(separator: " ").map(String.init))
+        func has(_ any: [String]) -> Bool { any.contains(where: w.contains) }
+        if has(["timer", "timers", "alarm"]) { return "How long? For example: “set a timer for 5 minutes”." }
+        if has(["reminder", "reminders", "remind"]) { return "What should I remind you about, and when? For example: “remind me to call Mum in 20 minutes”." }
+        if has(["calendar", "event", "events", "schedule"]) { return "What is the event, and when? For example: “add lunch with Sam tomorrow at 1 pm to my calendar”." }
+        if has(["message", "imessage", "whatsapp", "text", "email", "mail"]) { return "Who to, and what should it say? For example: “text Sam I'm running late”." }
+        if has(["note", "notes"]) { return "What should the note be? For example: “make a note called physics terms”." }
+        if has(["file", "files", "folder", "find", "search"]) { return "Which file? For example: “find my physics essay”." }
+        if has(["app", "apps", "open", "launch"]) { return "Which app? For example: “open Notion”." }
+        return "What exactly should I do? For example: “remind me to call Mum in 20 minutes”."
+    }
+
+    /// Round 17: the loop's last line for a do-request. A plain refusal ("I'm sorry, I cannot set a reminder") becomes the
+    /// one follow-up question, and the next press may answer it (true). A line about a rule, a cap, quiet hours or the
+    /// user's own no is never replaced: it is kept exactly.
+    static func afterDone(_ line: String, request spoken: String, context: ActionContext) -> (line: String, awaitAnswer: Bool) {
+        let text = CommandCenter.cleaned(spoken)
+        let l = line.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard looksLikeRequest(text, context: context) || CalendarIntent.isRequest(text),
+              l.range(of: #"\b(?:can't|cannot|can not|unable|not able|i'm sorry|sorry)\b"#, options: .regularExpression) != nil,
+              l.range(of: #"\b(?:rule|rules|cap|limit|budget|quiet|said no|declined|blocked|stopped|password|private)\b|\$"#, options: .regularExpression) == nil
+        else { return (line, false) }
+        return (followUp(text), true)
+    }
+
+    /// Seconds a follow-up question waits for its answer.
+    static let followUpWindow: TimeInterval = 90
+
+    /// Round 17: the answer to Merlin's follow-up question, joined to the request it asked about, or nil (too late,
+    /// empty, or the answer is a new request or a question of its own, which then goes its own way). The answer is data
+    /// for the same task: every tool still asks the user first.
+    static func followUpTask(pending: String, asked: Date, answer spoken: String, now: Date = Date(), context: ActionContext) -> String? {
+        let answer = CommandCenter.cleaned(spoken)
+        guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !looksLikeQuickQuestion(answer),
+              ActionCommand.parse(answer, context: context) == nil else { return nil }
+        return CommandCenter.cleaned(pending) + " — " + answer
+    }
+
     /// True when the words ask Merlin to do something on this Mac (then they go to the loop, not to a chat).
     static func looksLikeRequest(_ text: String, context: ActionContext) -> Bool {
         let words = core(text).split(separator: " ").map(String.init)
@@ -78,8 +133,9 @@ enum AgentRequest {
             return own && words.contains(where: personal.contains)
         }
         if actVerbs.contains(first) { return true }
-        guard targetVerbs.contains(first) else { return false }
         let rest = Array(words.dropFirst())
+        if toolVerbs.contains(first), let next = rest.first, !["me", "it", "this", "that"].contains(next) { return true }
+        guard targetVerbs.contains(first) else { return false }
         // A target word, or a number or time ("remind me at 5pm", "in 20 min").
         if rest.contains(where: { targets.contains($0) || $0.contains(where: \.isNumber) || $0.contains("@") }) { return true }
         let names = Set(context.apps.map { ActionCommand.key($0.name) } + context.routines.map { ActionCommand.key($0.name) })

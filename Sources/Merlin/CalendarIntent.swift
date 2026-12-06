@@ -29,6 +29,9 @@ enum CalendarIntent {
 
     /// True for things like "add X to my calendar …" or "schedule a meeting tomorrow at 3". A plain question that
     /// merely mentions a calendar or a schedule isn't one.
+    /// Round 17: the same test under a name the agent loop's code can call (a source check reads ".look" as an avatar look).
+    static func isRequest(_ text: String) -> Bool { looksLikeRequest(text) }
+
     static func looksLikeRequest(_ text: String, now: Date = Date()) -> Bool {
         let lower = text.lowercased()
         if matches(calendarWord, lower), matches(addVerb, lower) {

@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Point to ask with talk held: whichever arrives first (the picture or the words) waits here for the other.
     private var pendingPicture: (jpeg: Data, png: Data, mouse: NSPoint, app: NSRunningApplication?, at: Date)?
     private var pendingSpoken: String?
+    /// Round 17: a request Merlin asked one follow-up question about (the next press may answer it).
+    private var pendingTask: (text: String, at: Date)?
     /// A point-to-ask picture is being taken.
     private var pointCapturing = false
     /// A spoken command came while pointing: the picture that comes next is not asked about (no chat opens).
@@ -194,6 +196,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !text.isEmpty else { return }
         trigger.hide()
         let route = CommandCenter.route(text, sheets: Library.shared.sheets.map(\.name), actions: commands.actionContext)
+        // Round 17: the answer to Merlin's one follow-up question goes with the request it asked about (only plain words:
+        // a rule, a note command, a picture or a new request goes its own way). Asked once: a joined run asks no more.
+        if let pending = pendingTask {
+            pendingTask = nil
+            if route == .ask, VoiceNote.parse(text) == nil, pendingPicture == nil, !pointAsk.isActive, !pointCapturing,
+               let joined = AgentRequest.followUpTask(pending: pending.text, asked: pending.at, answer: text, context: commands.actionContext) {
+                return runAgent(joined, followUp: false) { [weak self] line in
+                    guard let self, !self.voice.isTalking else { return }
+                    self.voice.say(line)
+                }
+            }
+        }
         switch route {
         case .video(let intent):
             return summarizeVideo(intent)
@@ -260,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The agent loop (C1b): Claude gets the words and Merlin's tools and does the task; `report` shows the status lines
     /// and the last line. If Claude reads the words as a question, they go to a chat as before.
-    private func runAgent(_ text: String, report: @escaping (String) -> Void) {
+    private func runAgent(_ text: String, followUp: Bool = true, report: @escaping (String) -> Void) {
         if let bots = AgentBots.shared, let named = bots.route(text) {
             return report(bots.send(named.task, to: named.bot.id))
         }
@@ -275,11 +289,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tools.startAgent = { [weak self, weak tools] task in
             AgentBots.handoff(task, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: AgentBots.shared, pool: self?.agents)
         }
-        report("Working on it…")
+        report("Merlin is on it…") // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools) { [weak self] outcome in
             switch outcome {
-            case .done(let line), .failed(let line): report(line)
-            case .question: self?.askSpoken(text, mouse: mouse, app: app)
+            case .done(let line):
+                // Round 17: a refusal of a do-request becomes one short question (asked once).
+                guard let self, followUp else { return report(line) }
+                let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext)
+                if shown.awaitAnswer { self.pendingTask = (text, Date()) }
+                report(shown.line)
+            case .failed(let line): report(line)
+            case .question:
+                // Round 17: a request to do something never goes to a plain chat (it has no tools and says "I cannot").
+                guard let self else { return }
+                switch AgentRequest.afterQuestion(text, context: self.commands.actionContext) {
+                case .ask(let line) where followUp:
+                    self.pendingTask = (text, Date())
+                    report(line)
+                case .ask(let line):
+                    report(line)
+                case .chat:
+                    self.askSpoken(text, mouse: mouse, app: app)
+                }
             }
         }
     }

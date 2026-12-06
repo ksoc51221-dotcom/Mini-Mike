@@ -8502,3 +8502,52 @@ extension FeatureTests {
               inLive == 0 && kLive > 0 && atEnd == 1 && tv.restyles - r1 == 1 && kerned(tv) == 0 && tv.string == eco)
     }
 }
+
+// MARK: - Round 17: a spoken (Tab + Q) request to DO something reaches the agent loop and never ends in "I cannot"
+extension FeatureTests {
+    static func spokenTaskChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        // The spoken route's own decision (main.swift `voiceCommand` checks these in this order: `AgentRequest.path`).
+        func path(_ t: String) -> AgentRequest.Path { AgentRequest.path(t, context: ctx) }
+        // What the app does if the loop hands the words back as QUESTION (main.swift `runAgent`).
+        func after(_ t: String) -> AgentRequest.AfterQuestion { AgentRequest.afterQuestion(t, context: ctx) }
+        func asks(_ t: String) -> Bool { if case .ask = after(t) { return true }; return false }
+        let reminder = "hey Merlin can you set a reminder for me"
+        let timer = "Merlin can you set a timer for me for five minutes"
+        check("r17 repro: the timer sentence goes to the agent loop", path(timer) == .agent)
+        check("r17 repro: the reminder sentence goes to the agent loop", path(reminder) == .agent)
+        check("r17 repro: a reminder with no details handed back as QUESTION asks one question, not a plain chat",
+              after(reminder) == .ask("What should I remind you about, and when? For example: “remind me to call Mum in 20 minutes”."))
+        let spread = ["can you set a reminder", "please set a reminder to call Mum at 5pm", "hey Merlin remind me in 10 minutes",
+                      "could you set a timer for 10 minutes for me", "Merlin, open Notion please", "can you message Sam that I'm late",
+                      "please text Mum I'm on my way", "hey Merlin make a note for me", "could you find my physics essay for me",
+                      "can you create an event for me"]
+        let notAgent = spread.filter { ![.agent, .rule, .calendar, .note].contains(path($0)) }
+        check("r17 spread: ten do-requests reach a tool path (rule, calendar, note or the loop): \(notAgent)", notAgent.isEmpty)
+        let toChat = spread.filter { [.agent].contains(path($0)) && !asks($0) }
+        check("r17 spread: none of them falls back to a plain chat: \(toChat)", toChat.isEmpty)
+        check("r17 spread: the follow-up fits the tool", AgentRequest.followUp("can you set a timer").hasPrefix("How long")
+              && AgentRequest.followUp("can you message Sam").hasPrefix("Who to") && AgentRequest.followUp("find my essay").hasPrefix("Which file")
+              && AgentRequest.followUp("make a note").hasPrefix("What should the note"))
+        let negatives = ["how do I set a reminder on my iPhone?", "what is a reminder app?", "why does a ball fall at 9.8 metres per second squared",
+                         "text me the answer", "remind me what elasticity means"]
+        let leaked = negatives.filter { path($0) == .agent || asks($0) }
+        check("r17 negatives: questions stay plain answers: \(leaked)", leaked.isEmpty)
+        // The loop's own refusal of a do-request becomes the question; a rule, cap or "you said no" line is kept exactly.
+        let refusal = AgentRequest.afterDone("I'm sorry, I cannot set a reminder for you.", request: reminder, context: ctx)
+        check("r17 repro: the loop's own refusal of a reminder becomes one question", refusal.awaitAnswer && refusal.line.hasPrefix("What should I remind you"))
+        check("r17: safety lines and real answers stay as they are",
+              AgentRequest.afterDone("I can't do that: it is blocked by your rule.", request: reminder, context: ctx) == ("I can't do that: it is blocked by your rule.", false)
+              && AgentRequest.afterDone("Sorry, this task would pass the $1.00 cap.", request: reminder, context: ctx).awaitAnswer == false
+              && AgentRequest.afterDone("Timer set for 5 minutes.", request: timer, context: ctx) == ("Timer set for 5 minutes.", false)
+              && AgentRequest.afterDone("I cannot see your screen.", request: "what is a reminder app?", context: ctx).awaitAnswer == false)
+        // The follow-up answer: joined to the request it asked about, within 90 s, and only when it is not a new request.
+        let t0 = Date()
+        check("r17 follow-up: the answer joins the request", AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "call Mum in 20 minutes",
+              now: t0.addingTimeInterval(10), context: ctx) == "can you set a reminder for me — call Mum in 20 minutes")
+        check("r17 follow-up: too late, a new request, or a question goes its own way",
+              AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "call Mum", now: t0.addingTimeInterval(200), context: ctx) == nil
+              && AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "open Notion", now: t0, context: ctx) == nil
+              && AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "who won the world cup in 2022", now: t0, context: ctx) == nil)
+    }
+}

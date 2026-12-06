@@ -42,6 +42,7 @@ enum FeatureTests {
         chatStarChecks(check)
         actionChecks(check)
         agentChecks(check)
+        spokenTaskChecks(check)
         MainActor.assumeIsolated { edgePanelChecks(check) }
         MainActor.assumeIsolated { edgeLensChecks(check) }
         MainActor.assumeIsolated { spotifyDockChecks(check) }
