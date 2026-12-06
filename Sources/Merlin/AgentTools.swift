@@ -35,6 +35,8 @@ final class AgentTools {
     var onAsk: ((Bool) -> Void)?
     /// Hands a long task to a background agent: (the task) → a status line. Nil: no `start_agent` tool.
     var startAgent: ((String) -> String)?
+    /// Round 17, slice C: (the task, the agent name the loop gave, maybe empty) → a status line. Set by the app's quick loop.
+    var startAgentTo: ((String, String) -> String)?
     /// The tools this run offers (an agent can't start another agent; an unattended run gets no `remember`,
     /// `start_agent` or routine tools).
     var visibleList: [[String: Any]] {
@@ -579,7 +581,9 @@ final class AgentTools {
              ["name": ["type": "string", "description": "The taught task's name"]], required: ["name"]),
         suggestTool(new: true),
         tool("start_agent", "Hand a long task to a background Merlin agent (Sonnet, the web, up to 10 minutes): research, finding sources, comparing options, a summary into a note. Give the task in the user's own words.",
-             ["task": ["type": "string"]], required: ["task"]),
+             ["task": ["type": "string"],
+              "agent": ["type": "string", "description": "Optional: the exact name of one agent from AGENTS whose role fits the task. Leave it out when unsure."]],
+             required: ["task"]),
     ]
 
     /// `suggest_change`. Round 16, slice 4: `new` false (a routine, a hand-off) leaves out the new-task kind, which the
@@ -842,7 +846,9 @@ final class AgentTools {
             let task = str("task")
             guard !task.isEmpty else { return AgentToolResult(text: "start_agent needs the task.", isError: true) }
             // The started job is attended (Merlin's own words, `AgentBots.handoff`): its dialogs are the normal panel.
-            return AgentToolResult(text: onMain { start(task) }, isError: false)
+            // Round 17, slice C: an agent named from AGENTS takes it (the app resolves the name; unknown → Merlin).
+            let who = str("agent")
+            return AgentToolResult(text: onMain { startAgentTo.map { $0(task, who) } ?? start(task) }, isError: false)
         case "mail_read":
             let n = (args["count"] as? Double).map { Int($0) } ?? (args["count"] as? Int) ?? 5
             onMain { onStep?("Reading your inbox") }
