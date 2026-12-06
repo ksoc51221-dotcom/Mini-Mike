@@ -304,10 +304,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Round 17, slice C: the loop may hand the task to a fitting existing agent (named from AGENTS, resolved here).
         tools.startAgentTo = { [weak self, weak tools] task, name in
-            let who = AgentBots.shared?.resolve(name)?.name ?? AgentBot.defaultName
-            report(AgentBots.onItLine(who))
-            return AgentBots.handoff(task, agent: name, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
-                                     bots: AgentBots.shared, pool: self?.agents)
+            let r = AgentBots.handoffRun(task, agent: name, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
+                                         bots: AgentBots.shared, pool: self?.agents)
+            // Repair C1-3: only when the job really started, and never a second "Merlin is on it…".
+            if let who = r.started, who != AgentBot.defaultName { report(AgentBots.onItLine(who)) }
+            return r.line
         }
         report("Merlin is on it…") // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in

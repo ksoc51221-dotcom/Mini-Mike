@@ -404,9 +404,10 @@ final class AgentLoop {
     /// Round 17, slice C: with `roster` (`AgentBots.roster`), the loop may hand a task to a fitting existing agent.
     static func rosterPart(_ roster: String?) -> String {
         guard let roster else { return "" }
-        return "\n- A quick fixed thing (a timer, a reminder, opening an app, a short fact) you do yourself. A task or question " +
-            "that fits one agent's role in AGENTS better than Merlin's: call start_agent with the task and that agent's exact name " +
-            "as \"agent\". Unsure: leave \"agent\" out (Merlin takes it). Never ask for a new agent.\n" + roster
+        return "\n- A quick fixed thing (a timer, a reminder, opening an app, a short fact) you do yourself. A question or a chat " +
+            "request still gets QUESTION, also when it fits an agent's role. A task to produce or do something that fits one " +
+            "agent's role in AGENTS better than Merlin's: call start_agent with the task and that agent's exact name as \"agent\". " +
+            "Unsure: leave \"agent\" out (Merlin takes it). Never ask for a new agent.\n" + roster
     }
 
     static func systemPrompt(today: Date = Date(), roster: String? = nil) -> String {

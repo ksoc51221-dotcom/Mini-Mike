@@ -504,30 +504,47 @@ final class AgentBots: ObservableObject {
     struct Handoff {
         var words: String
         var marks: AgentMarks
+        /// Repair C1-1: a hand-off to an agent that is NOT the default one also runs under the default agent "Merlin"'s
+        /// rules (the rules the quick loop ran under), so the model's pick can never shop for a rule-free agent.
+        var starterRules: [String] = []
+        var starterUnchecked = false
     }
 
-    /// The quick loop's `start_agent` (main.swift): the task goes to the default agent "Merlin" as an ATTENDED user
+    /// The quick loop's `start_agent` (main.swift): the task goes to the agent the loop named (else "Merlin") as an ATTENDED user
     /// run (the normal panel, Chrome clicks and `remember` as before), with Merlin's own words for every "in your
     /// words" check and the quick run's marks; no `ask_agent`. With no agents, the plain pool job, the same way.
     /// Round 17, slice C: `agent` is a name from the quick loop's AGENTS list; `resolve` finds it (exact, any case) or
     /// gives the default agent. Never creates an agent. The job is that agent's normal `dispatch`, as a typed task is.
     static func handoff(_ task: String, agent: String? = nil, words: String, marks: AgentMarks, bots: AgentBots?, pool: AgentPool?) -> String {
-        let h = Handoff(words: words, marks: marks)
+        return handoffRun(task, agent: agent, words: words, marks: marks, bots: bots, pool: pool).line
+    }
+
+    /// Repair C1-3: (the agent's name when its job really started, else nil; the line). The model's pick runs under the
+    /// target's rules AND, for a target that is not Merlin, Merlin's rules too (C1-1).
+    static func handoffRun(_ task: String, agent: String? = nil, words: String, marks: AgentMarks, bots: AgentBots?,
+                           pool: AgentPool?) -> (started: String?, line: String) {
+        var h = Handoff(words: words, marks: marks)
         if let bots, let b = bots.resolve(agent) {
-            return bots.dispatch(task, to: b.id, origin: .user, handoff: h).line + " Open the Agents window to follow it."
+            if let starter = bots.defaultBot, starter.id != b.id {
+                h.starterRules = starter.rules ?? []
+                h.starterUnchecked = starter.rulesUnchecked == true
+            }
+            let r = bots.dispatch(task, to: b.id, origin: .user, handoff: h)
+            return (r.started ? b.name : nil, r.line + " Open the Agents window to follow it.")
         }
-        guard let pool else { return "Agents aren't ready." }
+        guard let pool else { return (nil, "Agents aren't ready.") }
         var o = AgentPool.JobOptions()
         o.origin = .user
         o.handoff = true
         o.userWords = words
         o.startMarks = marks
-        return pool.start(task, name: nil, botID: nil, options: o)
+        return (nil, pool.start(task, name: nil, botID: nil, options: o))
     }
 
     /// Round 17, slice C: the agent a name means (exact, any case), else the default agent "Merlin". Reads only.
     func resolve(_ name: String?) -> AgentBot? {
-        let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.hasPrefix("@") || n.hasPrefix("＠") { n = String(n.dropFirst()).trimmingCharacters(in: .whitespaces) } // C1-3
         return (n.isEmpty ? nil : bots.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }) ?? defaultBot
     }
 
@@ -597,14 +614,15 @@ final class AgentBots: ObservableObject {
             ?? Self.promptChat(chatShown).filter { $0.privateData == true }.map(\.text)
         let chatPrivate = !flaggedTexts.isEmpty
         // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
-        // routine under the rules of the agent whose chat made it, read now; a handoff goes to "Merlin", the starter.
+        // routine under the rules of the agent whose chat made it, read now; a Tab + Q hand-off under Merlin's rules too
+        // when it went to another agent (Repair C1-1: `Handoff.starterRules`).
         let routineSched = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
         let creatorRules: [String] = routineSched.map { s in s.creatorRules ?? rules(s.creator ?? s.botID) } ?? []
         // Repair 4, finding 2: the lost-rules state goes with the rules (a frozen copy, or the creator's now).
         let creatorUnchecked: Bool = routineSched.map { s in
             s.creatorRules != nil ? s.creatorRulesUnchecked == true : bots.first { $0.id == (s.creator ?? s.botID) }?.rulesUnchecked == true
         } ?? false
-        let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, b.rules ?? []])
+        let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, handoff?.starterRules ?? [], b.rules ?? []])
         let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: chatShown, facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
@@ -645,6 +663,7 @@ final class AgentBots: ObservableObject {
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer
         // Repair 3, finding 4: lost rules Merlin has not checked: every risky step asks.
         opts.rulesUnchecked = b.rulesUnchecked == true || ask?.rulesUnchecked == true || creatorUnchecked
+            || handoff?.starterUnchecked == true
         // The tool only in an attended run, and only for a task Merlin's typed words of this run name.
         if attended {
             opts.taughtLookup = { [weak self] name in
