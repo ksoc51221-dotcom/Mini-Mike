@@ -230,6 +230,8 @@ final class AgentPool: ObservableObject {
         /// (nil: no `suggest_change`; set only for an attended run or a time routine).
         var roleRead: String? = nil
         var suggest: ((AgentSuggestCall) -> AgentToolResult)? = nil
+        /// Round 16, slice 4: the run may suggest a new taught task (Merlin's own run in this chat), so the tool offers it.
+        var suggestNew = false
     }
     private var options: [UUID: JobOptions] = [:]
     private var wroteNote: [UUID: String] = [:]
@@ -358,6 +360,7 @@ final class AgentPool: ObservableObject {
         // Slice 5: never for an event run or an asked agent (their input is foreign text).
         let maySuggest = origin == .user || origin.isTimeRoutine
         tools.suggestChange = maySuggest ? opts.suggest : nil
+        tools.mayProposeNew = maySuggest && opts.suggestNew
         tools.roleRead = maySuggest ? opts.roleRead : nil
     }
 

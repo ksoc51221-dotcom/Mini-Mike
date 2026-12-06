@@ -150,6 +150,8 @@ enum AgentSelfTaught {
         var steps: [String]
         /// The run read private data (the sheet says so in one line).
         var privateData: Bool
+        /// The answer this draft came from (its button goes once the task is saved).
+        var message: UUID? = nil
         static func == (a: Draft, b: Draft) -> Bool { a.name == b.name && a.steps == b.steps && a.privateData == b.privateData }
     }
 
@@ -234,7 +236,7 @@ enum AgentSelfTaught {
     /// run's task (one run at a time per agent); it has `routine` for a routine or event run and `fromAgent` for an asked
     /// agent's run. A private run (the answer or its task flagged) has none. A group run's answer is never in this chat.
     static func offers(_ m: AgentMessage, in chat: [AgentMessage]) -> Bool {
-        guard m.role == .agent, m.state == .done, m.approval == nil, m.suggestion == nil, m.privateData != true,
+        guard m.role == .agent, m.state == .done, m.taskSaved != true, m.approval == nil, m.suggestion == nil, m.privateData != true,
               let i = chat.firstIndex(where: { $0.id == m.id }), let task = chat[..<i].last(where: { $0.role == .user }),
               task.routine == nil, task.fromAgent == nil, task.privateData != true, task.handoff == false else { return false }
         return steps(m.steps ?? []).count >= minSteps
@@ -246,6 +248,6 @@ enum AgentSelfTaught {
         let i = chat.firstIndex { $0.id == m.id } ?? chat.count
         let task = chat[..<i].last { $0.role == .user }
         return Draft(name: task?.fromAgent == nil ? name(task?.text) : fallbackName, steps: steps(m.steps ?? []),
-                     privateData: m.privateData == true)
+                     privateData: m.privateData == true, message: m.id)
     }
 }

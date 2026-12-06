@@ -135,7 +135,16 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
     @Published var query = "" { didSet { refreshList() } }
     @Published private(set) var list: [Note] = []
     @Published var listOpen = true
-    @Published var instruction = ""
+    /// The "Tell Merlin" box. Each note has its own unsent text (`drafts`, by note id); switching notes shows that
+    /// note's own draft, and a sent instruction clears only its own note's draft.
+    var instruction: String {
+        get { drafts[draftKey] ?? "" }
+        set { objectWillChange.send(); drafts[draftKey] = newValue.isEmpty ? nil : newValue }
+    }
+    private var drafts: [UUID: String] = [:]
+    /// The note whose instruction Merlin is working on (its draft is cleared when the edit lands).
+    private var draftID: UUID?
+    private var draftKey: UUID { noteID ?? UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) }
     @Published private(set) var ai = NoteAIEdit()
     @Published var message: String?
     /// The name field has the cursor (a rename in progress is not overwritten).
@@ -262,6 +271,7 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
         guard let id = noteID else { return }
         guard let s = library.sheet(id) else {
             // Deleted elsewhere: show the newest note, or nothing.
+            drafts[id] = nil
             noteID = nil
             base = ""
             dirty = false
@@ -286,6 +296,7 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
         save()
         let text = textView.string
         let instr = instruction
+        draftID = id
         guard ai.start(noteID: id, text: text, instruction: instr) else { return }
         message = nil
         textView.isEditable = false
@@ -299,7 +310,7 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
         textView.isEditable = true
         if let new = ai.finish(result, noteID: noteID, text: textView.string) {
             textView.replaceAll(with: new, actionName: "Merlin's Edit")
-            instruction = ""
+            if let d = draftID { drafts[d] = nil; objectWillChange.send() }
             save()
         } else if case .failed(let why) = ai.phase {
             message = why

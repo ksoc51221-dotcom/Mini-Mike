@@ -579,6 +579,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16R1Checks(check) }
         MainActor.assumeIsolated { agentR16R2aChecks(check) }
         MainActor.assumeIsolated { agentR16S3Checks(check) }
+        MainActor.assumeIsolated { agentR16S4Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6159,7 +6160,7 @@ extension FeatureTests {
         // MARK: The tool and the prompt offer the new kind
         let schema = AgentTools.list.first { $0["name"] as? String == "suggest_change" }.map { "\($0)" } ?? ""
         check("selftaught: suggest_change and its prompt line offer a new taught task (new:<name>), still only a suggestion",
-              schema.contains("new:<name>") && AgentSuggest.promptLine.contains("new:") && AgentSuggest.promptLine.contains("only a suggestion card"))
+              schema.contains("new:<name>") && AgentSuggest.promptLineNew.contains("new:") && AgentSuggest.promptLineNew.contains("only a suggestion card"))
 
         // MARK: A new-task card: saved only on Apply, and only once
         plan.scripts["Tutor"] = suggesting([["target": "new:Lab write up", "new_text": labSteps, "reason": "You ask for this each week."]])
@@ -6600,7 +6601,7 @@ extension FeatureTests {
         let jText = (try? String(contentsOf: jl.archiveFile(o.id), encoding: .utf8)) ?? ""
         check("chatsearch: an archive that is no list is copied aside, locked and never written over",
               jEmpty && jText == junk && bad(jl.archiveFile(o.id)) && jl.lockedFiles.contains(jl.archiveFile(o.id)) && jl.archive(o.id).isEmpty
-              && jl.messages(o.id).count == 206)
+              && jl.messages(o.id).count == 207) // 206 messages and the one "can't be archived" line (round 16, slice 4)
         let lossyDir = folder("lossy")
         let lb = AgentBots(pool: makePool(), folder: lossyDir)
         let l = lb.create(name: "Lossy", role: "", model: "haiku")!
@@ -6802,6 +6803,8 @@ extension FeatureTests {
             for i in from..<(from + n) { bots.debugAppendMessage(msg(i % 2 == 0 ? .user : .agent, "filler \(i)", i), to: id) }
         }
         func texts(_ list: [AgentMessage]) -> [String] { list.map(\.text) }
+        // Round 16, slice 4: a chat kept past 200 by a failing archive carries one line that says so; the lists below leave it out.
+        func plain(_ list: [AgentMessage]) -> [String] { texts(list).filter { $0 != AgentBots.archiveLockedLine } }
         func fillers(_ r: Range<Int>) -> [String] { r.map { "filler \($0)" } }
         func diskArchive(_ url: URL) -> [String] {
             guard let data = try? Data(contentsOf: url), let list = try? JSONDecoder().decode([AgentMessage].self, from: data) else { return [] }
@@ -6820,14 +6823,14 @@ extension FeatureTests {
         let lbAgain = AgentBots(pool: makePool(), folder: lockDir)
         check("repairB1: A: a locked archive keeps every overflow message in the chat (none lost), also after a reload",
               lb.lockedFiles.contains(lb.archiveFile(lk.id)) && lockedText == junk
-              && texts(lb.messages(lk.id)) == fillers(0..<205) && texts(lbAgain.messages(lk.id)) == fillers(0..<205))
+              && plain(lb.messages(lk.id)) == fillers(0..<205) && plain(lbAgain.messages(lk.id)) == fillers(0..<205))
         // The archive file is fixed by hand: the next load moves the whole overflow into it, and the chat is back at 200.
         try? Data("[]".utf8).write(to: lb.archiveFile(lk.id))
         let lbFixed = AgentBots(pool: makePool(), folder: lockDir)
         let lbFixedAgain = AgentBots(pool: makePool(), folder: lockDir)
         check("repairB1: A: once the archive loads again, the kept overflow moves into it and the chat is back at 200",
-              texts(lbFixed.messages(lk.id)) == fillers(5..<205) && diskArchive(lbFixed.archiveFile(lk.id)) == fillers(0..<5)
-              && texts(lbFixedAgain.messages(lk.id)) == fillers(5..<205) && texts(lbFixedAgain.archive(lk.id)) == fillers(0..<5))
+              plain(lbFixed.messages(lk.id)) == fillers(6..<205) && diskArchive(lbFixed.archiveFile(lk.id)) == fillers(0..<6)
+              && plain(lbFixedAgain.messages(lk.id)) == fillers(6..<205) && texts(lbFixedAgain.archive(lk.id)) == fillers(0..<6))
 
         // MARK: A: a failed archive write (not locked) keeps the overflow in the chat until a later save works
         let wDir = folder("unwritable")
@@ -6840,13 +6843,13 @@ extension FeatureTests {
         var isDir: ObjCBool = false
         let stillDir = fm.fileExists(atPath: wFile.path, isDirectory: &isDir) && isDir.boolValue
         check("repairB1: A: an archive write that fails keeps the overflow message in the chat",
-              stillDir && !wb.lockedFiles.contains(wFile) && texts(wb.messages(w.id)) == fillers(0..<201))
+              stillDir && !wb.lockedFiles.contains(wFile) && plain(wb.messages(w.id)) == fillers(0..<201))
         try? fm.removeItem(at: wFile)
         fill(wb, w.id, 1, from: 201)
         let wRead = AgentBots(pool: makePool(), folder: wDir)
         check("repairB1: A: the next save that works moves the whole overflow into the archive",
-              texts(wb.messages(w.id)) == fillers(2..<202) && texts(wb.archive(w.id)) == fillers(0..<2)
-              && diskArchive(wFile) == fillers(0..<2) && texts(wRead.messages(w.id)) == fillers(2..<202))
+              plain(wb.messages(w.id)) == fillers(3..<202) && texts(wb.archive(w.id)) == fillers(0..<3)
+              && diskArchive(wFile) == fillers(0..<3) && plain(wRead.messages(w.id)) == fillers(3..<202))
 
         // MARK: B: a chat file over 200 at load sends the dropped part to the archive (cards dropped as before)
         let bDir = folder("load")
@@ -7716,5 +7719,217 @@ extension FeatureTests {
               && (text["AgentAvatar.swift"] ?? "").contains("if let removePhoto, photo != nil {"))
         check("r16s3: the open panel takes pictures only", (text["AgentPhoto.swift"] ?? "").contains("panel.allowedContentTypes = [.image]"))
         try? fm.removeItem(at: tmp)
+    }
+
+    // MARK: Round 16, slice 4: plain faults (a table in a note, a note's draft, the "Pages used" footer, "Save as a task",
+    // the Effort list's clicks, a doc comment, `new:` in a routine, the archive notice)
+    @MainActor static func agentR16S4Checks(_ check: (String, Bool) -> Void) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-r16s4-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        func source(_ f: String) -> String { (try? String(contentsOf: srcDir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
+
+        // a) A table in a note: header, rule row, pipes and the space that lines the columns up. The text never changes.
+        let table = "| Term | Meaning |\n|---|---|\n| MC | cost |"
+        let ts = NoteMarkdown.spans(table)
+        let tns = table as NSString
+        func pads(_ spans: [NoteMarkdown.Span]) -> [CGFloat] { spans.compactMap { if case .tablePad(let n) = $0.kind { return n } else { return nil } } }
+        check("r16s4 a: a table gets a header span, a rule span, nine pipes and the pads that line the columns up",
+              ts.contains { $0.kind == .tableHeader && tns.substring(with: $0.range) == "| Term | Meaning |" }
+              && ts.contains { $0.kind == .tableRule && tns.substring(with: $0.range) == "|---|---|" }
+              && ts.filter { $0.kind == .tablePipe }.count == 9 && pads(ts) == [3, 6, 2, 3])
+        check("r16s4 a: each pad sits on the last character of its cell (a dash or the cell's trailing space)",
+              ts.filter { if case .tablePad = $0.kind { return true } else { return false } }.map { tns.substring(with: $0.range) } == ["-", "-", " ", " "])
+        check("r16s4 a: pipe lines with no rule row are not a table (no pads), and a table in a code fence stays plain",
+              pads(NoteMarkdown.spans("| a | b |\n| cc | d |")).isEmpty && NoteMarkdown.tableSpans("```\n" + table + "\n```").isEmpty)
+        let ru = "|Слово|Значение|\n|---|---|\n|кот|cat 😀|"
+        let rns = ru as NSString
+        check("r16s4 a: Russian and emoji cells keep valid UTF-16 ranges",
+              NoteMarkdown.tableSpans(ru).allSatisfy { NSMaxRange($0.range) <= rns.length } && !pads(NoteMarkdown.tableSpans(ru)).isEmpty)
+        let wideSpans = NoteMarkdown.spans(MarkdownTable.economicsSample, fit: NoteMarkdown.tableFit)
+        check("r16s4 a: a table too wide for the note is not padded (it would wrap on every row) but keeps its header and pipes",
+              pads(wideSpans).isEmpty && wideSpans.contains { $0.kind == .tableHeader } && wideSpans.contains { $0.kind == .tablePipe }
+              && !pads(NoteMarkdown.spans(MarkdownTable.economicsSample)).isEmpty && !pads(NoteMarkdown.spans(table, fit: NoteMarkdown.tableFit)).isEmpty)
+        let (nScroll, nView) = NoteTextView.make()
+        _ = nScroll
+        nView.load(table)
+        let storage = nView.textStorage
+        let kerned = (0..<(storage?.length ?? 0)).filter { (storage?.attribute(.kern, at: $0, effectiveRange: nil) as? CGFloat ?? 0) > 0 }
+        check("r16s4 a: styling adds the space as kerning, keeps the text as typed, and the header is bold",
+              nView.string == table && kerned.count == 4 && NoteTextView.tableCharWidth > 3
+              && (storage?.attribute(.font, at: 2, effectiveRange: nil) as? NSFont) == NoteTextView.font(12.5, .semibold, mono: true))
+
+        // b) The "Tell Merlin" box keeps one draft for each note.
+        let lib = Library(directory: { () -> URL in
+            let d = folder("notes")
+            try? fm.createDirectory(at: d.appendingPathComponent("notes", isDirectory: true), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: d.appendingPathComponent("bin", isDirectory: true), withIntermediateDirectories: true)
+            return d
+        }())
+        let c = NoteWindowController(library: lib, canKey: true)
+        let sess = c.session
+        _ = c.layoutAndFocus()
+        let realRun = NoteAI.run
+        defer { NoteAI.run = realRun }
+        func type(_ t: String) { sess.textView.insertText(t, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+        sess.newNote(); type("First note"); sess.save()
+        let n1 = sess.noteID
+        sess.instruction = "make it shorter"
+        sess.newNote(); type("Second note"); sess.save()
+        let n2 = sess.noteID
+        check("r16s4 b: a new note starts with an empty box (the first note's draft does not carry over)", n1 != n2 && sess.instruction.isEmpty)
+        sess.instruction = "add a title"
+        if let n1 { sess.select(n1) }
+        check("r16s4 b: going back shows the first note's own draft", sess.instruction == "make it shorter")
+        if let n2 { sess.select(n2) }
+        check("r16s4 b: and the second note keeps its draft", sess.instruction == "add a title")
+        var sent = ""
+        NoteAI.run = { prompt, _, done in sent = prompt; done(.success("Second note\nWith a title")) }
+        sess.runAI()
+        check("r16s4 b: sending clears only that note's draft", sent.contains("add a title") && sess.instruction.isEmpty)
+        if let n1 { sess.select(n1) }
+        check("r16s4 b: the other note still has its draft", sess.instruction == "make it shorter")
+
+        // c) The "Pages used" footer.
+        typealias T = AgentAnswerText
+        check("r16s4 c: \"Pages used: none\" and an empty \"Pages used:\" are not shown",
+              T.shown("It is 366 days.\n\nPages used: none") == "It is 366 days."
+              && T.shown("It is 366 days.\n\nPages used:") == "It is 366 days."
+              && T.shown("It is 366 days.\n\nPages used:\n") == "It is 366 days."
+              && T.shown("Done.\n\n**Pages used:** none.") == "Done."
+              && T.shown("Done.\nPages used:\nNone") == "Done."
+              && T.shown("Done.\n\nPages used: n/a\n\n") == "Done.")
+        let real = "Late homework loses a grade.\n\nPages used:\nhttps://school.example/rules"
+        check("r16s4 c: a real list is kept, and so is text that only mentions pages used",
+              T.shown(real) == real && T.shown("Pages used: https://a.example") == "Pages used: https://a.example"
+              && T.shown("I read it. The pages used are listed above.") == "I read it. The pages used are listed above."
+              && T.shown("Plain answer") == "Plain answer" && T.shown("Pages used: none\nand more text") == "Pages used: none\nand more text")
+
+        // d) "Save as a task" goes once the task is saved, and stays gone after a restart.
+        let suite = "merlin.r16s4.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func makePool() -> AgentPool {
+            AgentPool(profile: .worker, makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        }
+        let bDir = folder("bots")
+        let bots = AgentBots(pool: makePool(), folder: bDir)
+        let tutor = bots.create(name: "Tutor", role: "explains physics", model: "haiku")!
+        let ask = AgentMessage(id: UUID(), role: .user, text: "write up my physics lab", date: Date(), handoff: false)
+        let ans = AgentMessage(id: UUID(), role: .agent, text: "Done.", date: Date(), state: .done,
+                               steps: ["Searching: lab method examples", "Reading: physics.example", "Writing in Physics"])
+        bots.debugAppendMessage(ask, to: tutor.id)
+        bots.debugAppendMessage(ans, to: tutor.id)
+        let draft = AgentSelfTaught.draft(ans, in: bots.messages(tutor.id))
+        check("r16s4 d: the draft knows its answer, and the button shows before a save",
+              draft.message == ans.id && AgentSelfTaught.offers(ans, in: bots.messages(tutor.id)))
+        bots.markTaskSaved(message: ans.id, bot: tutor.id)
+        let saved = bots.messages(tutor.id).first { $0.id == ans.id }
+        check("r16s4 d: after the save the button is gone for that answer", saved?.taskSaved == true
+              && !AgentSelfTaught.offers(saved ?? ans, in: bots.messages(tutor.id)))
+        let reloaded = AgentBots(pool: makePool(), folder: bDir)
+        let again = reloaded.messages(tutor.id).first { $0.id == ans.id }
+        check("r16s4 d: it stays gone after a restart (the flag is in the chat file)", again?.taskSaved == true
+              && !AgentSelfTaught.offers(again ?? ans, in: reloaded.messages(tutor.id)))
+        let oldShape = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","role":"user","text":"hi","date":0}"#
+        check("r16s4 d: an old chat message without the flag still loads",
+              (try? JSONDecoder().decode(AgentMessage.self, from: Data(oldShape.utf8)))?.taskSaved == nil)
+        let sheetSrc = source("AgentsWindow.swift")
+        check("r16s4 d: only the Teach sheet's Save marks it", sheetSrc.contains("if let m = draft?.message { store.markTaskSaved(message: m, bot: bot) }")
+              && !source("AgentLoop.swift").contains("markTaskSaved") && !source("AgentTools.swift").contains("markTaskSaved"))
+
+        // e) The open Effort list: only the list and the close layer take clicks; the fields under it take none.
+        let clickOpen = AgentsWindow.rulesBoxTakesClick(listOpen: true), clickClosed = AgentsWindow.rulesBoxTakesClick(listOpen: false)
+        check("r16s4 e: with the Effort list open a click on the Rules box does not reach its text view; with no list open it does",
+              !clickOpen && clickClosed)
+        check("r16s4 e: the sheet's fields stop taking clicks while a list is open, and the overlay takes them only then",
+              sheetSrc.contains(".allowsHitTesting(open == nil)") && sheetSrc.contains(".allowsHitTesting(open != nil)")
+              && sheetSrc.contains(".contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))") && sheetSrc.contains(".zIndex(1)"))
+
+        // f) The doc comment of the rules setter sits on setRules, and the effort setter has its own.
+        let botsSrc = source("AgentBots.swift")
+        let effortAt = botsSrc.range(of: "func setEffort(")?.lowerBound
+        let rulesAt = botsSrc.range(of: "func setRules(")?.lowerBound
+        func docBefore(_ at: String.Index?) -> String {
+            guard let at else { return "" }
+            return String(botsSrc[..<at].components(separatedBy: "\n").dropLast().suffix(5).joined(separator: "\n"))
+        }
+        check("r16s4 f: setRules has the rules doc, setEffort has the effort doc, and neither has the other's",
+              docBefore(rulesAt).contains("Saves an agent's rules from its sheet") && !docBefore(rulesAt).contains("The effort of an agent")
+              && docBefore(effortAt).contains("The effort of an agent") && !docBefore(effortAt).contains("Saves an agent's rules"))
+
+        // g) A routine's prompt and tool never offer `new:`; Merlin's own run still does.
+        let routinePrompt = AgentBots.prompt(task: "t", bot: tutor, chat: [], suggest: true, suggestNew: false)
+        let ownPrompt = AgentBots.prompt(task: "t", bot: tutor, chat: [], suggest: true, suggestNew: true)
+        check("r16s4 g: a routine's prompt line does not mention new: (Merlin's own run's does)",
+              routinePrompt.contains(AgentSuggest.promptLine) && !routinePrompt.contains("new:") && !routinePrompt.contains("new taught task")
+              && ownPrompt.contains(AgentSuggest.promptLineNew) && ownPrompt.contains("new:<short name>")
+              && AgentSuggest.promptLineNew.hasPrefix(AgentSuggest.promptLine))
+        let routineTool = "\(AgentTools.suggestTool(new: false))", ownTool = "\(AgentTools.suggestTool(new: true))"
+        check("r16s4 g: the suggest_change schema leaves new: out for a routine, and keeps it for Merlin's own run",
+              !routineTool.contains("new:") && !routineTool.contains("new taught task") && routineTool.contains("taught:<name>")
+              && ownTool.contains("new:<name>") && "\(AgentTools.list)".contains("new:<name>"))
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true },
+                                  currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                  timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        let tools = AgentTools(runner: runner, confirmScript: { _, _ in false })
+        tools.suggestChange = { _ in AgentToolResult(text: "", isError: false) }
+        func suggestDesc() -> String { tools.visibleList.first { $0["name"] as? String == "suggest_change" }.map { "\($0)" } ?? "" }
+        tools.mayProposeNew = false
+        let hidden = suggestDesc()
+        tools.mayProposeNew = true
+        let shown = suggestDesc()
+        check("r16s4 g: the tools a routine run gets describe suggest_change without new:, a user run's with it",
+              !hidden.isEmpty && !hidden.contains("new:") && shown.contains("new:<name>"))
+        check("r16s4 g: the code still refuses new: for a routine", source("AgentSuggest.swift").contains("guard mayProposeNew else { return no(AgentSuggest.newOnlyUserLine) }"))
+
+        // h) A locked archive: the chat says so once, and not again.
+        let lDir = folder("locked")
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func fill(_ b: AgentBots, _ id: UUID, _ n: Int, from: Int = 0) {
+            for i in from..<(from + n) {
+                b.debugAppendMessage(AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60)), to: id)
+            }
+        }
+        func notices(_ b: AgentBots, _ id: UUID) -> Int { b.messages(id).filter { $0.text == AgentBots.archiveLockedLine }.count }
+        let lb0 = AgentBots(pool: makePool(), folder: lDir)
+        let lk = lb0.create(name: "Locked", role: "", model: "haiku")!
+        try? Data("{not json".utf8).write(to: lb0.archiveFile(lk.id))
+        let lb = AgentBots(pool: makePool(), folder: lDir)
+        fill(lb, lk.id, 200)
+        check("r16s4 h: up to 200 messages there is no notice", notices(lb, lk.id) == 0)
+        fill(lb, lk.id, 1, from: 200)
+        check("r16s4 h: the first message past 200 with a locked archive adds one agent line that says so",
+              notices(lb, lk.id) == 1 && lb.messages(lk.id).count == 202 && lb.messages(lk.id).last?.role == .agent
+              && AgentBots.archiveLockedLine == "Older messages can't be archived right now, so this chat keeps them for now.")
+        fill(lb, lk.id, 8, from: 201)
+        check("r16s4 h: it is not said again with every message", notices(lb, lk.id) == 1 && lb.messages(lk.id).count == 210)
+        let lbAgain = AgentBots(pool: makePool(), folder: lDir)
+        check("r16s4 h: nor after a restart while the archive is still locked", notices(lbAgain, lk.id) == 1)
+        // A chat file that is already past 200 at launch with a locked archive says it once too.
+        let hDir = folder("locked-load")
+        let hb0 = AgentBots(pool: makePool(), folder: hDir)
+        let hk = hb0.create(name: "Loaded", role: "", model: "haiku")!
+        let long = (0..<205).map { i in AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60)) }
+        try? JSONEncoder().encode(long).write(to: hb0.chatFile(hk.id))
+        try? Data("{not json".utf8).write(to: hb0.archiveFile(hk.id))
+        let hb = AgentBots(pool: makePool(), folder: hDir)
+        check("r16s4 h: a chat past 200 at launch with a locked archive says so once", notices(hb, hk.id) == 1)
+        // A working archive never says it.
+        let okDir = folder("archive-ok")
+        let ob = AgentBots(pool: makePool(), folder: okDir)
+        let ok = ob.create(name: "Fine", role: "", model: "haiku")!
+        fill(ob, ok.id, 230)
+        check("r16s4 h: with a working archive there is no notice and the chat stays at 200", notices(ob, ok.id) == 0 && ob.messages(ok.id).count == 200)
     }
 }

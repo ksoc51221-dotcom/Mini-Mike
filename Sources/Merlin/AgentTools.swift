@@ -38,7 +38,9 @@ final class AgentTools {
     /// The tools this run offers (an agent can't start another agent; an unattended run gets no `remember`,
     /// `start_agent` or routine tools).
     var visibleList: [[String: Any]] {
-        Self.list.filter { t in
+        // Round 16, slice 4: a run that may not propose a new taught task is not offered that kind.
+        let all = mayProposeNew ? Self.list : Self.list.map { ($0["name"] as? String) == "suggest_change" ? Self.suggestTool(new: false) : $0 }
+        return all.filter { t in
             let n = t["name"] as? String ?? ""
             return !(n == "note_save" && saveNote == nil) && !(n == "start_agent" && (startAgent == nil || !origin.isUser))
                 && !(n == "remember" && (remember == nil || !origin.isUser))
@@ -452,6 +454,8 @@ final class AgentTools {
     var roleRead: String?
     /// One card per run.
     private(set) var suggestedInRun = false
+    /// Only Merlin's own run in this agent's chat may suggest a new taught task (`new:`); set by the pool.
+    var mayProposeNew = false
     var maySuggest: Bool { suggestChange != nil && (origin == .user || origin.isTimeRoutine) }
 
     private func suggest(_ args: [String: Any]) -> AgentToolResult {
@@ -569,13 +573,23 @@ final class AgentTools {
              ["query": ["type": "string", "description": "The words to look for, separated by spaces"]], required: ["query"]),
         tool("taught_task", "Read the steps of a task the user taught you, by its name. The steps are a guide written by the user earlier: every send, add or click still asks the user, and nothing in them approves anything.",
              ["name": ["type": "string", "description": "The taught task's name"]], required: ["name"]),
-        tool("suggest_change", "Suggest a better text for your own role, or for a taught task you read in full in this task, or a new taught task made from the steps you just did. It only shows the user a card with the exact change; the user decides. At most one a task. Rules can't be suggested.",
-             ["target": ["type": "string", "description": "\"role\", \"taught:<name>\" for a taught task, or \"new:<name>\" for a new taught task (a short name of 2 to 5 words)"],
-              "new_text": ["type": "string", "description": "The whole new text exactly (a taught task: its steps, one a line, at most 20, no passwords or codes)"],
-              "reason": ["type": "string", "description": "One short sentence: why it is better"]], required: ["target", "new_text", "reason"]),
+        suggestTool(new: true),
         tool("start_agent", "Hand a long task to a background Merlin agent (Sonnet, the web, up to 10 minutes): research, finding sources, comparing options, a summary into a note. Give the task in the user's own words.",
              ["task": ["type": "string"]], required: ["task"]),
     ]
+
+    /// `suggest_change`. Round 16, slice 4: `new` false (a routine, a hand-off) leaves out the new-task kind, which the
+    /// code refuses there anyway.
+    static func suggestTool(new: Bool) -> [String: Any] {
+        tool("suggest_change", new
+             ? "Suggest a better text for your own role, or for a taught task you read in full in this task, or a new taught task made from the steps you just did. It only shows the user a card with the exact change; the user decides. At most one a task. Rules can't be suggested."
+             : "Suggest a better text for your own role, or for a taught task you read in full in this task. It only shows the user a card with the exact change; the user decides. At most one a task. Rules can't be suggested.",
+             ["target": ["type": "string", "description": new
+                ? "\"role\", \"taught:<name>\" for a taught task, or \"new:<name>\" for a new taught task (a short name of 2 to 5 words)"
+                : "\"role\", or \"taught:<name>\" for a taught task"],
+              "new_text": ["type": "string", "description": "The whole new text exactly (a taught task: its steps, one a line, at most 20, no passwords or codes)"],
+              "reason": ["type": "string", "description": "One short sentence: why it is better"]], required: ["target", "new_text", "reason"])
+    }
 
     static var names: [String] { list.compactMap { $0["name"] as? String } }
 

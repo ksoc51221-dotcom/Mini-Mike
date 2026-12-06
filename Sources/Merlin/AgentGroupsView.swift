@@ -320,7 +320,7 @@ struct AgentGroupChatView: View {
                     Text(m.botName ?? bot?.name ?? "Agent").font(Font.geist(11, .medium))
                         .foregroundStyle(bot.map { AgentLook.of($0).color } ?? Ink.onVariant)
                     VStack(alignment: .leading, spacing: 5) {
-                        WordReveal(text: AgentChatMarkdown.render(m.text), play: play)
+                        WordReveal(text: AgentChatMarkdown.render(AgentAnswerText.shown(m.text)), play: play)
                             .font(Font.geist(14)).lineSpacing(2)
                             .foregroundStyle(Ink.onSurface).textSelection(.enabled)
                         if let footer = footer(m) {

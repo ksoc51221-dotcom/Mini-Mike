@@ -64,7 +64,10 @@ enum AgentSuggest {
     static let outOfDateLine = "This text changed after the suggestion. Nothing was changed."
     /// Repair A1, fault 2: the refusal of `new:` in a routine, a handoff or any run Merlin didn't start in this chat.
     static let newOnlyUserLine = "only a task the user starts in this agent's chat can suggest a new taught task. You may still suggest a change to your role or to a taught task you read in full."
-    static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. If the steps you just did make a task the user will likely ask for again, you may instead suggest it as a new taught task (target new:<short name>, the steps one a line). It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
+    /// Round 16, slice 4: the line for a run that may not propose a new task (a routine, a hand-off): no `new:`.
+    static let promptLine = "If you notice that your role, or a taught task you just read in full, could be better, you may call suggest_change once with the exact new text. It is only a suggestion card for the user, who decides; it changes nothing by itself. Rules can't be suggested."
+    /// The same, for Merlin's own run in this agent's chat: it may also suggest a new taught task.
+    static let promptLineNew = promptLine + " If the steps you just did make a task the user will likely ask for again, you may instead suggest it as a new taught task (target new:<short name>, the steps one a line); that is only a suggestion card too."
 
     static func sha(_ s: String) -> String { SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined() }
 
@@ -243,7 +246,8 @@ extension AgentBots {
             if let why = AgentSuggest.newTaskProblem(name: name, text: c.newText, others: list) { return no(why) }
             s.target = "new:" + name
         } else {
-            return no("the target is “role”, “taught:<name>” or “new:<name>”. Rules can't be suggested; the user types them.")
+            return no(mayProposeNew ? "the target is “role”, “taught:<name>” or “new:<name>”. Rules can't be suggested; the user types them."
+                                    : "the target is “role” or “taught:<name>”. Rules can't be suggested; the user types them.")
         }
         guard s.newText != s.baseText else { return no("the new text is the same as the old one.") }
         appendSuggestion(AgentMessage(id: UUID(), role: .agent, text: s.title, date: Date(), jobID: job, suggestion: s), to: id)

@@ -183,7 +183,11 @@ enum NoteAI {
 
 enum NoteMarkdown {
     struct Span: Equatable {
-        enum Kind: Equatable { case heading(Int), marker, bold, listMarker, checkbox(done: Bool), doneText, table }
+        /// `table`: a line that starts with a pipe. A real table (header row + `|---|` row) also gets `tableHeader`,
+        /// `tableRule`, `tablePipe` (one `|`) and `tablePad(n)`: n monospace characters (not always a whole number) of space to
+        /// add after that one character, so the columns line up. The text itself never changes.
+        enum Kind: Equatable { case heading(Int), marker, bold, listMarker, checkbox(done: Bool), doneText, table
+            case tableHeader, tableRule, tablePipe, tablePad(CGFloat) }
         var kind: Kind
         var range: NSRange
     }
@@ -195,7 +199,9 @@ enum NoteMarkdown {
     private static let boldRE = regex(#"\*\*(?=\S)(.+?)(?<=\S)\*\*"#)
 
     /// The styled parts of `text`, in UTF-16 ranges (what NSTextStorage uses). Code fences are left plain.
-    static func spans(_ text: String) -> [Span] {
+    /// `width`: how wide a piece of table text is, in monospace characters (the default counts UTF-16 units; the editor
+    /// measures, so an emoji or a wide letter still lines up).
+    static func spans(_ text: String, width: (String) -> CGFloat = { CGFloat($0.utf16.count) }, fit: CGFloat = .greatestFiniteMagnitude) -> [Span] {
         let ns = text as NSString
         var out: [Span] = []
         var inFence = false
@@ -230,6 +236,73 @@ enum NoteMarkdown {
                 out.append(Span(kind: .bold, range: abs(m.range(at: 1))))
                 out.append(Span(kind: .marker, range: abs(NSRange(location: m.range.location + m.range.length - 2, length: 2))))
             }
+        }
+        return out + tableSpans(text, width: width, fit: fit)
+    }
+
+    /// The `|` positions of a line (UTF-16, a `\|` is not one).
+    private static func pipes(_ line: NSString) -> [Int] {
+        var out: [Int] = []
+        for k in 0..<line.length where line.character(at: k) == 0x7C && (k == 0 || line.character(at: k - 1) != 0x5C) { out.append(k) }
+        return out
+    }
+
+    /// Real tables (a header row, then a `|---|` row, then more rows starting with a pipe): the header, the rule row, every
+    /// pipe, and the space each cell needs so the columns line up in a monospace font. Fenced code is left alone.
+    /// `fit`: the most monospace characters a padded row may take. A wider table is not padded (it would wrap on every row,
+    /// the note being about 46 characters wide with its list open): it keeps the header, rule and pipe styling only.
+    static let tableFit: CGFloat = 46
+    static func tableSpans(_ text: String, width measure: (String) -> CGFloat = { CGFloat($0.utf16.count) },
+                           fit: CGFloat = .greatestFiniteMagnitude) -> [Span] {
+        guard text.contains("|") else { return [] }
+        let ns = text as NSString
+        var lines: [(range: NSRange, text: String)] = []
+        var inFence = false
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byLines, .substringNotRequired]) { _, r, _, _ in
+            let line = ns.substring(with: r)
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inFence.toggle(); lines.append((r, "")); return }
+            lines.append((r, inFence ? "" : line))
+        }
+        func isRow(_ s: String) -> Bool { s.trimmingCharacters(in: .whitespaces).hasPrefix("|") }
+        var out: [Span] = []
+        var i = 0
+        while i < lines.count {
+            guard isRow(lines[i].text), i + 1 < lines.count, isRow(lines[i + 1].text), MarkdownTable.isDelimiter(lines[i + 1].text) else { i += 1; continue }
+            var end = i + 2
+            while end < lines.count, isRow(lines[end].text) { end += 1 }
+            let rows = Array(lines[i..<end])
+            // Cell widths: the widest cell of each column.
+            var cells: [[(start: Int, length: Int, width: CGFloat)]] = [] // per row, per cell: offset, length, width
+            var widths: [CGFloat] = []
+            for row in rows {
+                let l = row.text as NSString
+                let p = pipes(l)
+                var rowCells: [(start: Int, length: Int, width: CGFloat)] = []
+                for (n, k) in p.enumerated() {
+                    let last = n + 1 == p.count
+                    if last, l.substring(from: k + 1).trimmingCharacters(in: .whitespaces).isEmpty { break } // closing pipe
+                    let len = (last ? l.length : p[n + 1]) - (k + 1)
+                    rowCells.append((k + 1, len, measure(l.substring(with: NSRange(location: k + 1, length: len)))))
+                }
+                for (c, cell) in rowCells.enumerated() {
+                    if c >= widths.count { widths.append(cell.width) } else { widths[c] = max(widths[c], cell.width) }
+                }
+                cells.append(rowCells)
+            }
+            let padded = widths.reduce(0, +) + CGFloat(widths.count + 1) <= fit
+            for (r, row) in rows.enumerated() {
+                let l = row.text as NSString
+                if r < 2 { out.append(Span(kind: r == 0 ? .tableHeader : .tableRule, range: row.range)) }
+                for k in pipes(l) { out.append(Span(kind: .tablePipe, range: NSRange(location: row.range.location + k, length: 1))) }
+                for (c, cell) in cells[r].enumerated() where padded && c < widths.count && widths[c] - cell.width > 0.01 {
+                    // The pad goes on the cell's last character (its trailing space), or on the pipe before an empty cell.
+                    // A whole character, so an emoji is never split.
+                    let at = cell.length > 0 ? cell.start + cell.length - 1 : cell.start - 1
+                    let r1 = l.rangeOfComposedCharacterSequence(at: at)
+                    out.append(Span(kind: .tablePad(widths[c] - cell.width), range: NSRange(location: row.range.location + r1.location, length: r1.length)))
+                }
+            }
+            i = end
         }
         return out
     }
@@ -307,6 +380,8 @@ final class NoteTextView: NSTextView {
     }
 
     static let bodySize: CGFloat = 14
+    /// One monospace character of a table row, in points (the 12.5 pt table font).
+    static let tableCharWidth: CGFloat = ("0" as NSString).size(withAttributes: [.font: font(12.5, mono: true)]).width
     static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, mono: Bool = false) -> NSFont {
         MerlinFonts.nsFont(mono ? .mono : .sans, size, weight)
             ?? (mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight))
@@ -325,7 +400,10 @@ final class NoteTextView: NSTextView {
         let all = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: all)
-        for span in NoteMarkdown.spans(storage.string) where NSMaxRange(span.range) <= storage.length {
+        let mono = Self.font(12.5, mono: true)
+        let unit = Self.tableCharWidth
+        let measure: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: [.font: mono]).width / unit }
+        for span in NoteMarkdown.spans(storage.string, width: measure, fit: NoteMarkdown.tableFit) where NSMaxRange(span.range) <= storage.length {
             switch span.kind {
             case .heading(let level):
                 let size: CGFloat = level == 1 ? 22 : level == 2 ? 18 : 15.5
@@ -345,6 +423,16 @@ final class NoteTextView: NSTextView {
                                        .strikethroughStyle: NSUnderlineStyle.single.rawValue], range: span.range)
             case .table:
                 storage.addAttribute(.font, value: Self.font(12.5, mono: true), range: span.range)
+            case .tableHeader:
+                storage.addAttribute(.font, value: Self.font(12.5, .semibold, mono: true), range: span.range)
+            case .tableRule:
+                // The dashes are drawn as one line (the pipes after this stay as they are).
+                storage.addAttributes([.foregroundColor: NSColor.clear, .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                                       .strikethroughColor: Theme.inkTertiary.ns], range: span.range)
+            case .tablePipe:
+                storage.addAttribute(.foregroundColor, value: Theme.inkTertiary.ns, range: span.range)
+            case .tablePad(let n):
+                storage.addAttribute(.kern, value: n * Self.tableCharWidth, range: span.range)
             }
         }
         storage.endEditing()

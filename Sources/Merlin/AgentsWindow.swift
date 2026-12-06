@@ -827,7 +827,7 @@ struct AgentChatView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if let steps = m.steps, steps.count >= 2 { stepsDisclosure(m.id, steps) }
                     VStack(alignment: .leading, spacing: 5) {
-                        WordReveal(text: Self.markdown(m.text), play: play)
+                        WordReveal(text: Self.markdown(AgentAnswerText.shown(m.text)), play: play)
                             .font(Font.geist(14)).lineSpacing(2)
                             .foregroundStyle(Ink.onSurface).textSelection(.enabled)
                         if let footer = footer(m) {
@@ -1272,19 +1272,28 @@ private struct AgentEditSheet: View {
                 .keyboardShortcut(open == nil ? .defaultAction : nil)
             }
         }
+        // Round 16, slice 4: while a list is open, only the list and the close layer take clicks. The fields under the
+        // list (the Rules box is a text view, which can take a click through an overlay) take none.
+        .allowsHitTesting(open == nil)
         .padding(20)
         .frame(width: 420)
         .overlayPreferenceValue(AgentSheetAnchors.self) { anchors in
             GeometryReader { proxy in
-                if let open, let a = anchors[open] {
-                    let r = proxy[a]
-                    // A click anywhere else closes the list.
-                    Color.clear.contentShape(Rectangle()).onTapGesture { close() }.accessibilityHidden(true)
-                    list(open)
-                        .frame(width: r.width)
-                        .offset(x: r.minX, y: r.maxY + 4)
-                        .transition(AgentEditSheet.listTransition)
+                ZStack(alignment: .topLeading) {
+                    if let open, let a = anchors[open] {
+                        let r = proxy[a]
+                        // A click anywhere else closes the list.
+                        Color.clear.contentShape(Rectangle()).onTapGesture { close() }.accessibilityHidden(true)
+                        list(open)
+                            .frame(width: r.width)
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .offset(x: r.minX, y: r.maxY + 4)
+                            .transition(AgentEditSheet.listTransition)
+                            .zIndex(1)
+                    }
                 }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                .allowsHitTesting(open != nil)
             }
         }
         .onKeyPress(phases: .down) { press in key(press) }
@@ -1617,7 +1626,10 @@ struct AgentTeachSheet: View {
                 Button("Save") {
                     let why = store.teach(name: name, steps: steps, bot: bot, editing: task?.id)
                     withAnimation(AgentMotion.arriveOrFade) { problem = why }
-                    if why == nil { dismiss() }
+                    if why == nil {
+                        if let m = draft?.message { store.markTaskSaved(message: m, bot: bot) }
+                        dismiss()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
             }
@@ -1739,6 +1751,52 @@ extension AgentsWindow {
 
     /// The New sheet (bot nil) or the Edit sheet, drawn alone at its own size, with a list open or closed (the
     /// `openList` start state exists only for these pictures).
+    /// Round 16, slice 4: a note's editor (heading, a table, a list) drawn off screen at the note window's width.
+    @MainActor private static func drawNote(dark: Bool, wide: Bool = false, to out: URL) {
+        let (scroll, tv) = NoteTextView.make()
+        tv.load(wide ? MarkdownTable.economicsSample : "# Forces\nNewton's laws in one table:\n\n| Law | Says | Example |\n|---|---|---|\n| First | No force, no change | A puck on ice |\n"
+                + "| Second | F = ma | Pushing a trolley |\n| Third | Equal and opposite | A rocket |\n| Четвёртый | Слова | Кот 😀 |\n\n- [ ] Do questions 1 to 6\n- [x] Read chapter 4")
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        let size = NSSize(width: 570, height: 330)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Theme.canvas.ns
+        scroll.frame = NSRect(origin: .zero, size: size)
+        window.contentView = scroll
+        tv.frame = NSRect(origin: .zero, size: size)
+        tv.restyle()
+        scroll.layoutSubtreeIfNeeded()
+        if let rep = scroll.bitmapImageRepForCachingDisplay(in: scroll.bounds) {
+            scroll.cacheDisplay(in: scroll.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out)
+        }
+        print("AGENTSSHOT \(out.path)")
+    }
+
+    /// Round 16, slice 4 (tests): does a click in the middle of the Rules box reach its text view when the Effort list is
+    /// open, and when no list is open? Drawn off screen, at the sheet's width.
+    @MainActor static func rulesBoxTakesClick(listOpen: Bool) -> Bool {
+        let view = ThemedRoot {
+            AgentEditSheet(title: "New agent", bot: nil, openList: listOpen ? .effort : nil) { _, _, _, _, _, _, _ in true }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        let size = NSSize(width: 420, height: 620)
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        host.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        host.layoutSubtreeIfNeeded()
+        func textViews(_ v: NSView) -> [NSTextView] { (v as? NSTextView).map { [$0] } ?? v.subviews.flatMap(textViews) }
+        guard let rules = textViews(host).first else { return false }
+        let inHost = rules.convert(NSPoint(x: rules.bounds.midX, y: min(rules.bounds.midY, 20)), to: host)
+        guard let hit = host.hitTest(host.superview.map { $0.convert(inHost, from: host) } ?? inHost) else { return false }
+        return hit === rules || hit.isDescendant(of: rules)
+    }
+
     private static func drawSheet(store: AgentBots, bot: AgentBot?, dark: Bool, open: AgentSheetList?, to out: URL) {
         let view = ThemedRoot {
             Group {
@@ -2003,6 +2061,11 @@ extension AgentsWindow {
                 store.debugAppend(.agent, "Chapter 4 is about forces and Newton's laws. I asked the tutor to be sure.", cost: 0.01,
                                   cards: [AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4: forces and Newton's three laws.", detail: "", agentID: tutor?.id)],
                                   to: helper.id)
+                // Round 16, slice 4: an answer with no web use ("Pages used: none" is not shown) and one with a real list (kept).
+                store.debugAppend(.user, "how many days are there in a leap year?", to: helper.id)
+                store.debugAppend(.agent, "A leap year has **366 days**: the extra day is 29 February.\n\nPages used: none", cost: 0.01, to: helper.id)
+                store.debugAppend(.user, "what does the school say about late homework?", to: helper.id)
+                store.debugAppend(.agent, "Late homework loses one grade a day.\n\nPages used:\nhttps://school.example/homework-rules", cost: 0.02, to: helper.id)
             }
         }
         // Round 13, slice 3: two taught tasks (chips in the empty chat, the Taught list in the teach picture).
@@ -2111,6 +2174,12 @@ extension AgentsWindow {
                 drawSheet(store: store, bot: tutor, dark: dark, open: .model, to: URL(fileURLWithPath: base + "-sheet-edit-model\(t).png"))
             }
             drawSheet(store: store, bot: nil, dark: false, open: .effort, to: URL(fileURLWithPath: base + "-sheet-new-effort.png"))
+            // Round 16, slice 4: the Edit sheet with the Effort list open over the Rules box.
+            drawSheet(store: store, bot: tutor, dark: false, open: .effort, to: URL(fileURLWithPath: base + "-sheet-edit-effort.png"))
+            drawSheet(store: store, bot: tutor, dark: true, open: .effort, to: URL(fileURLWithPath: base + "-sheet-edit-effort-dark.png"))
+            // Round 16, slice 4: a note with a table, drawn off screen.
+            for dark in [false, true] { MainActor.assumeIsolated { drawNote(dark: dark, to: URL(fileURLWithPath: base + "-note-table\(dark ? "-dark" : "").png")) } }
+            MainActor.assumeIsolated { drawNote(dark: false, wide: true, to: URL(fileURLWithPath: base + "-note-table-wide.png")) }
             // Round 16, slice 3: the Edit sheet of an agent with its own picture (a generated test pattern, saved in
             // this temporary folder): both picture buttons show; a still always draws the character instead.
             if let pattern = AgentPhotoImage.testPattern(width: 320, height: 200) {
@@ -2215,5 +2284,33 @@ struct AgentStepGlyph: View {
         } else {
             DrawnTick(color: color, size: size)
         }
+    }
+}
+
+/// Round 16, slice 4: the text of an agent's answer as shown. The prompt asks a run for a closing "Pages used:" list; with
+/// no web use it comes back as "Pages used: none" or an empty "Pages used:". That line is not shown. A real list is kept.
+/// Display only: the stored text is not changed.
+enum AgentAnswerText {
+    static func shown(_ text: String) -> String {
+        guard text.range(of: "pages used", options: .caseInsensitive) != nil else { return text }
+        var lines = text.components(separatedBy: "\n")
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+        guard let k = lines.lastIndex(where: { isMarker($0) }) else { return text }
+        // What follows the words on the line itself, and the lines under it, must all be empty or "none".
+        let inline = lines[k].replacingOccurrences(of: "*", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " \t#_"))
+        let rest = String(inline.dropFirst("pages used".count))
+        let tail = ([rest] + lines[(k + 1)...]).map {
+            $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t:.-–—*_`"))
+        }.filter { !$0.isEmpty }
+        guard tail.allSatisfy({ ["none", "n/a", "no pages", "no web pages", "nothing"].contains($0.lowercased()) }) else { return text }
+        var kept = Array(lines[..<k])
+        while let last = kept.last, last.trimmingCharacters(in: .whitespaces).isEmpty { kept.removeLast() }
+        return kept.joined(separator: "\n")
+    }
+
+    /// A line that starts with "Pages used" (bold, a heading mark or a colon allowed).
+    private static func isMarker(_ line: String) -> Bool {
+        let t = line.replacingOccurrences(of: "*", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " \t#_"))
+        return t.lowercased().hasPrefix("pages used")
     }
 }
