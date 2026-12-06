@@ -571,6 +571,7 @@ extension FeatureTests {
         agentChatSearchChecks(check, mail: fakeMail, mac: fakeMac)
         agentRepairA1Checks(check, mail: fakeMail, mac: fakeMac)
         agentRepairB1Checks(check, mail: fakeMail, mac: fakeMac)
+        MainActor.assumeIsolated { agentR16S0Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6895,5 +6896,30 @@ extension FeatureTests {
         fill(gb, g.id, 200, from: 1)
         check("repairB1: a held card that falls off is dropped as before, also while the archive is locked",
               gb.lockedFiles.contains(gb.archiveFile(g.id)) && texts(gb.messages(g.id)) == fillers(1..<201))
+    }
+}
+
+// MARK: Round 16, slice 0: the chat header's visible Edit button
+
+extension FeatureTests {
+    @MainActor static func agentR16S0Checks(_ check: (String, Bool) -> Void) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("merlin-r16s0-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let suite = "merlin.r16s0.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        let store = AgentBots(pool: pool, folder: dir)
+        guard let bot = store.defaultBot else { check("r16s0: a default agent exists", false); return }
+        check("r16s0: the header's Edit label is \"Edit <name>\"",
+              AgentsView.editLabel("Physics tutor") == "Edit Physics tutor" && AgentsView.editLabel(bot.name) == "Edit \(bot.name)")
+        var opened = 0
+        let chat = AgentChatView(store: store, pool: pool, schedules: store.schedules, bot: bot, onEdit: { opened += 1 })
+        chat.onEdit()
+        let group = AgentGroupChatView(store: store, pool: pool, groups: store.groups, groupID: UUID(), onEdit: { opened += 10 })
+        group.onEdit()
+        check("r16s0: the chat and group headers hand their Edit press to the closure AgentsView fills in", opened == 11)
     }
 }

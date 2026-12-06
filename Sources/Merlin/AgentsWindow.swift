@@ -150,6 +150,8 @@ private typealias PressStyle = AgentPressStyle
 // MARK: Window
 
 struct AgentsView: View {
+    /// The accessibility label (and tooltip) of the chat header's Edit button, for an agent or a group.
+    static func editLabel(_ name: String) -> String { "Edit \(name)" }
     @ObservedObject var store: AgentBots
     @ObservedObject var pool: AgentPool
     @State private var selected: UUID?
@@ -182,10 +184,11 @@ struct AgentsView: View {
                 .background(Ink.low)
             Rectangle().fill(Ink.outline.opacity(0.25)).frame(width: 1)
             if let gid = selectedGroup, store.groups.group(gid) != nil {
-                AgentGroupChatView(store: store, pool: pool, groups: store.groups, groupID: gid)
+                AgentGroupChatView(store: store, pool: pool, groups: store.groups, groupID: gid,
+                                   onEdit: { groupSheet = AgentGroupDraft(editing: gid) })
                     .id(gid)
             } else if let bot = store.bots.first(where: { $0.id == (selected ?? store.defaultBot?.id) }) {
-                AgentChatView(store: store, pool: pool, schedules: store.schedules, bot: bot, routinesOpen: showRoutines)
+                AgentChatView(store: store, pool: pool, schedules: store.schedules, bot: bot, onEdit: { renaming = bot }, routinesOpen: showRoutines)
                     .id(bot.id)
             } else {
                 Text("Make an agent to start.").font(Font.geist(13)).foregroundStyle(Ink.onVariant)
@@ -419,6 +422,8 @@ struct AgentChatView: View {
     @ObservedObject var pool: AgentPool
     @ObservedObject var schedules: AgentScheduleStore
     let bot: AgentBot
+    /// The header's Edit button: opens the same Edit sheet as the right-click "Edit…" (the sheet lives in AgentsView).
+    var onEdit: () -> Void = {}
     /// The Routines list under the clock button.
     @State var routinesOpen = false
     @State private var draft = ""
@@ -510,9 +515,18 @@ struct AgentChatView: View {
 
     private func header(_ job: AgentJobView?) -> some View {
         HStack(spacing: 10) {
-            AgentMark(bot: bot, job: job, size: 28)
-            Text(bot.name).font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
-                .layoutPriority(1)
+            Button(action: onEdit) {
+                HStack(spacing: 10) {
+                    AgentMark(bot: bot, job: job, size: 28)
+                    Text(bot.name).font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
+                    Image(systemName: "pencil").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onVariant.opacity(0.7))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressStyle())
+            .layoutPriority(1)
+            .help(AgentsView.editLabel(bot.name))
+            .accessibilityLabel(AgentsView.editLabel(bot.name))
             Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
             Spacer(minLength: 8)
             routinesButton

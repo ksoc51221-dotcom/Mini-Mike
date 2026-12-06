@@ -114,6 +114,8 @@ struct AgentGroupChatView: View {
     @ObservedObject var pool: AgentPool
     @ObservedObject var groups: AgentGroupStore
     let groupID: UUID
+    /// The header's Edit button: opens the same group sheet as the right-click "Edit…".
+    var onEdit: () -> Void = {}
     @State private var draft = ""
     @FocusState private var focused: Bool
     @State private var ledger = AgentMotion.Ledger()
@@ -170,9 +172,18 @@ struct AgentGroupChatView: View {
     private func header(_ live: [(bot: AgentBot, job: AgentJobView)]) -> some View {
         let jobs = Dictionary(live.map { ($0.bot.id, $0.job) }, uniquingKeysWith: { a, _ in a })
         return HStack(spacing: 10) {
-            AgentGroupMarks(bots: members, size: 28, jobs: jobs)
-            Text(group?.name ?? "").font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
-                .layoutPriority(1)
+            Button(action: onEdit) {
+                HStack(spacing: 10) {
+                    AgentGroupMarks(bots: members, size: 28, jobs: jobs)
+                    Text(group?.name ?? "").font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
+                    Image(systemName: "pencil").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onVariant.opacity(0.7))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(AgentPressStyle())
+            .layoutPriority(1)
+            .help(AgentsView.editLabel(group?.name ?? ""))
+            .accessibilityLabel(AgentsView.editLabel(group?.name ?? ""))
             Text(members.map(\.name).joined(separator: " · ")).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
             Spacer(minLength: 8)
             Text("\(members.count) agents").font(Font.geist(11, .medium)).foregroundStyle(Ink.onVariant)
