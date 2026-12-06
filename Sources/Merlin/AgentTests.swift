@@ -8524,30 +8524,57 @@ extension FeatureTests {
                       "can you create an event for me"]
         let notAgent = spread.filter { ![.agent, .rule, .calendar, .note].contains(path($0)) }
         check("r17 spread: ten do-requests reach a tool path (rule, calendar, note or the loop): \(notAgent)", notAgent.isEmpty)
-        let toChat = spread.filter { [.agent].contains(path($0)) && !asks($0) }
-        check("r17 spread: none of them falls back to a plain chat: \(toChat)", toChat.isEmpty)
-        check("r17 spread: the follow-up fits the tool", AgentRequest.followUp("can you set a timer").hasPrefix("How long")
-              && AgentRequest.followUp("can you message Sam").hasPrefix("Who to") && AgentRequest.followUp("find my essay").hasPrefix("Which file")
-              && AgentRequest.followUp("make a note").hasPrefix("What should the note"))
-        let negatives = ["how do I set a reminder on my iPhone?", "what is a reminder app?", "why does a ball fall at 9.8 metres per second squared",
-                         "text me the answer", "remind me what elasticity means"]
-        let leaked = negatives.filter { path($0) == .agent || asks($0) }
-        check("r17 negatives: questions stay plain answers: \(leaked)", leaked.isEmpty)
-        // The loop's own refusal of a do-request becomes the question; a rule, cap or "you said no" line is kept exactly.
-        let refusal = AgentRequest.afterDone("I'm sorry, I cannot set a reminder for you.", request: reminder, context: ctx)
-        check("r17 repro: the loop's own refusal of a reminder becomes one question", refusal.awaitAnswer && refusal.line.hasPrefix("What should I remind you"))
-        check("r17: safety lines and real answers stay as they are",
-              AgentRequest.afterDone("I can't do that: it is blocked by your rule.", request: reminder, context: ctx) == ("I can't do that: it is blocked by your rule.", false)
-              && AgentRequest.afterDone("Sorry, this task would pass the $1.00 cap.", request: reminder, context: ctx).awaitAnswer == false
-              && AgentRequest.afterDone("Timer set for 5 minutes.", request: timer, context: ctx) == ("Timer set for 5 minutes.", false)
-              && AgentRequest.afterDone("I cannot see your screen.", request: "what is a reminder app?", context: ctx).awaitAnswer == false)
-        // The follow-up answer: joined to the request it asked about, within 90 s, and only when it is not a new request.
+        // Repair A1 (A): bare means no object at all.
+        let bare = ["set a reminder", "set a reminder for me", "set a timer", "add an event", "send a message", "hey Merlin can you set a reminder for me"]
+        let notBare = ["set a reminder to call Mum", "set a timer for 5 minutes", "send a message to Sam", "add lunch to my calendar",
+                       "write an email to my teacher asking for an extension", "make a table of minutes and hours", "set 2 timers"]
+        check("r17a1 A: bare requests: \(bare.filter { !AgentRequest.isBareRequest($0) })", bare.allSatisfy(AgentRequest.isBareRequest))
+        check("r17a1 A: anything with an object is not bare: \(notBare.filter(AgentRequest.isBareRequest))", !notBare.contains(where: AgentRequest.isBareRequest))
+        // (B) the loop's QUESTION opens a chat for everything but a bare request; (H) toolVerbs' false matches too, and the
+        // typed route ends in the same `runAgent` → `afterQuestion`.
+        let toChat = ["write an email to my teacher asking for an extension", "show me how to make a timer in Python",
+                      "make a table of minutes and hours", "tell me about the calendar reform of 1752", "text alignment in CSS",
+                      "email etiquette for a tutor", "email address format", "WhatsApp vs Telegram", "message passing in Erlang",
+                      "can you message Sam that I'm late", "please set a reminder to call Mum at 5pm"]
+        check("r17a1 B/H: QUESTION opens a chat for these: \(toChat.filter(asks))", !toChat.contains(where: asks))
+        check("r17a1 B: a bare spread request asks one question", asks("can you set a reminder") && asks("hey Merlin make a note for me")
+              && asks("can you create an event for me") && !asks("could you find my physics essay for me"))
+        // (C) no check of the model's wording: every line of a request with an object stays exact.
+        let honest: [(String, String)] = [
+            ("add lunch with Sam tomorrow at 1 pm to my calendar", "Sorry, I can't add it: Merlin doesn't have access to your calendars. Turn it on in System Settings."),
+            ("text Sam I'm late", "Sorry, Sam isn't in your Contacts."),
+            ("whatsapp Sam I'm late", "I can't send it: WhatsApp isn't installed."),
+            ("research the best physics revision sites", "I stopped: today's agent money is used up."),
+            ("text Sam I'm late", "I didn't send it: you didn't approve it."),
+            ("delete my downloads folder", "I can't do that: it's not allowed."),
+            ("add lunch tomorrow at 1 pm to my calendar and email Sam", "Added the event, but I can't send the email."),
+            ("remind me to call Mum in 20 minutes", "I can't add the reminder: Merlin has no access to Reminders. Turn it on in System Settings.")]
+        let changed = honest.filter { AgentRequest.afterDone($0.1, request: $0.0, context: ctx) != ($0.1, false) }.map(\.1)
+        check("r17a1 C: each line stays exact: \(changed)", changed.isEmpty)
+        let bareDone = AgentRequest.afterDone("I'm sorry, I cannot set a reminder for you.", request: reminder, context: ctx)
+        check("r17a1 C: a bare request's line becomes the question", bareDone.awaitAnswer && bareDone.line.hasPrefix("What should I remind you"))
+        check("r17a1 C: a request with its details keeps the real answer",
+              AgentRequest.afterDone("Timer set for 5 minutes.", request: timer, context: ctx) == ("Timer set for 5 minutes.", false))
+        // (D) only a fragment is joined.
         let t0 = Date()
-        check("r17 follow-up: the answer joins the request", AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "call Mum in 20 minutes",
-              now: t0.addingTimeInterval(10), context: ctx) == "can you set a reminder for me — call Mum in 20 minutes")
-        check("r17 follow-up: too late, a new request, or a question goes its own way",
-              AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "call Mum", now: t0.addingTimeInterval(200), context: ctx) == nil
-              && AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "open Notion", now: t0, context: ctx) == nil
-              && AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "who won the world cup in 2022", now: t0, context: ctx) == nil)
+        func join(_ a: String, agent: Bool = false, chat: Bool = false) -> String? {
+            AgentRequest.followUpTask(pending: reminder, asked: t0, answer: a, now: t0.addingTimeInterval(10), context: ctx, namesAgent: agent, chatOpen: chat)
+        }
+        let alone = ["why is the sky blue", "what does this mean", "email Sam the essay", "remind me to call Mum in 20 minutes", "open Notion",
+                     "add lunch tomorrow to my calendar"].filter { join($0) != nil }
+        check("r17a1 D: a request or a question goes alone: \(alone)", alone.isEmpty && join("ask Physics to explain inertia", agent: true) == nil
+              && join("to call Mum", chat: true) == nil)
+        check("r17a1 D: two fragments are joined", join("to call Mum in 20 minutes") == "can you set a reminder for me — to call Mum in 20 minutes"
+              && join("in 20 minutes") == "can you set a reminder for me — in 20 minutes")
+        check("r17a1 D: too late is not joined", AgentRequest.followUpTask(pending: reminder, asked: t0, answer: "in 20 minutes",
+              now: t0.addingTimeInterval(200), context: ctx) == nil)
+        // (E, F, G) the pending step.
+        let p = AgentRequest.Pending(text: reminder, at: t0)
+        check("r17a1 E/F: set only when the question was shown on a spoken run",
+              AgentRequest.pending(nil, after: .asked(reminder, t0, shown: true)) == p && AgentRequest.pending(nil, after: .asked(reminder, t0, shown: false)) == nil
+              && AgentRequest.pending(p, after: .asked(reminder, t0, shown: false)) == nil)
+        check("r17a1 G: a typed command, a hide, a point start and the next press clear it",
+              [AgentRequest.PendingEvent.typedCommand, .hidden, .pointStart, .press].allSatisfy { AgentRequest.pending(p, after: $0) == nil })
+
     }
 }

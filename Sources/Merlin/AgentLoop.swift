@@ -71,15 +71,25 @@ enum AgentRequest {
     /// a message tool covers them. "text me …" / "email me …" stay as before (often a chat request).
     static let toolVerbs: Set<String> = ["message", "imessage", "whatsapp", "text", "email"]
 
-    /// Round 17: what the app does when the loop hands words back as QUESTION. A request to DO something that a tool
-    /// covers never goes to a plain chat (a chat has no tools and answers "I cannot"): Merlin asks ONE short question
-    /// with an example, and the next press takes the answer (`followUpTask`). Anything else goes to a chat as before.
+    /// Repair A1 (A): a do-request with NO object ("set a reminder", "send a message for me"): after `core`, every word is
+    /// a verb, a filler, or ONE target noun. Anything with a time, a number, a name or another word is not bare.
+    static let bareVerbs: Set<String> = ["set", "create", "make", "add", "start", "send", "write", "new"]
+    static let bareFillers: Set<String> = ["a", "an", "the", "my", "me", "for", "please", "new"]
+    static let bareTargets: Set<String> = ["reminder", "reminders", "timer", "alarm", "event", "note", "message", "text", "email"]
+
+    static func isBareRequest(_ spoken: String) -> Bool {
+        let words = core(CommandCenter.cleaned(spoken)).split(separator: " ").map(String.init)
+        guard let first = words.first, bareVerbs.contains(first) else { return false }
+        let targets = words.filter(bareTargets.contains)
+        return targets.count == 1 && words.allSatisfy { bareVerbs.contains($0) || bareFillers.contains($0) || bareTargets.contains($0) }
+    }
+
+    /// Round 17, Repair A1 (B): what the app does when the loop hands words back as QUESTION. Only a bare request gets
+    /// the one follow-up question; everything else opens a chat exactly as before (the loop's QUESTION is trusted).
     enum AfterQuestion: Equatable { case chat, ask(String) }
 
     static func afterQuestion(_ spoken: String, context: ActionContext) -> AfterQuestion {
-        let text = CommandCenter.cleaned(spoken)
-        guard looksLikeRequest(text, context: context) || CalendarIntent.isRequest(text) else { return .chat }
-        return .ask(followUp(text))
+        isBareRequest(spoken) ? .ask(followUp(CommandCenter.cleaned(spoken))) : .chat
     }
 
     /// One short question, with an example, for a request whose details are missing.
@@ -96,30 +106,43 @@ enum AgentRequest {
         return "What exactly should I do? For example: “remind me to call Mum in 20 minutes”."
     }
 
-    /// Round 17: the loop's last line for a do-request. A plain refusal ("I'm sorry, I cannot set a reminder") becomes the
-    /// one follow-up question, and the next press may answer it (true). A line about a rule, a cap, quiet hours or the
-    /// user's own no is never replaced: it is kept exactly.
+    /// Repair A1 (C): the loop's last line. Only a bare request's line becomes the follow-up question (true: the next
+    /// press may answer it). Every other line is kept exactly: no check of the model's wording.
     static func afterDone(_ line: String, request spoken: String, context: ActionContext) -> (line: String, awaitAnswer: Bool) {
-        let text = CommandCenter.cleaned(spoken)
-        let l = line.lowercased().replacingOccurrences(of: "’", with: "'")
-        guard looksLikeRequest(text, context: context) || CalendarIntent.isRequest(text),
-              l.range(of: #"\b(?:can't|cannot|can not|unable|not able|i'm sorry|sorry)\b"#, options: .regularExpression) != nil,
-              l.range(of: #"\b(?:rule|rules|cap|limit|budget|quiet|said no|declined|blocked|stopped|password|private)\b|\$"#, options: .regularExpression) == nil
-        else { return (line, false) }
-        return (followUp(text), true)
+        isBareRequest(spoken) ? (followUp(CommandCenter.cleaned(spoken)), true) : (line, false)
     }
 
     /// Seconds a follow-up question waits for its answer.
     static let followUpWindow: TimeInterval = 90
 
-    /// Round 17: the answer to Merlin's follow-up question, joined to the request it asked about, or nil (too late,
-    /// empty, or the answer is a new request or a question of its own, which then goes its own way). The answer is data
+    /// Repair A1 (D): the answer to Merlin's follow-up question, joined to the request it asked about, only when it is a
+    /// FRAGMENT ("to call Mum in 20 minutes"). Nil (the answer goes its normal way, alone) when it is too late or empty,
+    /// a request of its own, a calendar request, names an agent (`namesAgent`: `AgentBots.route`), starts with a question
+    /// word, is a fixed action or a note command, or a chat is open (`chatOpen`: `dock.hasOpenChat`). The answer is data
     /// for the same task: every tool still asks the user first.
-    static func followUpTask(pending: String, asked: Date, answer spoken: String, now: Date = Date(), context: ActionContext) -> String? {
+    static let questionStarts: Set<String> = ["why", "what", "what's", "whats", "how", "who", "when", "where", "which", "is", "are",
+                                              "do", "does", "can", "could", "should"]
+
+    static func followUpTask(pending: String, asked: Date, answer spoken: String, now: Date = Date(), context: ActionContext,
+                             namesAgent: Bool = false, chatOpen: Bool = false) -> String? {
         let answer = CommandCenter.cleaned(spoken)
-        guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !looksLikeQuickQuestion(answer),
-              ActionCommand.parse(answer, context: context) == nil else { return nil }
+        let first = ActionCommand.normalize(answer).split(separator: " ").first.map(String.init) ?? ""
+        guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !chatOpen, !namesAgent,
+              !questionStarts.contains(first), !looksLikeRequest(answer, context: context), !CalendarIntent.isRequest(answer),
+              ActionCommand.parse(answer, context: context) == nil, NoteCommand.parse(answer, sheets: []) == nil,
+              VoiceNote.parse(answer) == nil else { return nil }
         return CommandCenter.cleaned(pending) + " — " + answer
+    }
+
+    /// Repair A1 (E, F, G): the pending follow-up, as a pure step. Set only when the question was really shown on a
+    /// spoken run (`shown`: false for a typed run or a line dropped while talking); cleared by a typed command, a hide, a
+    /// point-to-ask start, and by the next press (which may join it first).
+    struct Pending: Equatable { var text: String; var at: Date }
+    enum PendingEvent { case asked(String, Date, shown: Bool), press, typedCommand, hidden, pointStart }
+
+    static func pending(_ now: Pending?, after event: PendingEvent) -> Pending? {
+        if case let .asked(text, at, shown) = event { return shown ? Pending(text: text, at: at) : nil }
+        return nil
     }
 
     /// True when the words ask Merlin to do something on this Mac (then they go to the loop, not to a chat).

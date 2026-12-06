@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingPicture: (jpeg: Data, png: Data, mouse: NSPoint, app: NSRunningApplication?, at: Date)?
     private var pendingSpoken: String?
     /// Round 17: a request Merlin asked one follow-up question about (the next press may answer it).
-    private var pendingTask: (text: String, at: Date)?
+    private var pendingTask: AgentRequest.Pending?
     /// A point-to-ask picture is being taken.
     private var pointCapturing = false
     /// A spoken command came while pointing: the picture that comes next is not asked about (no chat opens).
@@ -89,7 +89,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LibraryAssistant.actionHook = commands.actions
         // A request typed in a blank chat goes to the same agent loop; its lines show where the chat was.
         AgentLoop.typedHook = { [weak self] text, spot in
-            self?.runAgent(text) { line in Toast.show(line, near: NSRect(x: spot.x, y: spot.y, width: 1, height: 1)) }
+            guard let self else { return }
+            self.pendingTask = AgentRequest.pending(self.pendingTask, after: .typedCommand) // Repair A1 (E, G)
+            self.runAgent(text, followUp: false) { line in Toast.show(line, near: NSRect(x: spot.x, y: spot.y, width: 1, height: 1)) }
         }
         // Timers and reminders: banners show while Merlin is in front too; one that ends while Merlin runs also says so here.
         NotificationPresenter.install()
@@ -122,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeys.onPointStart = { [weak self] from, to in
             self?.dropComingPicture = false
+            if let self { self.pendingTask = AgentRequest.pending(self.pendingTask, after: .pointStart) } // Repair A1 (G)
             self?.pointAsk.begin(from: from, to: to)
         }
         hotkeys.onPointMove = { [weak self] p in self?.pointAsk.move(to: p) }
@@ -142,7 +145,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watcher.onSelection = { [weak self] selection, point in
             self?.trigger.show(selection, at: point)
         }
-        watcher.onDismissSignal = { [weak self] in self?.trigger.hide() }
+        watcher.onDismissSignal = { [weak self] in
+            self?.trigger.hide()
+            if let self { self.pendingTask = AgentRequest.pending(self.pendingTask, after: .hidden) } // Repair A1 (G)
+        }
         trigger.onClick = { [weak self] selection, iconFrame in
             self?.dock.open(selection, iconFrame: iconFrame)
         }
@@ -198,10 +204,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let route = CommandCenter.route(text, sheets: Library.shared.sheets.map(\.name), actions: commands.actionContext)
         // Round 17: the answer to Merlin's one follow-up question goes with the request it asked about (only plain words:
         // a rule, a note command, a picture or a new request goes its own way). Asked once: a joined run asks no more.
+        // Repair A1 (D): only a fragment is joined; a request, a question, a named agent or an open chat goes alone.
         if let pending = pendingTask {
-            pendingTask = nil
-            if route == .ask, VoiceNote.parse(text) == nil, pendingPicture == nil, !pointAsk.isActive, !pointCapturing,
-               let joined = AgentRequest.followUpTask(pending: pending.text, asked: pending.at, answer: text, context: commands.actionContext) {
+            pendingTask = AgentRequest.pending(pending, after: .press)
+            if route == .ask, pendingPicture == nil, !pointAsk.isActive, !pointCapturing,
+               let joined = AgentRequest.followUpTask(pending: pending.text, asked: pending.at, answer: text, context: commands.actionContext,
+                                                      namesAgent: AgentBots.shared?.route(text) != nil, chatOpen: dock.hasOpenChat) {
                 return runAgent(joined, followUp: false) { [weak self] line in
                     guard let self, !self.voice.isTalking else { return }
                     self.voice.say(line)
@@ -274,6 +282,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The agent loop (C1b): Claude gets the words and Merlin's tools and does the task; `report` shows the status lines
     /// and the last line. If Claude reads the words as a question, they go to a chat as before.
+    /// Repair A1 (E, F): the follow-up waits for the next press only on a spoken run whose line is really spoken (the
+    /// voice report drops a line while you talk). Called just before `report` shows the question.
+    private func askedFollowUp(_ text: String, spoken: Bool) {
+        pendingTask = AgentRequest.pending(pendingTask, after: .asked(text, Date(), shown: spoken && !voice.isTalking))
+    }
+
+    /// `followUp` false (a typed request, or a joined answer): Merlin may show the question but waits for no answer.
     private func runAgent(_ text: String, followUp: Bool = true, report: @escaping (String) -> Void) {
         if let bots = AgentBots.shared, let named = bots.route(text) {
             return report(bots.send(named.task, to: named.bot.id))
@@ -293,20 +308,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agent.run(text, tools: tools) { [weak self] outcome in
             switch outcome {
             case .done(let line):
-                // Round 17: a refusal of a do-request becomes one short question (asked once).
-                guard let self, followUp else { return report(line) }
+                // Repair A1 (C): only a bare request's line becomes the one question; every other line is shown exactly.
+                guard let self else { return report(line) }
                 let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext)
-                if shown.awaitAnswer { self.pendingTask = (text, Date()) }
+                if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp) }
                 report(shown.line)
             case .failed(let line): report(line)
             case .question:
-                // Round 17: a request to do something never goes to a plain chat (it has no tools and says "I cannot").
+                // Repair A1 (B): a chat as before, except a bare request, which gets the one follow-up question.
                 guard let self else { return }
                 switch AgentRequest.afterQuestion(text, context: self.commands.actionContext) {
-                case .ask(let line) where followUp:
-                    self.pendingTask = (text, Date())
-                    report(line)
                 case .ask(let line):
+                    self.askedFollowUp(text, spoken: followUp)
                     report(line)
                 case .chat:
                     self.askSpoken(text, mouse: mouse, app: app)
