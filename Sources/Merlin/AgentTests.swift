@@ -579,6 +579,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16R1Checks(check) }
         MainActor.assumeIsolated { agentR16R2aChecks(check) }
         MainActor.assumeIsolated { agentR16S3Checks(check) }
+        MainActor.assumeIsolated { agentR16R3aChecks(check) }
         MainActor.assumeIsolated { agentR16S4Checks(check) }
     }
 
@@ -7573,6 +7574,8 @@ extension FeatureTests {
               P.prepare(padded) == .failure(.tooBig) && ok(P.prepare(small)) != nil && P.maxSourceBytes == 25 * 1024 * 1024)
         let tmp = fm.temporaryDirectory.appendingPathComponent("merlin-photo-\(UUID().uuidString)")
         try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        r16s3Temp = tmp
+        defer { try? fm.removeItem(at: tmp) }
         let bigFile = tmp.appendingPathComponent("big.png")
         try? padded.write(to: bigFile)
         check("r16s3: a file over 25 MB is refused by its size", P.prepare(fileAt: bigFile) == .failure(.tooBig))
@@ -7581,6 +7584,7 @@ extension FeatureTests {
         // 2. The store: avatars/<id>.png, presence decides, read once per change.
         let d = UserDefaults(suiteName: "merlin.photo.test")!
         d.removePersistentDomain(forName: "merlin.photo.test")
+        defer { d.removePersistentDomain(forName: "merlin.photo.test") }
         let pool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
         let dir = tmp.appendingPathComponent("agents")
         let store = AgentBots(pool: pool, folder: dir)
@@ -7718,7 +7722,209 @@ extension FeatureTests {
               && (text["AgentAvatar.swift"] ?? "").contains(".accessibilityLabel(Self.chooseLabel)") && (text["AgentAvatar.swift"] ?? "").contains(".accessibilityLabel(Self.removeLabel)")
               && (text["AgentAvatar.swift"] ?? "").contains("if let removePhoto, photo != nil {"))
         check("r16s3: the open panel takes pictures only", (text["AgentPhoto.swift"] ?? "").contains("panel.allowedContentTypes = [.image]"))
-        try? fm.removeItem(at: tmp)
+    }
+
+    /// Repair 3a: the temporary folder the slice 3 checks used (it must be gone when they end).
+    nonisolated(unsafe) static var r16s3Temp: URL?
+
+    // MARK: Round 16, repair 3a: the picture step's bounds (type, pixels, bytes, off the main thread, one decode), the
+    // saved picture's load, a failed save that says so, orphan pictures, and the slice 3 checks' own cleanup.
+    @MainActor static func agentR16R3aChecks(_ check: (String, Bool) -> Void) {
+        typealias P = AgentPhotoImage
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("merlin-photo-r3a-\(UUID().uuidString)")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let suite = "merlin.photo.r3a.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { d.removePersistentDomain(forName: suite) }
+        func pool() -> AgentPool { AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d) }
+        func ok(_ r: Result<Data, P.Failure>) -> Data? { if case .success(let x) = r { return x }; return nil }
+        func solid(_ w: Int, _ h: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(CGColor(red: 0, green: 0.8, blue: 0.3, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            return ctx.makeImage()!
+        }
+        func encode(_ type: String, _ w: Int = 64, _ h: Int = 64) -> Data {
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, type as CFString, 1, nil) else { return Data() }
+            CGImageDestinationAddImage(dest, solid(w, h), nil)
+            return CGImageDestinationFinalize(dest) ? out as Data : Data()
+        }
+        // A real PNG of w×h black pixels at one bit each (a few KB): its header says its true size.
+        func bitPNG(_ w: Int, _ h: Int) -> Data {
+            func be(_ v: Int) -> [UInt8] { [UInt8(v >> 24 & 255), UInt8(v >> 16 & 255), UInt8(v >> 8 & 255), UInt8(v & 255)] }
+            func crc(_ b: [UInt8]) -> Int {
+                var c: UInt32 = 0xFFFF_FFFF
+                for x in b { c ^= UInt32(x); for _ in 0..<8 { c = c & 1 == 1 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 } }
+                return Int(c ^ 0xFFFF_FFFF)
+            }
+            func chunk(_ t: String, _ body: [UInt8]) -> [UInt8] { let tb = Array(t.utf8) + body; return be(body.count) + tb + be(crc(tb)) }
+            let raw = Data(count: (1 + (w + 7) / 8) * h)
+            let packed = (try? (raw as NSData).compressed(using: .zlib)) as Data? ?? Data()
+            // NSData's zlib is raw deflate: add the zlib header and the Adler-32 of the raw bytes.
+            var a: UInt32 = 1, b: UInt32 = 0
+            raw.withUnsafeBytes { p in for x in p { a = (a + UInt32(x)) % 65521; b = (b + a) % 65521 } }
+            let z = [0x78, 0x01] + [UInt8](packed) + be(Int(b << 16 | a))
+            return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + chunk("IHDR", be(w) + be(h) + [1, 0, 0, 0, 0]) + chunk("IDAT", z) + chunk("IEND", []))
+        }
+        func header(_ data: Data) -> (String?, Int, Int) {
+            guard let s = CGImageSourceCreateWithData(data as CFData, nil), let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] else { return (nil, 0, 0) }
+            return (CGImageSourceGetType(s) as String?, p[kCGImagePropertyPixelWidth] as? Int ?? 0, p[kCGImagePropertyPixelHeight] as? Int ?? 0)
+        }
+
+        // 1. Pixels before decode: 56 MP is refused with its own line and nothing is decoded; 49 MP is fine.
+        let over = bitPNG(8000, 7000), under = bitPNG(7000, 7000)
+        check("r16r3a: the test PNGs say 8000×7000 and 7000×7000 in a few KB", header(over).1 == 8000 && header(over).2 == 7000
+              && header(under).1 == 7000 && over.count < 200_000)
+        P.decodes = 0
+        check("r16r3a: over 50 megapixels is refused before any decode", P.prepare(over) == .failure(.tooManyPixels) && P.decodes == 0)
+        check("r16r3a: the pixel line names the cap", P.Failure.tooManyPixels.line.contains("50 megapixels") && P.maxSourcePixels == 50_000_000)
+        check("r16r3a: just under 50 megapixels is made as before", ok(P.prepare(under)) != nil)
+        // Types: only PNG, JPEG, HEIC, GIF, TIFF and WebP; others are refused even when named .jpg.
+        var refused: [String] = [], made: [String] = []
+        for t in ["com.truevision.tga-image", "com.microsoft.bmp", "com.ilm.openexr-image"] {
+            let bytes = encode(t)
+            guard header(bytes).0 == t else { continue }   // only types this Mac can write
+            let f = tmp.appendingPathComponent("\(t).jpg"); try? bytes.write(to: f)
+            if P.prepare(fileAt: f) == .failure(.notAPicture) && P.prepare(bytes) == .failure(.notAPicture) { refused.append(t) }
+        }
+        for t in [UTType.png, .jpeg, .tiff, .gif, .heic] where ok(P.prepare(encode(t.identifier))) != nil { made.append(t.identifier) }
+        check("r16r3a: TGA, BMP and OpenEXR (named .jpg) are refused", refused.count == 3)
+        check("r16r3a: PNG, JPEG, TIFF, GIF and HEIC are still made", made.count == 5)
+        let pdf = NSMutableData(); var box = CGRect(x: 0, y: 0, width: 100, height: 100)
+        if let c = CGContext(consumer: CGDataConsumer(data: pdf)!, mediaBox: &box, nil) { c.beginPDFPage(nil); c.fill(CGRect(x: 10, y: 10, width: 50, height: 50)); c.endPDFPage(); c.closePDF() }
+        check("r16r3a: a PDF is refused", pdf.length > 0 && P.prepare(pdf as Data) == .failure(.notAPicture))
+        // Off the main thread: the sheet's step decodes on a background task and answers on the main thread.
+        let chosen = tmp.appendingPathComponent("chosen.png"); try? encode(UTType.png.identifier, 600, 400).write(to: chosen)
+        final class Answer { var result: Result<Data, P.Failure>?; var onMain = false }
+        let answer = Answer()
+        P.decodedOnMain = true
+        P.prepareInBackground(fileAt: chosen) { r in answer.result = r; answer.onMain = Thread.isMainThread }
+        let until = Date().addingTimeInterval(10)
+        while answer.result == nil && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        check("r16r3a: Choose decodes off the main thread and answers on it", answer.result.flatMap(ok) != nil && !P.decodedOnMain && answer.onMain)
+
+        // 4. Bytes: a file over the cap is refused unread; a file with no real size (a device) is refused unopened.
+        let bigFile = tmp.appendingPathComponent("big.png")
+        fm.createFile(atPath: bigFile.path, contents: nil)
+        if let h = try? FileHandle(forWritingTo: bigFile) { try? h.truncate(atOffset: UInt64(P.maxSourceBytes + 1)); try? h.close() }
+        P.fileReads = 0
+        check("r16r3a: a file of 25 MB + 1 byte is refused as too big, unread", P.prepare(fileAt: bigFile) == .failure(.tooBig) && P.fileReads == 0)
+        try? fm.removeItem(at: bigFile)
+        let device = P.prepare(fileAt: URL(fileURLWithPath: "/dev/null"))
+        check("r16r3a: a device (no real size) is refused, never opened", ok(device) == nil && P.fileReads == 0)
+
+        // The store.
+        let dir = tmp.appendingPathComponent("agents")
+        let store = AgentBots(pool: pool(), folder: dir)
+        guard let a = store.create(name: "Physics tutor", role: "", model: "sonnet"), let b = store.create(name: "Email helper", role: "", model: "haiku"),
+              let prepared = ok(P.prepare(fileAt: chosen)) else { check("r16r3a: the test agents exist", false); return }
+        let avatars = dir.appendingPathComponent("avatars")
+        // 1 + 6. Cancel: choosing writes nothing; only Save does. Save writes the chosen bytes with no second decode.
+        check("r16r3a: Choose (and then Cancel) writes nothing", !fm.fileExists(atPath: avatars.path))
+        P.decodes = 0
+        let img = NSImage(data: prepared)!
+        check("r16r3a: Save writes the bytes Choose made, with no second decode",
+              store.applyPhoto(.set(prepared, img), bot: a.id) == nil && P.decodes == 0 && (try? Data(contentsOf: store.photoFile(a.id))) == prepared)
+
+        // 2. The load: only a PNG, at most 256 px, never through a link; else the drawn character (nil).
+        let bFile = store.photoFile(b.id)
+        try? encode("com.microsoft.bmp").write(to: bFile)
+        let s2 = AgentBots(pool: pool(), folder: dir)
+        check("r16r3a: a BMP saved as <id>.png loads as no picture", s2.photo(b.id) == nil)
+        try? (pdf as Data).write(to: bFile)
+        check("r16r3a: a PDF saved as <id>.png loads as no picture", AgentBots(pool: pool(), folder: dir).photo(b.id) == nil)
+        // Only the shape Merlin writes loads (a square PNG of at most 256 px, at most 1 MB); a big one is never decoded.
+        try? encode(UTType.png.identifier, 1200, 1200).write(to: bFile)
+        check("r16r3a: a 1200 px PNG saved as <id>.png loads as no picture", AgentBots(pool: pool(), folder: dir).photo(b.id) == nil)
+        try? under.write(to: bFile)
+        check("r16r3a: a 49 MP PNG saved as <id>.png loads as no picture", AgentBots(pool: pool(), folder: dir).photo(b.id) == nil)
+        var paddedPNG = prepared; paddedPNG.append(Data(count: P.maxSavedBytes + 1 - prepared.count))
+        try? paddedPNG.write(to: bFile)
+        check("r16r3a: a saved picture over 1 MB loads as no picture", AgentBots(pool: pool(), folder: dir).photo(b.id) == nil)
+        try? prepared.write(to: bFile)
+        let good = AgentBots(pool: pool(), folder: dir).photo(b.id)
+        let goodCG = good?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        check("r16r3a: the picture Merlin wrote loads at its size", goodCG.map { $0.width == $0.height && $0.width <= 256 && $0.width > 0 } == true)
+        try? fm.removeItem(at: bFile)
+        let outside = tmp.appendingPathComponent("outside.png")
+        let outsideBytes = encode(UTType.png.identifier, 100, 100)
+        try? outsideBytes.write(to: outside)
+        try? fm.createSymbolicLink(at: bFile, withDestinationURL: outside)
+        check("r16r3a: a link at <id>.png is not read", AgentBots(pool: pool(), folder: dir).photo(b.id) == nil)
+        // 6. Writing over a link at <id>.png replaces the link; the file it pointed to is untouched.
+        let s3 = AgentBots(pool: pool(), folder: dir)
+        let wrote = s3.applyPhoto(.set(prepared, img), bot: b.id)
+        let isLink = (try? fm.attributesOfItem(atPath: bFile.path)[.type] as? FileAttributeType) == .typeSymbolicLink
+        check("r16r3a: Save over a link writes no file through it", wrote == nil && !isLink && (try? Data(contentsOf: outside)) == outsideBytes
+              && (try? Data(contentsOf: bFile)) == prepared)
+
+        // 5. Orphans: at launch a picture of no agent goes; an agent's, a non-UUID file and a link (and its target) stay.
+        let orphanID = UUID()
+        let orphan = avatars.appendingPathComponent("\(orphanID.uuidString).png")
+        try? prepared.write(to: orphan)
+        let note = avatars.appendingPathComponent("notes.txt"); try? Data("keep".utf8).write(to: note)
+        let lower = avatars.appendingPathComponent("\(UUID().uuidString.lowercased()).png"); try? prepared.write(to: lower)
+        let linkID = UUID(), linkTarget = tmp.appendingPathComponent("link-target.png")
+        try? outsideBytes.write(to: linkTarget)
+        let link = avatars.appendingPathComponent("\(linkID.uuidString).png")
+        try? fm.createSymbolicLink(at: link, withDestinationURL: linkTarget)
+        let s4 = AgentBots(pool: pool(), folder: dir)
+        check("r16r3a: at launch a picture of no agent is removed", !fm.fileExists(atPath: orphan.path))
+        check("r16r3a: an agent's picture stays", fm.fileExists(atPath: s4.photoFile(a.id).path) && fm.fileExists(atPath: bFile.path))
+        check("r16r3a: files not named <UUID>.png stay", fm.fileExists(atPath: note.path) && fm.fileExists(atPath: lower.path))
+        check("r16r3a: a link is not followed: it and its target stay",
+              (try? fm.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType) == .typeSymbolicLink && (try? Data(contentsOf: linkTarget)) == outsideBytes)
+        // An agents file that did not load cleanly: no picture is removed (its agents may come back from the copy).
+        let orphan2 = avatars.appendingPathComponent("\(UUID().uuidString).png"); try? prepared.write(to: orphan2)
+        let botsFile = dir.appendingPathComponent("agents.json")
+        let goodJSON = try? Data(contentsOf: botsFile)
+        try? Data("not json".utf8).write(to: botsFile)
+        _ = AgentBots(pool: pool(), folder: dir)
+        check("r16r3a: with an agents file that did not load, no picture is removed", fm.fileExists(atPath: orphan2.path)
+              && fm.fileExists(atPath: bFile.path))
+        try? goodJSON?.write(to: botsFile)
+
+        // A linked avatars folder: nothing is read, written or removed through it.
+        let linked = tmp.appendingPathComponent("linked"), away = tmp.appendingPathComponent("away")
+        try? fm.createDirectory(at: away, withIntermediateDirectories: true)
+        let s6 = AgentBots(pool: pool(), folder: linked)
+        if let e = s6.create(name: "Linked", role: "", model: "haiku") {
+            let awayOrphan = away.appendingPathComponent("\(UUID().uuidString).png"), awayOwn = away.appendingPathComponent("\(e.id.uuidString).png")
+            try? prepared.write(to: awayOrphan); try? prepared.write(to: awayOwn)
+            try? fm.createSymbolicLink(at: linked.appendingPathComponent("avatars"), withDestinationURL: away)
+            let s7 = AgentBots(pool: pool(), folder: linked)
+            let awayBefore = (try? fm.contentsOfDirectory(atPath: away.path))?.sorted()
+            check("r16r3a: a linked avatars folder: no orphan removed, no picture read, no picture written",
+                  fm.fileExists(atPath: awayOrphan.path) && s7.photo(e.id) == nil && s7.applyPhoto(.set(prepared, img), bot: e.id) == .notSaved
+                  && (try? fm.contentsOfDirectory(atPath: away.path))?.sorted() == awayBefore && awayBefore?.count == 2)
+            s7.removePhoto(bot: e.id)
+            check("r16r3a: a linked avatars folder: Remove deletes nothing through it", fm.fileExists(atPath: awayOwn.path))
+        } else { check("r16r3a: the linked agent exists", false) }
+
+        // 3. A picture that did not save: Edit keeps the sheet open with the line; Create says so in the chat.
+        let blocked = tmp.appendingPathComponent("blocked")
+        let s5 = AgentBots(pool: pool(), folder: blocked)
+        try? Data("a file where the folder goes".utf8).write(to: blocked.appendingPathComponent("avatars"))
+        guard let c = s5.create(name: "Blocked", role: "", model: "haiku") else { check("r16r3a: the blocked agent exists", false); return }
+        check("r16r3a: a write that fails says why", s5.applyPhoto(.set(prepared, img), bot: c.id) == .notSaved)
+        let before = s5.chats[c.id]?.count ?? 0
+        let created = s5.applyPhotoOnCreate(.set(prepared, img), bot: c.id)
+        check("r16r3a: Create with a picture that did not save adds one line to the agent's chat",
+              created == .notSaved && (s5.chats[c.id]?.count ?? 0) == before + 1 && s5.chats[c.id]?.last?.text == AgentBots.photoNotSavedLine)
+        let o = AgentSheetSave.photoNotSaved(.notSaved).outcome
+        check("r16r3a: Edit with a picture that did not save keeps the sheet open and shows the line",
+              !o.dismiss && !o.problem && o.photoProblem == .notSaved && AgentSheetSave.saved.outcome.dismiss && AgentSheetSave.refused.outcome.problem)
+        let win = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentsWindow.swift"), encoding: .utf8)) ?? ""
+        check("r16r3a: the sheets use the result (Edit returns it, Create uses the chat line)",
+              win.contains("return .photoNotSaved(f)") && win.contains("store.applyPhotoOnCreate(photo, bot: b.id)") && !win.contains("            store.applyPhoto(photo, bot: b.id)\n"))
+
+        // 6. The slice 3 checks left nothing behind.
+        check("r16r3a: the slice 3 checks removed their temporary folder and test defaults", r16s3Temp.map { !fm.fileExists(atPath: $0.path) } == true
+              && (UserDefaults.standard.persistentDomain(forName: "merlin.photo.test") ?? [:]).isEmpty)
     }
 
     // MARK: Round 16, slice 4: plain faults (a table in a note, a note's draft, the "Pages used" footer, "Save as a task",

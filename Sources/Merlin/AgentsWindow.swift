@@ -201,22 +201,24 @@ struct AgentsView: View {
             Text("The agents and their own chats stay. This can't be undone.")
         }
         .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules, look, photo in
-            guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
+            guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return .refused }
             store.setEffort(effort, bot: b.id)
             store.setLook(look, bot: b.id)
-            store.applyPhoto(photo, bot: b.id)
+            // Repair 3a: the agent exists now, so the sheet closes; a picture that did not save says so in its chat.
+            store.applyPhotoOnCreate(photo, bot: b.id)
             _ = store.setRules(rules, bot: b.id)
             selected = b.id
-            return true
+            return .saved
         } }
         .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules, look, photo in
-            guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return false }
+            guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return .refused }
             store.setEffort(effort, bot: b.id)
             store.setLook(look, bot: b.id)
             // The picture only once the rest saved: a refused Save keeps the sheet open with nothing written.
-            guard store.setRules(rules, bot: b.id) == nil else { return false }
-            store.applyPhoto(photo, bot: b.id)
-            return true
+            guard store.setRules(rules, bot: b.id) == nil else { return .refused }
+            // Repair 3a: a picture that did not save keeps the sheet open with its line (Save tries again).
+            if let f = store.applyPhoto(photo, bot: b.id) { return .photoNotSaved(f) }
+            return .saved
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) {
@@ -1194,6 +1196,21 @@ struct AgentCardView: View {
     }
 }
 
+/// Repair 3a: what the sheet's Save or Create did, and what the sheet does next.
+enum AgentSheetSave: Equatable {
+    case saved, refused, photoNotSaved(AgentPhotoImage.Failure)
+
+    /// Saved: the sheet closes. Refused: the sheet's problem line. A picture that did not save: the sheet stays open
+    /// with the picture's line.
+    var outcome: (dismiss: Bool, problem: Bool, photoProblem: AgentPhotoImage.Failure?) {
+        switch self {
+        case .saved: return (true, false, nil)
+        case .refused: return (false, true, nil)
+        case .photoNotSaved(let f): return (false, false, f)
+        }
+    }
+}
+
 private struct AgentEditSheet: View {
     let title: String
     let bot: AgentBot?
@@ -1201,7 +1218,7 @@ private struct AgentEditSheet: View {
     var store: AgentBots? = nil
     /// (name, role, model, effort (nil: Automatic), rules text, picture, own picture) → saved? (false: the name is
     /// empty or in use, or the rules are too long).
-    let save: (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> Bool
+    let save: (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> AgentSheetSave
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var role = ""
@@ -1213,6 +1230,9 @@ private struct AgentEditSheet: View {
     /// Slice 3: the user's own picture as chosen in this sheet; written only by Save or Create.
     @State private var photo: AgentPhotoEdit = .unchanged
     @State private var photoProblem: AgentPhotoImage.Failure?
+    /// Repair 3a: the picture step runs off the main thread; Save waits for it, and only the latest Choose counts.
+    @State private var preparing = false
+    @State private var chooseCount = 0
     @State private var problem = false
     /// The open list (nil: none) and its highlighted row.
     @State private var open: AgentSheetList?
@@ -1221,8 +1241,9 @@ private struct AgentEditSheet: View {
     @Environment(\.colorScheme) private var scheme
 
     /// `openList`: a still picture's open list (off screen only); the window always starts closed.
-    init(title: String, bot: AgentBot?, store: AgentBots? = nil, openList: AgentSheetList? = nil,
-         save: @escaping (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> Bool) {
+    /// `photoProblem`: a still picture's picture line (off screen only).
+    init(title: String, bot: AgentBot?, store: AgentBots? = nil, openList: AgentSheetList? = nil, photoProblem: AgentPhotoImage.Failure? = nil,
+         save: @escaping (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> AgentSheetSave) {
         self.title = title
         self.bot = bot
         self.store = store
@@ -1234,6 +1255,7 @@ private struct AgentEditSheet: View {
         _effort = State(initialValue: bot?.effort)
         _look = State(initialValue: bot?.avatar ?? AgentAvatarLook.derived(from: UUID()))
         _open = State(initialValue: openList)
+        _photoProblem = State(initialValue: photoProblem)
         _highlight = State(initialValue: openList.map { AgentSheetList.selectedIndex($0, model: m, effort: bot?.effort) } ?? 0)
     }
 
@@ -1242,6 +1264,7 @@ private struct AgentEditSheet: View {
             Text(title).font(Font.geist(16, .semibold))
             AgentLookEditor(look: $look, photo: shownPhoto, choosePhoto: choosePhoto, removePhoto: {
                 withAnimation(Motion.animation(.easeOut(duration: 0.16))) { photo = .removed; photoProblem = nil }
+                chooseCount += 1; preparing = false
             })
             if let photoProblem {
                 Text(photoProblem.line).font(Font.geist(12)).foregroundStyle(Ink.error)
@@ -1267,9 +1290,13 @@ private struct AgentEditSheet: View {
                 // While a list is open, Return and Escape belong to the list.
                 Button("Cancel") { dismiss() }.keyboardShortcut(open == nil ? .cancelAction : nil)
                 Button(bot == nil ? "Create" : "Save") {
-                    if save(name, role, model, effort, rules, look, photo) { dismiss() } else { problem = true }
+                    let o = save(name, role, model, effort, rules, look, photo).outcome
+                    problem = o.problem
+                    if let f = o.photoProblem { photoProblem = f }
+                    if o.dismiss { dismiss() }
                 }
                 .keyboardShortcut(open == nil ? .defaultAction : nil)
+                .disabled(preparing)
             }
         }
         // Round 16, slice 4: while a list is open, only the list and the close layer take clicks. The fields under the
@@ -1306,17 +1333,25 @@ private struct AgentEditSheet: View {
     /// The picture the sheet shows: the one chosen here, none (removed), or the agent's saved one.
     private var shownPhoto: NSImage? { photo.shown(saved: bot.flatMap { b in store?.photo(b.id) }) }
 
-    /// "Choose picture…": the open panel (never in tests or still pictures), then the picture step. A refusal shows a
-    /// line and keeps what was there.
+    /// "Choose picture…": the open panel (never in tests or still pictures), then the picture step off the main thread.
+    /// A refusal shows a line and keeps what was there. The prepared bytes are what Save writes (no second decode).
     private func choosePhoto() {
         guard let url = AgentPhotoPicker.choose() else { return }
-        switch AgentPhotoImage.prepare(fileAt: url) {
-        case .success(let png):
-            guard let image = NSImage(data: png) else { photoProblem = .notAPicture; return }
-            photo = .set(png, image)
-            photoProblem = nil
-        case .failure(let f):
-            photoProblem = f
+        chooseCount += 1
+        let mine = chooseCount
+        preparing = true
+        AgentPhotoImage.prepareInBackground(fileAt: url) { result in
+            // A later Choose or Remove wins; a closed sheet's answer changes nothing on disk.
+            guard mine == chooseCount else { return }
+            preparing = false
+            switch result {
+            case .success(let png):
+                guard let image = NSImage(data: png) else { photoProblem = .notAPicture; return }
+                photo = .set(png, image)
+                photoProblem = nil
+            case .failure(let f):
+                photoProblem = f
+            }
         }
     }
 
@@ -1724,7 +1759,7 @@ extension AgentsWindow {
                     AgentTeachSheet(store: store, bot: bot.id, task: nil, draft: draft)
                 } else if rules {
                     // Round 13, slice 4: the edit sheet with its Rules field.
-                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _, _, _ in true }
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _, _, _ in .saved }
                 } else {
                     AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
                     AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
@@ -1778,7 +1813,7 @@ extension AgentsWindow {
     /// open, and when no list is open? Drawn off screen, at the sheet's width.
     @MainActor static func rulesBoxTakesClick(listOpen: Bool) -> Bool {
         let view = ThemedRoot {
-            AgentEditSheet(title: "New agent", bot: nil, openList: listOpen ? .effort : nil) { _, _, _, _, _, _, _ in true }
+            AgentEditSheet(title: "New agent", bot: nil, openList: listOpen ? .effort : nil) { _, _, _, _, _, _, _ in .saved }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
@@ -1797,14 +1832,15 @@ extension AgentsWindow {
         return hit === rules || hit.isDescendant(of: rules)
     }
 
-    private static func drawSheet(store: AgentBots, bot: AgentBot?, dark: Bool, open: AgentSheetList?, to out: URL) {
+    private static func drawSheet(store: AgentBots, bot: AgentBot?, dark: Bool, open: AgentSheetList?,
+                                  photoProblem: AgentPhotoImage.Failure? = nil, to out: URL) {
         let view = ThemedRoot {
             Group {
                 if let bot {
                     AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store,
-                                   openList: open) { _, _, _, _, _, _, _ in true }
+                                   openList: open, photoProblem: photoProblem) { _, _, _, _, _, _, _ in .saved }
                 } else {
-                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _, _, _ in true }
+                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _, _, _ in .saved }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -2186,6 +2222,9 @@ extension AgentsWindow {
                 store.setPhoto(pattern, bot: tutor.id)
                 for dark in [false, true] {
                     drawSheet(store: store, bot: tutor, dark: dark, open: nil, to: URL(fileURLWithPath: base + "-sheet-edit-photo\(dark ? "-dark" : "").png"))
+                    // Repair 3a: a Save whose picture did not save keeps the sheet open with the picture's line.
+                    drawSheet(store: store, bot: tutor, dark: dark, open: nil, photoProblem: .notSaved,
+                              to: URL(fileURLWithPath: base + "-sheet-edit-photo-notsaved\(dark ? "-dark" : "").png"))
                 }
                 store.removePhoto(bot: tutor.id)
             }

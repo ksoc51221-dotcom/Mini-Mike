@@ -13,34 +13,69 @@ enum AgentPhotoImage {
     static let maxSide = 256
     /// The longest side the decoder may produce on the way (a very long, thin picture).
     static let maxDecodeSide = 8192
+    /// Repair 3a: the most pixels a source may have (its header is read before any decode).
+    static let maxSourcePixels = 50_000_000
+    /// Tests: how many pictures were decoded, whether the last decode ran on the main thread, and how many files were opened.
+    nonisolated(unsafe) static var decodes = 0
+    nonisolated(unsafe) static var decodedOnMain = false
+    nonisolated(unsafe) static var fileReads = 0
 
     enum Failure: Error, Equatable {
-        case tooBig, notAPicture, notSaved
+        case tooBig, tooManyPixels, notAPicture, notSaved
 
         /// The sheet's line under the picture.
         var line: String {
             switch self {
             case .tooBig: return "That picture is over 25 MB. Choose a smaller one."
+            case .tooManyPixels: return "That picture is over 50 megapixels. Choose a smaller one."
             case .notAPicture: return "That file isn't a picture Merlin can read."
             case .notSaved: return "Merlin couldn't save the picture."
             }
         }
     }
 
-    /// A file: its size is checked before any byte is read.
+    /// The source types Merlin reads (others, such as RAW, PSD, EXR, TGA or PDF, are refused before any decode).
+    static let allowedTypes: Set<String> = [UTType.png, .jpeg, .heic, .gif, .tiff, .webP].reduce(into: []) { $0.insert($1.identifier) }
+
+    /// A file: only a regular file of known size, checked before it is opened; then at most `maxSourceBytes` + 1 bytes
+    /// are read (a file that grew past the cap is refused too).
     static func prepare(fileAt url: URL) -> Result<Data, Failure> {
-        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maxSourceBytes { return .failure(.tooBig) }
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return .failure(.notAPicture) }
+        let url = url.resolvingSymlinksInPath()
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true,
+              let size = values.fileSize else { return .failure(.notAPicture) }
+        guard size <= maxSourceBytes else { return .failure(.tooBig) }
+        guard let data = readAtMost(maxSourceBytes + 1, from: url) else { return .failure(.notAPicture) }
         return prepare(data)
+    }
+
+    /// At most `limit` bytes of a file (nil: it could not be opened or read).
+    static func readAtMost(_ limit: Int, from url: URL) -> Data? {
+        fileReads += 1
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        do { return try handle.read(upToCount: limit) ?? Data() } catch { return nil }
+    }
+
+    /// "Choose picture…": the picture step on a background task (a big picture never stalls the window); `done` runs
+    /// on the main thread.
+    static func prepareInBackground(fileAt url: URL, done: @escaping @MainActor @Sendable (Result<Data, Failure>) -> Void) {
+        Task.detached(priority: .userInitiated) {
+            let r = AgentPhotoImage.prepare(fileAt: url)
+            await MainActor.run { done(r) }
+        }
     }
 
     static func prepare(_ data: Data) -> Result<Data, Failure> {
         guard data.count <= maxSourceBytes else { return .failure(.tooBig) }
+        // The type and the pixel size come from the header only; nothing is decoded until both pass.
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source) as String?, allowedTypes.contains(type),
               CGImageSourceGetCount(source) > 0,
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
               w > 0, h > 0 else { return .failure(.notAPicture) }
+        // ImageIO decodes a PNG whole before it scales it, so this cap is the real bound on memory and time.
+        guard w <= maxSourcePixels / h else { return .failure(.tooManyPixels) }
         // Decode just big enough that the short side keeps 256 px (never larger than the source); the transform
         // turns the picture upright (EXIF orientation).
         let long = max(w, h), short = min(w, h)
@@ -51,6 +86,8 @@ enum AgentPhotoImage {
             kCGImageSourceThumbnailMaxPixelSize: max(1, decodeSide),
             kCGImageSourceShouldCacheImmediately: true,
         ]
+        decodes += 1
+        decodedOnMain = Thread.isMainThread
         guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return .failure(.notAPicture) }
         let side = min(decoded.width, decoded.height)
         let crop = CGRect(x: (decoded.width - side) / 2, y: (decoded.height - side) / 2, width: side, height: side)
@@ -68,6 +105,34 @@ enum AgentPhotoImage {
         CGImageDestinationAddImage(dest, clean, nil)
         guard CGImageDestinationFinalize(dest), let stripped = stripMetadata(png as Data) else { return .failure(.notAPicture) }
         return .success(stripped)
+    }
+
+    /// Repair 3a: a saved picture (avatars/<id>.png) for drawing: a regular file (never a link) of at most 1 MB, and
+    /// only the shape Merlin writes (a square PNG of at most 256 px, checked from the header before any decode). Nil
+    /// otherwise (the drawn character shows), so a big picture there never decodes on the main thread.
+    static let maxSavedBytes = 1024 * 1024
+    static func savedImage(fileAt url: URL) -> NSImage? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? Int, size <= maxSavedBytes,
+              let data = readAtMost(maxSavedBytes + 1, from: url), isPrepared(data),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    /// Repair 3a: bytes the sheet holds are the picture step's output (a square PNG of at most 256 px); checked from the
+    /// header only, so Save never decodes the picture a second time.
+    static func isPrepared(_ png: Data) -> Bool {
+        guard png.count <= maxSavedBytes, let source = CGImageSourceCreateWithData(png as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(source) as String? == UTType.png.identifier,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int else { return false }
+        return w == h && w > 0 && w <= maxSide
     }
 
     /// The PNG writer adds an eXIf chunk of its own (colour space and size, nothing from the source). This drops every

@@ -279,6 +279,8 @@ final class AgentBots: ObservableObject {
     /// Pre-install review 1 and 4: files that did not load (or could not be copied aside): never written over.
     private(set) var lockedFiles: Set<URL> = []
     private var botsLockedNotice = false
+    /// Repair 3a: agents.json was read with nothing dropped (only then may orphan pictures go).
+    private var botsLoadedWhole = false
     /// Repair 3, finding 9: agents deleted in this session (a run that ends after the delete posts nothing).
     private var deletedBots: Set<UUID> = []
 
@@ -291,6 +293,7 @@ final class AgentBots: ObservableObject {
         groups = AgentGroupStore(folder: folder)
         pool.bots = self
         load()
+        if botsLoadedWhole, !lockedFiles.contains(botsFile) { removeOrphanPhotos() }
         if !bots.contains(where: { $0.name == AgentBot.defaultName }) {
             _ = create(name: AgentBot.defaultName, role: "Your everyday helper", model: "sonnet")
         }
@@ -939,27 +942,44 @@ final class AgentBots: ObservableObject {
 
     var photosFolder: URL { folder.appendingPathComponent("avatars", isDirectory: true) }
     func photoFile(_ id: UUID) -> URL { photosFolder.appendingPathComponent("\(id.uuidString).png") }
-    func hasPhoto(_ id: UUID) -> Bool { FileManager.default.fileExists(atPath: photoFile(id).path) }
+    /// Repair 3a: a regular file only (a link at the path is never followed).
+    func hasPhoto(_ id: UUID) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: photoFile(id).path))?[.type] as? FileAttributeType == .typeRegular
+    }
+    /// Repair 3a: the avatars folder itself is not a link (nothing is written or removed through one).
+    private var photosFolderIsLink: Bool {
+        // No trailing slash, so lstat sees the link itself.
+        (try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("avatars").path))?[.type] as? FileAttributeType == .typeSymbolicLink
+    }
 
     /// The agent's picture, read from disk at most once per change (absence is cached too).
     func photo(_ id: UUID) -> NSImage? {
         if let cached = photoCache[id] { return cached }
         Self.photoLoads += 1
-        let image = hasPhoto(id) ? NSImage(contentsOf: photoFile(id)) : nil
+        // Repair 3a: read through ImageIO: a PNG only, at most 256 px, never through a link; else the drawn character.
+        let image = photosFolderIsLink ? nil : AgentPhotoImage.savedImage(fileAt: photoFile(id))
         photoCache[id] = .some(image)
         return image
     }
 
-    /// Saves a picture for an agent: the bytes go through `AgentPhotoImage.prepare` again (a square PNG of at most
-    /// 256 px, no metadata), then an atomic write. Nil: saved; else why not.
+    /// Saves any picture bytes for an agent (the still pictures): through `AgentPhotoImage.prepare` (a square PNG of at
+    /// most 256 px, no metadata), then `savePrepared`. Nil: saved; else why not.
     @discardableResult
     func setPhoto(_ data: Data, bot: UUID) -> AgentPhotoImage.Failure? {
         guard bots.contains(where: { $0.id == bot }) else { return .notAPicture }
-        let png: Data
         switch AgentPhotoImage.prepare(data) {
-        case .success(let d): png = d
+        case .success(let png): return savePrepared(png, bot: bot)
         case .failure(let f): return f
         }
+    }
+
+    /// Repair 3a: the sheet's picture, already made by the picture step at Choose: written as it is (no second decode;
+    /// its header is checked). The atomic write replaces a link at the path (never writes through it); a linked avatars
+    /// folder is refused.
+    private func savePrepared(_ png: Data, bot: UUID) -> AgentPhotoImage.Failure? {
+        guard bots.contains(where: { $0.id == bot }) else { return .notAPicture }
+        guard AgentPhotoImage.isPrepared(png) else { return .notAPicture }
+        guard !photosFolderIsLink else { return .notSaved }
         do {
             try FileManager.default.createDirectory(at: photosFolder, withIntermediateDirectories: true)
             try png.write(to: photoFile(bot), options: .atomic)
@@ -969,7 +989,7 @@ final class AgentBots: ObservableObject {
     }
 
     func removePhoto(bot: UUID) {
-        try? FileManager.default.removeItem(at: photoFile(bot))
+        if !photosFolderIsLink { try? FileManager.default.removeItem(at: photoFile(bot)) }
         photoChanged(bot)
     }
 
@@ -978,10 +998,36 @@ final class AgentBots: ObservableObject {
     func applyPhoto(_ edit: AgentPhotoEdit, bot: UUID) -> AgentPhotoImage.Failure? {
         switch edit {
         case .unchanged: return nil
-        case .set(let png, _): return setPhoto(png, bot: bot)
+        case .set(let png, _): return savePrepared(png, bot: bot)
         case .removed: removePhoto(bot: bot); return nil
         }
     }
+
+    /// Repair 3a: Create (the agent already exists, the sheet closes): a picture that did not save says so in the
+    /// agent's chat, each time.
+    @discardableResult
+    func applyPhotoOnCreate(_ edit: AgentPhotoEdit, bot: UUID) -> AgentPhotoImage.Failure? {
+        let failure = applyPhoto(edit, bot: bot)
+        if failure != nil { append(AgentMessage(id: UUID(), role: .agent, text: Self.photoNotSavedLine, date: Date()), to: bot) }
+        return failure
+    }
+
+    /// Repair 3a: at launch, pictures of agents that no longer exist (a removal that failed) go. Only files named exactly
+    /// <UUID>.png that are regular files; links (and a linked folder) are never followed; anything else stays. Only when
+    /// agents.json loaded whole, so an agent that may come back from a kept copy keeps its picture.
+    func removeOrphanPhotos() {
+        let fm = FileManager.default
+        guard !photosFolderIsLink, let names = try? fm.contentsOfDirectory(atPath: photosFolder.path) else { return }
+        let known = Set(bots.map(\.id))
+        for name in names where name.hasSuffix(".png") {
+            guard let id = UUID(uuidString: String(name.dropLast(4))), "\(id.uuidString).png" == name, !known.contains(id) else { continue }
+            let path = photosFolder.appendingPathComponent(name).path
+            guard (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType == .typeRegular else { continue }
+            try? fm.removeItem(atPath: path)
+        }
+    }
+
+    static let photoNotSavedLine = "Merlin couldn't save the picture for this agent. Choose it again in Edit."
 
     private func photoChanged(_ id: UUID) {
         photoCache[id] = nil
@@ -1195,6 +1241,7 @@ final class AgentBots: ObservableObject {
         if drops.count > 0 {
             if AgentFileDrops.keepBadCopy(of: botsFile) != nil { saveBots() } else { lockedFiles.insert(botsFile); botsLockedNotice = true }
         }
+        botsLoadedWhole = drops.count == 0
         for b in saved {
             // Pre-install review 1: each message and each fact on its own (a bad card drops only itself).
             if let r = loadList(chatFile(b.id), AgentMessage.self) {
