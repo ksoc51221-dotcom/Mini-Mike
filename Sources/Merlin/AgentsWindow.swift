@@ -89,12 +89,22 @@ struct AgentLook: Equatable {
 /// The agent's mark: its picture. `live` (the roster row, the chat header, the group header): the picture shows the
 /// agent's state (`AgentLiveAvatar`); it replaces the thinking orb that stood here while an agent worked. The chat
 /// bubbles keep the still picture. Hover: the current step, or the role line when the agent has no job.
+/// A tooltip, or none at all (nil).
+struct AgentMarkHelp: ViewModifier {
+    let text: String?
+    func body(content: Content) -> some View {
+        if let text { content.help(text) } else { content }
+    }
+}
+
 struct AgentMark: View {
     let bot: AgentBot
     let job: AgentJobView?
     var size: CGFloat = 30
     /// The agent's last ended job (`pool.history`): a job that just ended well plays the done hop.
     var ended: AgentJobView? = nil
+    /// The picture's own tooltip (the step or role). Off inside a button that gives one tooltip for both.
+    var hover = true
     var live = false
 
     var body: some View {
@@ -108,7 +118,7 @@ struct AgentMark: View {
         }
         .frame(width: size, height: size)
         .contentShape(Rectangle())
-        .help(AgentAvatarState.hoverText(job: job, role: bot.role))
+        .modifier(AgentMarkHelp(text: hover ? AgentAvatarState.hoverText(job: job, role: bot.role) : nil))
         .accessibilityHidden(true)
     }
 }
@@ -306,11 +316,12 @@ struct AgentsView: View {
         let members = g.members.compactMap { id in store.bots.first { $0.id == id } }
         let busy = store.groups.running[g.id]?.count ?? 0
         let subtitle = busy > 0 ? "\(busy) working" : members.map(\.name).joined(separator: ", ")
+        let groupJobs = AgentGroupMarks.jobs(members, running: store.groups.running[g.id] ?? [:], pool: pool.jobs)
         return Button {
             withAnimation(AgentMotion.arriveOrFade) { selectedGroup = g.id }
         } label: {
             HStack(spacing: 9) {
-                AgentGroupMarks(bots: members, size: 28)
+                AgentGroupMarks(bots: members, size: 28, jobs: groupJobs, ended: AgentGroupMarks.ended(members, history: pool.history))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(g.name).font(Font.geist(13, .medium)).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Text(subtitle).font(Font.geist(11)).foregroundStyle(busy > 0 ? Ink.accent : Ink.onVariant).lineLimit(1)
@@ -496,7 +507,7 @@ struct AgentChatView: View {
         HStack(spacing: 10) {
             Button(action: onEdit) {
                 HStack(spacing: 10) {
-                    AgentMark(bot: bot, job: job, size: 28, ended: pool.history.first { $0.botID == bot.id }, live: true)
+                    AgentMark(bot: bot, job: job, size: 28, ended: pool.history.first { $0.botID == bot.id }, hover: false, live: true)
                     Text(bot.name).font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Image(systemName: "pencil").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onVariant.opacity(0.7))
                 }
@@ -504,7 +515,7 @@ struct AgentChatView: View {
             }
             .buttonStyle(PressStyle())
             .layoutPriority(1)
-            .help(AgentsView.editLabel(bot.name))
+            .help(AgentAvatarState.editHelp(name: bot.name, job: job))
             .accessibilityLabel(AgentsView.editLabel(bot.name))
             Text(bot.role.isEmpty ? "Your agent" : bot.role).font(Font.geist(12)).foregroundStyle(Ink.onVariant).lineLimit(1)
             Spacer(minLength: 8)

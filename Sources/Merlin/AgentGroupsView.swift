@@ -18,6 +18,21 @@ struct AgentGroupMarks: View {
     let bots: [AgentBot]
     var size: CGFloat = 28
     var jobs: [UUID: AgentJobView] = [:]
+    /// Each member's last ended job (`pool.history`): a job that just ended well plays the done hop.
+    var ended: [UUID: AgentJobView] = [:]
+
+    /// The members' jobs that run for this group now (`running`: member id → job id), as the group chat shows them.
+    static func jobs(_ bots: [AgentBot], running: [UUID: UUID], pool: [AgentJobView]) -> [UUID: AgentJobView] {
+        var out: [UUID: AgentJobView] = [:]
+        for b in bots { if let jid = running[b.id], let j = pool.first(where: { $0.id == jid }) { out[b.id] = j } }
+        return out
+    }
+    /// Each member's last ended job (newest first in `history`), as the roster row finds it.
+    static func ended(_ bots: [AgentBot], history: [AgentJobView]) -> [UUID: AgentJobView] {
+        var out: [UUID: AgentJobView] = [:]
+        for b in bots { if let j = history.first(where: { $0.botID == b.id }) { out[b.id] = j } }
+        return out
+    }
 
     /// The badge for the members after the first two ("+1", "+4"); nil for two or fewer.
     static func extra(_ count: Int) -> String? { count > 2 ? "+\(count - 2)" : nil }
@@ -66,7 +81,7 @@ struct AgentGroupMarks: View {
                 // A hole is given in the icon's square; the mark's own square starts at (off, off).
                 let holes = (i == 0 ? [front, badgeHole] : [badgeHole]).compactMap { $0 }
                     .map { $0.offsetBy(dx: -off, dy: -off) }
-                AgentMark(bot: b, job: jobs[b.id], size: small, live: true)
+                AgentMark(bot: b, job: jobs[b.id], size: small, ended: ended[b.id], live: true)
                     .mask(Cut(holes: holes))
                     .offset(x: off, y: off)
             }
@@ -227,7 +242,7 @@ struct AgentGroupChatView: View {
         return HStack(spacing: 10) {
             Button(action: onEdit) {
                 HStack(spacing: 10) {
-                    AgentGroupMarks(bots: members, size: 28, jobs: jobs)
+                    AgentGroupMarks(bots: members, size: 28, jobs: jobs, ended: AgentGroupMarks.ended(members, history: pool.history))
                     Text(group?.name ?? "").font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Image(systemName: "pencil").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onVariant.opacity(0.7))
                 }
@@ -251,7 +266,7 @@ struct AgentGroupChatView: View {
 
     private var empty: some View {
         VStack(spacing: 10) {
-            AgentGroupMarks(bots: members, size: 44)
+            AgentGroupMarks(bots: members, size: 44, ended: AgentGroupMarks.ended(members, history: pool.history))
             Text("Ask with @").font(Font.geist(15, .semibold)).foregroundStyle(Ink.onSurface)
             Text("Only the agents you @mention answer. Each answers once for each message.")
                 .font(Font.geist(12)).foregroundStyle(Ink.onVariant).multilineTextAlignment(.center)

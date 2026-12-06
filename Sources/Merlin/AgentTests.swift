@@ -575,6 +575,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S1Checks(check) }
         MainActor.assumeIsolated { agentR16S2Checks(check) }
         MainActor.assumeIsolated { agentR16R1Checks(check) }
+        MainActor.assumeIsolated { agentR16R2aChecks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -7223,7 +7224,7 @@ extension FeatureTests {
         check("r16s2: no job is idle", S.of(nil) == .idle)
         check("r16s2: working is working", S.of(job(.working)) == .working)
         check("r16s2: waiting for a yes is waiting", S.of(job(.waiting)) == .waiting)
-        check("r16s2: queued (no free place yet) is idle", S.of(job(.queued)) == .idle)
+        check("r16s2: queued (no free place yet) shows as working, never idle", S.of(job(.queued)) == .working)
         check("r16s2: done is done", S.of(job(.done)) == .done)
         check("r16s2: stopped and failed are idle (no hop)", S.of(job(.stopped)) == .idle && S.of(job(.failed)) == .idle)
         var ended = job(.done)
@@ -7346,5 +7347,134 @@ extension FeatureTests {
               liveCount == 3 && !(win + grp).contains("AgentMark(bot: bot, job: nil, size: 24, live: true"))
         check("r16s2: the mark no longer swaps the picture for the orb",
               !win.contains("ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78"))
+    }
+}
+
+// MARK: Round 16, repair 2a: live Reduce Motion, an endless blink loop, queued looks busy, one header tooltip, group marks
+
+extension FeatureTests {
+    @MainActor static func agentR16R2aChecks(_ check: (String, Bool) -> Void) {
+        typealias S = AgentAvatarState
+        typealias A = AgentLiveAvatar
+        let fx = AgentPool.fixtures
+        func job(_ st: AgentJobView.State) -> AgentJobView { fx.first { $0.state == st }! }
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        func src(_ f: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
+
+        // 1. Reduce Motion: the task ids and the clock follow the live value.
+        let on = A.blinkKey(.idle, on: true, reduceMotion: false, picture: false)
+        let off = A.blinkKey(.idle, on: true, reduceMotion: true, picture: false)
+        check("r16r2a: the blink task id changes when Reduce Motion changes, and the blink stops under it",
+              on != off && on.blinks && !off.blinks)
+        check("r16r2a: a picture never blinks; a hidden picture never blinks",
+              !A.blinkKey(.idle, on: true, reduceMotion: false, picture: true).blinks && !A.blinkKey(.idle, on: false, reduceMotion: false, picture: false).blinks)
+        check("r16r2a: working and waiting run the clock only without Reduce Motion",
+              A.animates(.working, reduceMotion: false, picture: false) && A.animates(.waiting, reduceMotion: false, picture: false)
+              && !A.animates(.working, reduceMotion: true, picture: false) && !A.animates(.waiting, reduceMotion: true, picture: false)
+              && !A.animates(.idle, reduceMotion: false, picture: false) && !A.animates(.waiting, reduceMotion: false, picture: true))
+        check("r16r2a: one still rule (Reduce Motion or a picture)",
+              A.isStill(reduceMotion: true, picture: false) && A.isStill(reduceMotion: false, picture: true) && !A.isStill(reduceMotion: false, picture: false))
+        let av = src("AgentAvatar.swift")
+        check("r16r2a: the picture reads Reduce Motion from the environment, not once from NSWorkspace",
+              av.contains("@Environment(\\.accessibilityReduceMotion)") && !av.contains("let still = AgentMotion.still")
+              && !av.contains("if !AgentMotion.still { hops"))
+
+        // A live change in one host (same view identity): the clock stops when Reduce Motion turns on. (Working: its face
+        // moves, so the canvas counter sees each frame; the waiting ring and working glance share the one clock.)
+        final class Box: ObservableObject { @Published var reduce = false }
+        struct Host: View {
+            @ObservedObject var box: Box
+            var body: some View {
+                AgentLiveAvatar(look: AgentAvatarLook.derived(from: UUID(uuidString: "00000000-0000-0000-0000-000000000016")!),
+                                state: .working, size: 28, seed: 3)
+                    .environment(\._accessibilityReduceMotion, box.reduce) // only the environment changes
+            }
+        }
+        // Set before the host exists: its first body reads them.
+        let wasStill = Motion.still, wasShown = A.assumeShown
+        Motion.still = false
+        A.assumeShown = true
+        let box = Box()
+        let host = NSHostingView(rootView: HStack(spacing: 4) { Host(box: box) }.frame(width: 400, height: 40))
+        host.frame = NSRect(x: 0, y: 0, width: 400, height: 40)
+        let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: 400, height: 40), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = host
+        window.orderBack(nil)
+        func draws(_ seconds: Double) -> Int {
+            A.draws = 0; A.counting = true
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            A.counting = false
+            return A.draws
+        }
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let before = draws(2)
+        box.reduce = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3)) // the change and its one still draw
+        let after = draws(2)
+        window.orderOut(nil); window.contentView = nil
+        A.assumeShown = wasShown
+        Motion.still = wasStill
+        print("r16r2a reduce motion live: working draws \(before) before, \(after) after turning it on")
+        check("r16r2a: turning Reduce Motion on (the environment value only) stops the motion clock at once",
+              before >= 3 && after <= 1)
+
+        // 2. The blink loop has no fixed count: it runs past 2,000 blinks and ends only when cancelled.
+        @MainActor final class Count { var blinks = 0, finished = false }
+        let count = Count()
+        let t = Task { @MainActor in
+            await A.runBlinks(seed: 7, sleep: { _ in await Task.yield() }) {
+                count.blinks += 1
+                if count.blinks == 2_500 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            count.finished = true
+        }
+        let end = Date().addingTimeInterval(5)
+        while !count.finished && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        t.cancel()
+        check("r16r2a: the blink loop runs until cancelled (2,500 blinks, then stops)", count.finished && count.blinks == 2_500)
+        check("r16r2a: no fixed blink count in the picture", !av.contains("count: 1000") && av.contains("while !Task.isCancelled"))
+        var x: UInt64 = 5
+        let stepped = (0..<5).map { _ in A.nextGap(&x) }
+        check("r16r2a: the loop's gaps are the same 6 to 12 s gaps", stepped == A.blinkGaps(seed: 5, count: 5))
+
+        // 5. Queued looks busy; failed and stopped stay idle.
+        check("r16r2a: a queued agent shows as working, not idle", S.of(job(.queued)) == .working
+              && S.current(running: job(.queued), ended: nil) == .working)
+        check("r16r2a: failed and stopped stay idle", S.of(job(.failed)) == .idle && S.of(job(.stopped)) == .idle)
+
+        // 4. The chat header: one tooltip on the Edit button, the step with a job; none on the picture inside.
+        check("r16r2a: the header tooltip without a job is Edit <name>", S.editHelp(name: "Physics tutor", job: nil) == "Edit Physics tutor")
+        check("r16r2a: the header tooltip with a job adds the step",
+              S.editHelp(name: "Physics tutor", job: job(.working)) == "Edit Physics tutor · Reading: econlib.org")
+        check("r16r2a: the header tooltip says it waits for a yes",
+              S.editHelp(name: "Physics tutor", job: job(.waiting)) == "Edit Physics tutor · Waiting for your yes")
+        var blank = job(.working); blank.step = ""
+        check("r16r2a: a job with no step adds nothing (never the role line)", S.editHelp(name: "Physics tutor", job: blank) == "Edit Physics tutor")
+        let win = src("AgentsWindow.swift")
+        check("r16r2a: the header picture has no tooltip; the button has the one tooltip and keeps its label",
+              win.contains("ended: pool.history.first { $0.botID == bot.id }, hover: false, live: true)")
+              && win.contains(".help(AgentAvatarState.editHelp(name: bot.name, job: job))\n            .accessibilityLabel(AgentsView.editLabel(bot.name))"))
+
+        // 3. Group marks get jobs and the last ended jobs (done hop), at every caller.
+        let a = AgentBot(id: UUID(), name: "A", role: "", model: "sonnet", created: Date())
+        let b = AgentBot(id: UUID(), name: "B", role: "", model: "sonnet", created: Date())
+        var w = job(.working); w.botID = a.id
+        var d1 = job(.done); d1.botID = b.id
+        var d0 = job(.failed); d0.botID = b.id
+        let jobs = AgentGroupMarks.jobs([a, b], running: [a.id: w.id], pool: [w])
+        let ended = AgentGroupMarks.ended([a, b], history: [d1, d0])
+        check("r16r2a: group marks find each member's running job", jobs[a.id]?.id == w.id && jobs[b.id] == nil)
+        check("r16r2a: group marks find each member's newest ended job", ended[b.id]?.id == d1.id && ended[a.id] == nil)
+        let grp = src("AgentGroupsView.swift")
+        let marks = (win + grp).components(separatedBy: "AgentGroupMarks(bots: members").dropFirst()
+        check("r16r2a: every group mark passes the ended jobs (done hop)", marks.count == 3 && marks.allSatisfy { $0.prefix(200).contains("ended: AgentGroupMarks.ended(") })
+        check("r16r2a: the roster group row and the group header pass the running jobs",
+              win.contains("jobs: groupJobs, ended:") && grp.contains("size: 28, jobs: jobs, ended:")
+              && grp.contains("AgentMark(bot: b, job: jobs[b.id], size: small, ended: ended[b.id], live: true)"))
     }
 }

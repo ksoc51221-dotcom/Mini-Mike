@@ -427,22 +427,22 @@ enum AgentAvatarDrawing {
 /// What an agent's picture shows. Only the roster row, the chat header and the group header animate it
 /// (`AgentMark(live: true)`); the chat bubbles keep the still picture.
 enum AgentAvatarState: String, CaseIterable, Equatable {
-    /// No job, or a job that is queued (waiting for a free place), stopped or failed: still, with a rare blink.
+    /// No job, or a job that stopped or failed: still, with a rare blink.
     case idle
-    /// The job runs: the eyes glance around, the body breathes.
+    /// The job runs, or is queued (waiting for a free place, so it never looks idle): the eyes glance around, the body breathes.
     case working
     /// A yes/no dialog of the job is open: the eyes look up at Merlin, a soft orange ring pulses; the body is still.
     case waiting
     /// The job just ended well: one small hop, happy eyes and cheeks, then rest.
     case done
 
-    /// The state of one job (the pool's state; queued, stopped and failed show no motion).
+    /// The state of one job (the pool's state; a queued job shows as working; stopped and failed show no motion).
     static func of(_ job: AgentJobView?) -> AgentAvatarState {
         switch job?.state {
-        case .working?: return .working
+        case .working?, .queued?: return .working
         case .waiting?: return .waiting
         case .done?: return .done
-        case nil, .queued?, .stopped?, .failed?: return .idle
+        case nil, .stopped?, .failed?: return .idle
         }
     }
 
@@ -458,6 +458,15 @@ enum AgentAvatarState: String, CaseIterable, Equatable {
             if age >= 0 && age < settleWindow { return .done }
         }
         return .idle
+    }
+
+    /// The chat header's one tooltip (its Edit button): "Edit Physics tutor", and with a job its step
+    /// ("Edit Physics tutor · Reading: example.com"). The picture inside the button has no tooltip of its own.
+    static func editHelp(name: String, job: AgentJobView?) -> String {
+        let edit = "Edit \(name)"
+        guard let job else { return edit }
+        let step = job.state == .waiting ? "Waiting for your yes" : job.step
+        return step.isEmpty ? edit : "\(edit) · \(step)"
     }
 
     /// The hover text of the picture: the job's current step, or the agent's role line when it has no job.
@@ -542,13 +551,16 @@ enum AgentAvatarMotion {
 /// A picture that shows its agent's state. Working and waiting draw from one clock (a `TimelineView` at 30 frames a
 /// second at most) that exists only in those states and pauses while the window is hidden (`AgentShownProbe`). Idle has
 /// no clock: one sleeping task blinks every 6 to 12 s (the gaps come from the agent's id). Done is one hop (a keyframe
-/// run on a trigger). Reduce Motion and pictures (`AgentMotion.still`) draw one still frame per state.
+/// run on a trigger). Reduce Motion (read live from the environment, so a change stops or restarts the motion at once)
+/// and pictures (`Motion.still`) draw one still frame per state.
 struct AgentLiveAvatar: View {
     let look: AgentAvatarLook
     let state: AgentAvatarState
     var size: CGFloat = 28
     /// From the agent's id: the clock's phase and the blink gaps, so two agents never move in step.
     var seed: UInt64 = 0
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotionSetting
 
     /// Tests: treat the picture as on screen (an off-screen test window never counts as shown).
     nonisolated(unsafe) static var assumeShown = false
@@ -572,13 +584,43 @@ struct AgentLiveAvatar: View {
     /// The gaps between idle blinks: 6 to 12 s, from the seed (SplitMix64).
     static func blinkGaps(seed: UInt64, count: Int) -> [Double] {
         var x = seed
-        return (0..<count).map { _ in
-            x &+= 0x9E37_79B9_7F4A_7C15
-            var z = x
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            z ^= z >> 31
-            return 6 + Double(z % 6001) / 1000
+        return (0..<count).map { _ in nextGap(&x) }
+    }
+
+    /// One blink gap (6 to 12 s); steps the generator.
+    static func nextGap(_ x: inout UInt64) -> Double {
+        x &+= 0x9E37_79B9_7F4A_7C15
+        var z = x
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        z ^= z >> 31
+        return 6 + Double(z % 6001) / 1000
+    }
+
+    /// The one "draw still" rule: Reduce Motion (live) or a picture (`Motion.still`).
+    static func isStill(reduceMotion: Bool, picture: Bool = Motion.still) -> Bool { reduceMotion || picture }
+
+    /// The blink task's id: any change (state, shown, Reduce Motion, picture) restarts or stops the task.
+    struct BlinkKey: Hashable {
+        var idle: Bool, on: Bool, still: Bool
+        var blinks: Bool { idle && on && !still }
+    }
+    static func blinkKey(_ s: AgentAvatarState, on: Bool, reduceMotion: Bool, picture: Bool = Motion.still) -> BlinkKey {
+        BlinkKey(idle: s == .idle, on: on, still: isStill(reduceMotion: reduceMotion, picture: picture))
+    }
+    /// Working and waiting run the clock unless the picture is still.
+    static func animates(_ s: AgentAvatarState, reduceMotion: Bool, picture: Bool = Motion.still) -> Bool {
+        !isStill(reduceMotion: reduceMotion, picture: picture) && (s == .working || s == .waiting)
+    }
+
+    /// The idle blink loop: blinks until the task is cancelled (no fixed count). `sleep` and `blink` are given so the
+    /// loop can be tested without waiting.
+    static func runBlinks(seed: UInt64, sleep: (Double) async -> Void, blink: () async -> Void) async {
+        var x = seed
+        while !Task.isCancelled {
+            await sleep(nextGap(&x))
+            if Task.isCancelled { return }
+            await blink()
         }
     }
 
@@ -586,13 +628,16 @@ struct AgentLiveAvatar: View {
 
     var body: some View {
         let _ = Self.count()
-        let still = AgentMotion.still
+        let reduce = reduceMotionSetting
+        let picture = Motion.still
+        let still = Self.isStill(reduceMotion: reduce, picture: picture)
         let on = shown || Self.assumeShown
         // Done shows only while it settles (a picture shows it at once); afterwards the picture rests.
-        let shownState: AgentAvatarState = state == .done && !(settling || Motion.still) ? .idle : state
+        let shownState: AgentAvatarState = state == .done && !(settling || picture) ? .idle : state
         let phase = Double(seed % 997) / 997 * AgentAvatarMotion.glancePeriod
+        let blinkKey = Self.blinkKey(shownState, on: on, reduceMotion: reduce, picture: picture)
         ZStack {
-            if !still && (shownState == .working || shownState == .waiting) {
+            if Self.animates(shownState, reduceMotion: reduce, picture: picture) {
                 TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !on)) { ctx in
                     face(AgentAvatarMotion.frame(shownState, t: ctx.date.timeIntervalSinceReferenceDate + phase, still: false))
                 }
@@ -616,22 +661,22 @@ struct AgentLiveAvatar: View {
         .onChange(of: state, initial: true) { _, new in
             guard new == .done else { return }
             settling = true
-            if !AgentMotion.still { hops += 1 }
+            if !Self.isStill(reduceMotion: reduceMotionSetting) { hops += 1 }
         }
         .task(id: state == .done && settling) {
             guard state == .done, settling else { return }
             try? await Task.sleep(for: .seconds(1.1))
             if !Task.isCancelled { settling = false }
         }
-        .task(id: shownState == .idle && on && !still) {
-            guard shownState == .idle, on, !still else { return }
-            for gap in Self.blinkGaps(seed: seed &+ UInt64(Date().timeIntervalSince1970), count: 1000) {
+        .task(id: blinkKey) {
+            defer { lid = 0 }
+            guard blinkKey.blinks else { return }
+            await Self.runBlinks(seed: seed &+ UInt64(Date().timeIntervalSince1970)) { gap in
                 try? await Task.sleep(for: .seconds(gap))
-                if Task.isCancelled { return }
+            } blink: {
                 lid = 1
                 try? await Task.sleep(for: .milliseconds(120))
                 lid = 0
-                if Task.isCancelled { return }
             }
         }
     }
