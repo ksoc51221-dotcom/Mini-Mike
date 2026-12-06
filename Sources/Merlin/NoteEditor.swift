@@ -200,8 +200,10 @@ enum NoteMarkdown {
 
     /// The styled parts of `text`, in UTF-16 ranges (what NSTextStorage uses). Code fences are left plain.
     /// `width`: how wide a piece of table text is, in monospace characters (the default counts UTF-16 units; the editor
-    /// measures, so an emoji or a wide letter still lines up).
-    static func spans(_ text: String, width: (String) -> CGFloat = { CGFloat($0.utf16.count) }, fit: CGFloat = .greatestFiniteMagnitude) -> [Span] {
+    /// measures, so an emoji or a wide letter still lines up). Its second value is true for a cell of the header row,
+    /// which is drawn in the bold font.
+    static func spans(_ text: String, width: (String, Bool) -> CGFloat = { s, _ in CGFloat(s.utf16.count) },
+                      fit: CGFloat = .greatestFiniteMagnitude) -> [Span] {
         let ns = text as NSString
         var out: [Span] = []
         var inFence = false
@@ -249,10 +251,9 @@ enum NoteMarkdown {
 
     /// Real tables (a header row, then a `|---|` row, then more rows starting with a pipe): the header, the rule row, every
     /// pipe, and the space each cell needs so the columns line up in a monospace font. Fenced code is left alone.
-    /// `fit`: the most monospace characters a padded row may take. A wider table is not padded (it would wrap on every row,
-    /// the note being about 46 characters wide with its list open): it keeps the header, rule and pipe styling only.
-    static let tableFit: CGFloat = 46
-    static func tableSpans(_ text: String, width measure: (String) -> CGFloat = { CGFloat($0.utf16.count) },
+    /// `fit`: the most monospace characters a padded row may take (see `tableFit`). A table whose widest row is wider is
+    /// not padded (it would wrap on every row): it keeps the header, rule and pipe styling only.
+    static func tableSpans(_ text: String, width measure: (String, Bool) -> CGFloat = { s, _ in CGFloat(s.utf16.count) },
                            fit: CGFloat = .greatestFiniteMagnitude) -> [Span] {
         guard text.contains("|") else { return [] }
         let ns = text as NSString
@@ -274,7 +275,7 @@ enum NoteMarkdown {
             // Cell widths: the widest cell of each column.
             var cells: [[(start: Int, length: Int, width: CGFloat)]] = [] // per row, per cell: offset, length, width
             var widths: [CGFloat] = []
-            for row in rows {
+            for (rowNo, row) in rows.enumerated() {
                 let l = row.text as NSString
                 let p = pipes(l)
                 var rowCells: [(start: Int, length: Int, width: CGFloat)] = []
@@ -282,7 +283,7 @@ enum NoteMarkdown {
                     let last = n + 1 == p.count
                     if last, l.substring(from: k + 1).trimmingCharacters(in: .whitespaces).isEmpty { break } // closing pipe
                     let len = (last ? l.length : p[n + 1]) - (k + 1)
-                    rowCells.append((k + 1, len, measure(l.substring(with: NSRange(location: k + 1, length: len)))))
+                    rowCells.append((k + 1, len, measure(l.substring(with: NSRange(location: k + 1, length: len)), rowNo == 0)))
                 }
                 for (c, cell) in rowCells.enumerated() {
                     if c >= widths.count { widths.append(cell.width) } else { widths[c] = max(widths[c], cell.width) }
@@ -305,6 +306,12 @@ enum NoteMarkdown {
             i = end
         }
         return out
+    }
+
+    /// Round 16, repair 4a: how many table characters fit on one line of a note view whose text is `usable` points wide
+    /// (the text container's width, less its line-fragment padding), when one character is `unit` points wide.
+    static func tableFit(usable: CGFloat, unit: CGFloat) -> CGFloat {
+        unit > 0 ? max(0, usable / unit - 0.01) : 0
     }
 
     /// The "[ ]" or "[x]" box under a click at `offset` (UTF-16), with one character of slack around it.
@@ -394,16 +401,35 @@ final class NoteTextView: NSTextView {
         return [.font: Self.font(Self.bodySize), .foregroundColor: Theme.ink.ns, .paragraphStyle: p]
     }
 
+    /// The width a line of text can use now, in points: the text container's width (it follows the view's width) less the
+    /// padding at both ends of a line.
+    var usableTextWidth: CGFloat {
+        guard let c = textContainer else { return 0 }
+        let w = c.widthTracksTextView ? frame.width - 2 * textContainerInset.width : c.size.width
+        return max(0, w - 2 * c.lineFragmentPadding)
+    }
+    /// The width the last styling used: a table is aligned again when the view's width changes.
+    private var lastTableWidth: CGFloat = -1
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if abs(usableTextWidth - lastTableWidth) > 0.5, !hasMarkedText(), string.contains("|") { restyle() }
+    }
+
     /// Styles the whole note again (notes are short; this is cheap).
     func restyle() {
         guard let storage = textStorage else { return }
         let all = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: all)
-        let mono = Self.font(12.5, mono: true)
+        // Repair 4a: a cell is measured as a whole string in the font it is drawn in (the header row is bold), so a
+        // fallback font (Cyrillic, an emoji) is counted as it will really look; a table is padded when its widest row fits
+        // the real text width of this view.
+        let mono = Self.font(12.5, mono: true), monoBold = Self.font(12.5, .semibold, mono: true)
         let unit = Self.tableCharWidth
-        let measure: (String) -> CGFloat = { ($0 as NSString).size(withAttributes: [.font: mono]).width / unit }
-        for span in NoteMarkdown.spans(storage.string, width: measure, fit: NoteMarkdown.tableFit) where NSMaxRange(span.range) <= storage.length {
+        let measure: (String, Bool) -> CGFloat = { ($0 as NSString).size(withAttributes: [.font: $1 ? monoBold : mono]).width / unit }
+        lastTableWidth = usableTextWidth
+        let fit = NoteMarkdown.tableFit(usable: usableTextWidth, unit: unit)
+        for span in NoteMarkdown.spans(storage.string, width: measure, fit: fit) where NSMaxRange(span.range) <= storage.length {
             switch span.kind {
             case .heading(let level):
                 let size: CGFloat = level == 1 ? 22 : level == 2 ? 18 : 15.5

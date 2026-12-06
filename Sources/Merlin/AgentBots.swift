@@ -301,6 +301,7 @@ final class AgentBots: ObservableObject {
         if botsLockedNotice, newNotice("agents-locked"), let b = defaultBot {
             append(AgentMessage(id: UUID(), role: .agent, text: Self.botsFileLockedLine, date: Date()), to: b.id)
         }
+        _ = noticesBefore // repair 4a: read the last launch's set before this launch's set replaces it in the store
         Self.noticeStore.set(Array(noticesNow).sorted(), forKey: noticeKey)
     }
 
@@ -1064,9 +1065,14 @@ final class AgentBots: ObservableObject {
             // The archive first: a quit between the two saves keeps a message twice, never loses it. Repair B1, A: an
             // archive that did not save (locked, or the write failed) keeps the overflow in the chat (more than 200 for a
             // while); the next save that works moves all of it.
-            let gone = Array(list.prefix(list.count - Self.maxMessages))
-            if toArchive(gone, bot: id) { list.removeFirst(gone.count); forgetArchiveNotice(id) }
-            else { say = archiveNoticed.insert(id).inserted && newNotice("archive-\(id.uuidString)") }
+            // Repair 4a: the "can't be archived" line is not one of the 200 (it neither counts nor is archived).
+            let pool = list.filter { !Self.isArchiveNotice($0) }
+            let gone = Array(pool.prefix(max(0, pool.count - Self.maxMessages)))
+            if toArchive(gone, bot: id) {
+                let goneIDs = Set(gone.map(\.id))
+                list.removeAll { goneIDs.contains($0.id) }
+                if archiveWorks(id) { list.removeAll(where: Self.isArchiveNotice); forgetArchiveNotice(id) }
+            } else { say = archiveNoticed.insert(id).inserted && newNotice("archive-\(id.uuidString)") }
         }
         chats[id] = list
         saveChat(id)
@@ -1077,13 +1083,21 @@ final class AgentBots: ObservableObject {
     /// The agents whose chat grew past the cap since their archive last failed, and whose chat already says so.
     private var archiveNoticed: Set<UUID> = []
     /// The archive works again: the next failure is a new lock state, and says so again.
+    /// The line leaves the chat too (the caller removes it from the list it is about to save).
     private func forgetArchiveNotice(_ id: UUID) {
         let key = "archive-\(id.uuidString)"
         archiveNoticed.remove(id)
-        guard noticesNow.remove(key) != nil || noticesBefore.remove(key) != nil else { return }
+        // Repair 4a: both sets, two statements (an `||` stopped after the first and could leave the key in `noticesBefore`,
+        // so a second lock in the same launch was never said).
+        let wasNow = noticesNow.remove(key) != nil
+        let wasBefore = noticesBefore.remove(key) != nil
+        guard wasNow || wasBefore else { return }
         Self.noticeStore.set(Array(noticesNow).sorted(), forKey: noticeKey)
     }
     static let archiveLockedLine = "Older messages can't be archived right now, so this chat keeps them for now."
+    private static func isArchiveNotice(_ m: AgentMessage) -> Bool { m.role == .agent && m.text == archiveLockedLine }
+    /// The archive file is readable and writable (not locked).
+    private func archiveWorks(_ id: UUID) -> Bool { _ = archive(id); return !lockedFiles.contains(archiveFile(id)) }
 
     /// The memory slice: messages that fell off the chat (held questions and suggestion cards left out), oldest first,
     /// at most `maxArchive`. True: the archive file holds them (or nothing was left to keep), so the chat may drop them.
@@ -1091,7 +1105,7 @@ final class AgentBots: ObservableObject {
     @discardableResult
     private func toArchive(_ gone: [AgentMessage], bot id: UUID) -> Bool {
         // The words, the date, who said it and the private flag; a card's or step's UI copy is not kept.
-        let keep = gone.filter { $0.approval == nil && $0.suggestion == nil }.map { m -> AgentMessage in
+        let keep = gone.filter { $0.approval == nil && $0.suggestion == nil && !Self.isArchiveNotice($0) }.map { m -> AgentMessage in
             var c = m; c.cards = nil; c.steps = nil; return c
         }
         guard !keep.isEmpty else { return true }
@@ -1250,12 +1264,20 @@ final class AgentBots: ObservableObject {
                 var list = r.list
                 var trimmed = false
                 if list.count > Self.maxMessages {
-                    let gone = Array(list.prefix(list.count - Self.maxMessages))
-                    if toArchive(gone, bot: b.id) { list.removeFirst(gone.count); trimmed = true }
+                    // Repair 4a: the notice line is not one of the 200; it leaves the chat when the archive saves again.
+                    let pool = list.filter { !Self.isArchiveNotice($0) }
+                    let gone = Array(pool.prefix(max(0, pool.count - Self.maxMessages)))
+                    if toArchive(gone, bot: b.id) {
+                        let goneIDs = Set(gone.map(\.id))
+                        list.removeAll { goneIDs.contains($0.id) }
+                        if archiveWorks(b.id) { list.removeAll(where: Self.isArchiveNotice); forgetArchiveNotice(b.id) }
+                        trimmed = true
+                    }
                 }
                 chats[b.id] = list
                 // Round 16, slice 4: still past 200 (the archive did not save): the chat says so once.
-                if list.count > Self.maxMessages, archiveNoticed.insert(b.id).inserted, newNotice("archive-\(b.id.uuidString)") {
+                if list.count > Self.maxMessages, archiveNoticed.insert(b.id).inserted, newNotice("archive-\(b.id.uuidString)"),
+                   !list.contains(where: Self.isArchiveNotice) { // repair 4a: never a second line when the chat already has it
                     list.append(AgentMessage(id: UUID(), role: .agent, text: Self.archiveLockedLine, date: Date()))
                     chats[b.id] = list
                     saveChat(b.id)

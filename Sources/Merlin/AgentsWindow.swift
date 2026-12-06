@@ -1787,12 +1787,14 @@ extension AgentsWindow {
     /// The New sheet (bot nil) or the Edit sheet, drawn alone at its own size, with a list open or closed (the
     /// `openList` start state exists only for these pictures).
     /// Round 16, slice 4: a note's editor (heading, a table, a list) drawn off screen at the note window's width.
-    @MainActor private static func drawNote(dark: Bool, wide: Bool = false, to out: URL) {
+    /// Repair 4a: `text` and `width` are for the small-table and wider-note pictures.
+    static let smallTableSample = "| Name | Qty | Note |\n|---|---|---|\n| apple | 3 | red |\n| ёлка | дом | кот |\n| 🍎 | 12 | sweet |\n| plum | 7 | ripe |"
+    @MainActor private static func drawNote(dark: Bool, wide: Bool = false, text: String? = nil, width: CGFloat = 570, height: CGFloat = 330, to out: URL) {
         let (scroll, tv) = NoteTextView.make()
-        tv.load(wide ? MarkdownTable.economicsSample : "# Forces\nNewton's laws in one table:\n\n| Law | Says | Example |\n|---|---|---|\n| First | No force, no change | A puck on ice |\n"
-                + "| Second | F = ma | Pushing a trolley |\n| Third | Equal and opposite | A rocket |\n| Четвёртый | Слова | Кот 😀 |\n\n- [ ] Do questions 1 to 6\n- [x] Read chapter 4")
+        tv.load(text ?? (wide ? MarkdownTable.economicsSample : "# Forces\nNewton's laws in one table:\n\n| Law | Says | Example |\n|---|---|---|\n| First | No force, no change | A puck on ice |\n"
+                + "| Second | F = ma | Pushing a trolley |\n| Third | Equal and opposite | A rocket |\n| Четвёртый | Слова | Кот 😀 |\n\n- [ ] Do questions 1 to 6\n- [x] Read chapter 4"))
         tv.setSelectedRange(NSRange(location: 0, length: 0))
-        let size = NSSize(width: 570, height: 330)
+        let size = NSSize(width: width, height: height)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         scroll.drawsBackground = true
@@ -2216,6 +2218,10 @@ extension AgentsWindow {
             // Round 16, slice 4: a note with a table, drawn off screen.
             for dark in [false, true] { MainActor.assumeIsolated { drawNote(dark: dark, to: URL(fileURLWithPath: base + "-note-table\(dark ? "-dark" : "").png")) } }
             MainActor.assumeIsolated { drawNote(dark: false, wide: true, to: URL(fileURLWithPath: base + "-note-table-wide.png")) }
+            // Repair 4a: a small table that fits (light, dark), the wide sample at the default width, and in a wider note.
+            for dark in [false, true] { MainActor.assumeIsolated { drawNote(dark: dark, text: smallTableSample, height: 190, to: URL(fileURLWithPath: base + "-note-small\(dark ? "-dark" : "").png")) } }
+            MainActor.assumeIsolated { drawNote(dark: false, wide: true, to: URL(fileURLWithPath: base + "-note-wide-default.png")) }
+            MainActor.assumeIsolated { drawNote(dark: false, wide: true, width: 1300, height: 230, to: URL(fileURLWithPath: base + "-note-wide-wider.png")) }
             // Round 16, slice 3: the Edit sheet of an agent with its own picture (a generated test pattern, saved in
             // this temporary folder): both picture buttons show; a still always draws the character instead.
             if let pattern = AgentPhotoImage.testPattern(width: 320, height: 200) {

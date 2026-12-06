@@ -141,10 +141,12 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
         get { drafts[draftKey] ?? "" }
         set { objectWillChange.send(); drafts[draftKey] = newValue.isEmpty ? nil : newValue }
     }
-    private var drafts: [UUID: String] = [:]
+    private(set) var drafts: [UUID: String] = [:]
     /// The note whose instruction Merlin is working on (its draft is cleared when the edit lands).
     private var draftID: UUID?
-    private var draftKey: UUID { noteID ?? UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) }
+    /// The key a draft typed with no note open is kept under.
+    static let noNoteKey = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    private var draftKey: UUID { noteID ?? Self.noNoteKey }
     @Published private(set) var ai = NoteAIEdit()
     @Published var message: String?
     /// The name field has the cursor (a rename in progress is not overwritten).
@@ -207,6 +209,9 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
     func leave() {
         save()
         if let id = noteID, library.discardIfEmpty(id) {
+            // Repair 4a: a note thrown away takes its unsent "Tell Merlin" text with it.
+            drafts[id] = nil
+            objectWillChange.send()
             noteID = nil
             refreshList()
         }
@@ -237,6 +242,9 @@ final class NoteSession: NSObject, ObservableObject, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         if noteID == nil { // the open note was deleted elsewhere: what you type starts a new one
+            // Repair 4a: text typed in the box with no note open is not carried to the note this typing starts.
+            drafts[Self.noNoteKey] = nil
+            objectWillChange.send()
             let n = library.createBlankNote()
             noteID = n.id
             base = ""

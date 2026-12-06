@@ -581,6 +581,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S3Checks(check) }
         MainActor.assumeIsolated { agentR16R3aChecks(check) }
         MainActor.assumeIsolated { agentR16S4Checks(check) }
+        MainActor.assumeIsolated { agentR16R4aChecks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6825,13 +6826,18 @@ extension FeatureTests {
         check("repairB1: A: a locked archive keeps every overflow message in the chat (none lost), also after a reload",
               lb.lockedFiles.contains(lb.archiveFile(lk.id)) && lockedText == junk
               && plain(lb.messages(lk.id)) == fillers(0..<205) && plain(lbAgain.messages(lk.id)) == fillers(0..<205))
+        // Repair 4a: the notice is written ONCE per lock state (counted directly: `plain` above would hide a repeat).
+        func noticeLines(_ list: [AgentMessage]) -> Int { list.filter { $0.text == AgentBots.archiveLockedLine }.count }
+        check("repairB1: A: the \"can't be archived\" line is in the locked chat once, also after a reload",
+              noticeLines(lb.messages(lk.id)) == 1 && noticeLines(lbAgain.messages(lk.id)) == 1 && lb.messages(lk.id).count == 206)
         // The archive file is fixed by hand: the next load moves the whole overflow into it, and the chat is back at 200.
         try? Data("[]".utf8).write(to: lb.archiveFile(lk.id))
         let lbFixed = AgentBots(pool: makePool(), folder: lockDir)
         let lbFixedAgain = AgentBots(pool: makePool(), folder: lockDir)
         check("repairB1: A: once the archive loads again, the kept overflow moves into it and the chat is back at 200",
-              plain(lbFixed.messages(lk.id)) == fillers(6..<205) && diskArchive(lbFixed.archiveFile(lk.id)) == fillers(0..<6)
-              && plain(lbFixedAgain.messages(lk.id)) == fillers(6..<205) && texts(lbFixedAgain.archive(lk.id)) == fillers(0..<6))
+              texts(lbFixed.messages(lk.id)) == fillers(5..<205) && diskArchive(lbFixed.archiveFile(lk.id)) == fillers(0..<5)
+              && texts(lbFixedAgain.messages(lk.id)) == fillers(5..<205) && texts(lbFixedAgain.archive(lk.id)) == fillers(0..<5)
+              && noticeLines(lbFixed.messages(lk.id)) == 0) // repair 4a: the line leaves the chat once the archive saves
 
         // MARK: A: a failed archive write (not locked) keeps the overflow in the chat until a later save works
         let wDir = folder("unwritable")
@@ -6844,13 +6850,15 @@ extension FeatureTests {
         var isDir: ObjCBool = false
         let stillDir = fm.fileExists(atPath: wFile.path, isDirectory: &isDir) && isDir.boolValue
         check("repairB1: A: an archive write that fails keeps the overflow message in the chat",
-              stillDir && !wb.lockedFiles.contains(wFile) && plain(wb.messages(w.id)) == fillers(0..<201))
+              stillDir && !wb.lockedFiles.contains(wFile) && plain(wb.messages(w.id)) == fillers(0..<201)
+              && noticeLines(wb.messages(w.id)) == 1)
         try? fm.removeItem(at: wFile)
         fill(wb, w.id, 1, from: 201)
         let wRead = AgentBots(pool: makePool(), folder: wDir)
         check("repairB1: A: the next save that works moves the whole overflow into the archive",
-              plain(wb.messages(w.id)) == fillers(3..<202) && texts(wb.archive(w.id)) == fillers(0..<3)
-              && diskArchive(wFile) == fillers(0..<3) && plain(wRead.messages(w.id)) == fillers(3..<202))
+              texts(wb.messages(w.id)) == fillers(2..<202) && texts(wb.archive(w.id)) == fillers(0..<2)
+              && diskArchive(wFile) == fillers(0..<2) && texts(wRead.messages(w.id)) == fillers(2..<202)
+              && noticeLines(wb.messages(w.id)) == 0)
 
         // MARK: B: a chat file over 200 at load sends the dropped part to the archive (cards dropped as before)
         let bDir = folder("load")
@@ -7958,12 +7966,14 @@ extension FeatureTests {
         let rns = ru as NSString
         check("r16s4 a: Russian and emoji cells keep valid UTF-16 ranges",
               NoteMarkdown.tableSpans(ru).allSatisfy { NSMaxRange($0.range) <= rns.length } && !pads(NoteMarkdown.tableSpans(ru)).isEmpty)
-        let wideSpans = NoteMarkdown.spans(MarkdownTable.economicsSample, fit: NoteMarkdown.tableFit)
+        let narrowFit = NoteMarkdown.tableFit(usable: 380, unit: NoteTextView.tableCharWidth)
+        let wideSpans = NoteMarkdown.spans(MarkdownTable.economicsSample, fit: narrowFit)
         check("r16s4 a: a table too wide for the note is not padded (it would wrap on every row) but keeps its header and pipes",
               pads(wideSpans).isEmpty && wideSpans.contains { $0.kind == .tableHeader } && wideSpans.contains { $0.kind == .tablePipe }
-              && !pads(NoteMarkdown.spans(MarkdownTable.economicsSample)).isEmpty && !pads(NoteMarkdown.spans(table, fit: NoteMarkdown.tableFit)).isEmpty)
+              && !pads(NoteMarkdown.spans(MarkdownTable.economicsSample)).isEmpty && !pads(NoteMarkdown.spans(table, fit: narrowFit)).isEmpty)
         let (nScroll, nView) = NoteTextView.make()
         _ = nScroll
+        nView.setFrameSize(NSSize(width: 570, height: 300)) // a view with no window has no width until it is given one
         nView.load(table)
         let storage = nView.textStorage
         let kerned = (0..<(storage?.length ?? 0)).filter { (storage?.attribute(.kern, at: $0, effectiveRange: nil) as? CGFloat ?? 0) > 0 }
@@ -8137,5 +8147,214 @@ extension FeatureTests {
         let ok = ob.create(name: "Fine", role: "", model: "haiku")!
         fill(ob, ok.id, 230)
         check("r16s4 h: with a working archive there is no notice and the chat stays at 200", notices(ob, ok.id) == 0 && ob.messages(ok.id).count == 200)
+    }
+
+    // MARK: Round 16, repair 4a: a table's columns line up (measured), the fit follows the view's width, the archive notice
+    // leaves with the lock, a note's draft goes with the note
+    @MainActor static func agentR16R4aChecks(_ check: (String, Bool) -> Void) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-r16r4a-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+
+        // A) Where the pipes really are: the x of each `|` after layout (one value per pipe, one list per row). A row that
+        // wrapped gives an empty list.
+        func pipeRows(_ tv: NoteTextView) -> [[CGFloat]] {
+            guard let lm = tv.layoutManager, let tc = tv.textContainer else { return [] }
+            lm.ensureLayout(for: tc)
+            var out: [[CGFloat]] = []
+            let ns = tv.string as NSString
+            ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byLines) { line, r, _, _ in
+                guard let line, line.hasPrefix("|") else { return }
+                var xs: [CGFloat] = []
+                var tops = Set<CGFloat>()
+                for k in 0..<r.length where (line as NSString).character(at: k) == 0x7C {
+                    let g = lm.glyphIndexForCharacter(at: r.location + k)
+                    let frag = lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil)
+                    xs.append(frag.minX + lm.location(forGlyphAt: g).x)
+                    tops.insert(frag.minY)
+                }
+                out.append(tops.count == 1 ? xs : [])
+            }
+            return out
+        }
+        func lined(_ rows: [[CGFloat]]) -> Bool {
+            !rows.isEmpty && rows.allSatisfy { $0.count == rows[0].count && !$0.isEmpty && zip($0, rows[0]).allSatisfy { abs($0 - $1) < 0.2 } }
+        }
+        func kernedCount(_ tv: NoteTextView) -> Int {
+            guard let st = tv.textStorage else { return 0 }
+            return (0..<st.length).filter { (st.attribute(.kern, at: $0, effectiveRange: nil) as? CGFloat ?? 0) > 0 }.count
+        }
+        func view(_ text: String, width: CGFloat) -> (NSScrollView, NoteTextView) {
+            let (scroll, tv) = NoteTextView.make()
+            tv.setFrameSize(NSSize(width: width, height: 300))
+            tv.load(text)
+            return (scroll, tv)
+        }
+        let small = AgentsWindow.smallTableSample
+        let (sScroll, sv) = view(small, width: 570)
+        _ = sScroll
+        let smallRows = pipeRows(sv)
+        check("r16r4a A1: a small table (Cyrillic row, an emoji cell, a bold header) has its pipes at the same x in every row",
+              smallRows.count == 6 && smallRows.allSatisfy { $0.count == 4 } && lined(smallRows) && kernedCount(sv) > 0)
+        let ruHead = "| Имя | 🍎 | Цена |\n|---|---|---|\n| ёлка | дом | 12 |\n| кот | 🍐🍐 | 7 |\n|  | x | ёж |"
+        let (rScroll, rv) = view(ruHead, width: 570)
+        _ = rScroll
+        check("r16r4a A1: a Cyrillic header (bold), an emoji pair and an empty cell line up too", lined(pipeRows(rv)) && pipeRows(rv).count == 5)
+        let plainTable = "| Term | Meaning |\n|---|---|\n| MC | cost |"
+        let (pScroll, pv) = view(plainTable, width: 570)
+        _ = pScroll
+        check("r16r4a A1: a plain Latin table lines up", lined(pipeRows(pv)))
+
+        // The fit is the real width of the view: the same note aligns in a wide view, and not in a narrow one.
+        let eco = MarkdownTable.economicsSample
+        let (e1, narrow) = view(eco, width: 570)
+        _ = e1
+        check("r16r4a A2: the wide sample at the default note width is not padded (it wraps as before)",
+              kernedCount(narrow) == 0 && !lined(pipeRows(narrow)))
+        let (e2, wider) = view(eco, width: 1300)
+        _ = e2
+        check("r16r4a A2: the same sample in a wider note view is padded and its pipes line up on one line each",
+              kernedCount(wider) > 0 && lined(pipeRows(wider)) && pipeRows(wider).count == 7)
+        // A view that is made wider or narrower aligns again by itself (the frame change), with no new text.
+        let (e3, live) = view(eco, width: 570)
+        _ = e3
+        let k0 = kernedCount(live)
+        live.setFrameSize(NSSize(width: 1300, height: 300))
+        let k1 = kernedCount(live), l1 = lined(pipeRows(live))
+        live.setFrameSize(NSSize(width: 570, height: 300))
+        check("r16r4a A2: when the view gets wider the table aligns, and when it gets narrow again it stops",
+              k0 == 0 && k1 > 0 && l1 && kernedCount(live) == 0 && live.string == eco)
+        // The edge: the narrowest view that pads the small table has the padded widest row inside the text width, within
+        // about two points (the fit is the measured width, not a character count).
+        var firstPadded: CGFloat?
+        for w in stride(from: CGFloat(120), through: 600, by: 1) {
+            let (sc, t) = view(small, width: w)
+            _ = sc
+            if kernedCount(t) > 0 { firstPadded = w; break }
+        }
+        var edgeOK = false
+        if let w = firstPadded {
+            let (sc, t) = view(small, width: w)
+            _ = sc
+            let rows = pipeRows(t) // lays the text out first
+            // The widest row, from its first pipe to the end of its last one.
+            let row = rows.compactMap { r -> CGFloat? in r.count > 1 ? r[r.count - 1] + NoteTextView.tableCharWidth - r[0] : nil }.max() ?? 0
+            edgeOK = lined(rows) && row <= t.usableTextWidth + 0.5 && row >= t.usableTextWidth - 3
+        }
+        check("r16r4a A2: the narrowest width that aligns the small table holds its widest row (within a few points)", edgeOK)
+        let src = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("NoteEditor.swift"), encoding: .utf8)) ?? ""
+        check("r16r4a A2: the fixed 46-character limit is gone, and the view re-styles on a width change",
+              !src.contains("tableFit: CGFloat = 46") && src.contains("override func setFrameSize") && src.contains("usableTextWidth"))
+
+        // B) The archive notice.
+        let suite = "merlin.r16r4a.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func makePool() -> AgentPool {
+            AgentPool(profile: .worker, makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        }
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func fill(_ b: AgentBots, _ id: UUID, _ n: Int, from: Int = 0) {
+            for i in from..<(from + n) {
+                b.debugAppendMessage(AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60)), to: id)
+            }
+        }
+        func notices(_ b: AgentBots, _ id: UUID) -> Int { b.messages(id).filter { $0.text == AgentBots.archiveLockedLine }.count }
+        // A lock that heals and comes back inside one launch: the archive file is a folder (the write fails, the file is not
+        // "locked"); taking the folder away lets the next save work.
+        func lockCycle(_ name: String, shownLastLaunch: Bool) -> [Int] {
+            let dir = folder(name)
+            let b0 = AgentBots(pool: makePool(), folder: dir)
+            let bot = b0.create(name: "Cycle", role: "", model: "haiku")!
+            let key = "merlin.agents.notices." + dir.path
+            AgentBots.noticeStore.removeObject(forKey: key)
+            if shownLastLaunch { AgentBots.noticeStore.set(["archive-\(bot.id.uuidString)"], forKey: key) }
+            defer { AgentBots.noticeStore.removeObject(forKey: key) }
+            let b = AgentBots(pool: makePool(), folder: dir)
+            _ = b.archive(bot.id)
+            let file = b.archiveFile(bot.id)
+            func block() { try? fm.removeItem(at: file); try? fm.createDirectory(at: file.appendingPathComponent("block"), withIntermediateDirectories: true) }
+            var counts: [Int] = []
+            block()
+            fill(b, bot.id, 201)
+            counts.append(notices(b, bot.id))                  // 1: locked (0 when the last launch already said it)
+            try? fm.removeItem(at: file)
+            fill(b, bot.id, 1, from: 201)
+            counts.append(notices(b, bot.id))                  // 2: the archive saved again: the line is gone
+            counts.append(b.messages(bot.id).count)            // 3: the chat is back at 200
+            block()
+            fill(b, bot.id, 1, from: 202)
+            counts.append(notices(b, bot.id))                  // 4: locked again: a second notice
+            try? fm.removeItem(at: file)
+            fill(b, bot.id, 1, from: 203)
+            counts.append(notices(b, bot.id))                  // 5: healed again
+            block()
+            fill(b, bot.id, 1, from: 204)
+            counts.append(notices(b, bot.id))                  // 6: locked a third time
+            return counts
+        }
+        check("r16r4a B1: lock, then notice; unlock, then it is forgotten and the line leaves the chat; lock again, then a second notice",
+              lockCycle("cycle-new", shownLastLaunch: false) == [1, 0, 200, 1, 0, 1])
+        let shownCounts = lockCycle("cycle-shown", shownLastLaunch: true)
+        check("r16r4a B1: the same when the last launch had already said it (the key was in the old set too)",
+              shownCounts == [0, 0, 200, 1, 0, 1])
+        check("r16r4a B1: forgetArchiveNotice removes the key from both sets in two statements",
+              (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentBots.swift"), encoding: .utf8))?
+                .contains("let wasNow = noticesNow.remove(key) != nil\n        let wasBefore = noticesBefore.remove(key) != nil") == true)
+        // At load: a chat file past 200 that has the line, and an archive that works again, comes back with 200 messages and no line.
+        let ldDir = folder("load-heal")
+        let ld0 = AgentBots(pool: makePool(), folder: ldDir)
+        let ldBot = ld0.create(name: "Loader", role: "", model: "haiku")!
+        var big = (0..<205).map { i in AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60)) }
+        big.append(AgentMessage(id: UUID(), role: .agent, text: AgentBots.archiveLockedLine, date: base.addingTimeInterval(99_999)))
+        try? JSONEncoder().encode(big).write(to: ld0.chatFile(ldBot.id))
+        let ld = AgentBots(pool: makePool(), folder: ldDir)
+        let ldText = ld.messages(ldBot.id).map(\.text)
+        check("r16r4a B2: at load, with a working archive, the line is removed and the chat is 200 real messages (5 archived)",
+              notices(ld, ldBot.id) == 0 && ldText == (5..<205).map { "filler \($0)" } && ld.archive(ldBot.id).count == 5
+              && notices(AgentBots(pool: makePool(), folder: ldDir), ldBot.id) == 0)
+        let lkDir = folder("load-locked")
+        let lk0 = AgentBots(pool: makePool(), folder: lkDir)
+        let lkBot = lk0.create(name: "Stuck", role: "", model: "haiku")!
+        try? JSONEncoder().encode(big).write(to: lk0.chatFile(lkBot.id))
+        try? Data("{not json".utf8).write(to: lk0.archiveFile(lkBot.id))
+        let lkb = AgentBots(pool: makePool(), folder: lkDir)
+        check("r16r4a B2: at load, with the archive still locked, the line stays (once) and nothing is lost",
+              notices(lkb, lkBot.id) == 1 && lkb.messages(lkBot.id).count == 206)
+
+        // C) A note's "Tell Merlin" draft goes with the note.
+        let lib = Library(directory: { () -> URL in
+            let dd = folder("notes")
+            try? fm.createDirectory(at: dd.appendingPathComponent("notes", isDirectory: true), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dd.appendingPathComponent("bin", isDirectory: true), withIntermediateDirectories: true)
+            return dd
+        }())
+        let c = NoteWindowController(library: lib, canKey: true)
+        let sess = c.session
+        _ = c.layoutAndFocus()
+        func type(_ t: String) { sess.textView.insertText(t, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+        sess.newNote()
+        let emptyID = sess.noteID
+        sess.instruction = "never sent"
+        let had = emptyID.flatMap { sess.drafts[$0] } == "never sent"
+        sess.leave() // the empty note is thrown away
+        check("r16r4a B3: a note thrown away because it is empty takes its draft with it",
+              had && sess.noteID == nil && emptyID.map { sess.drafts[$0] == nil } == true && sess.drafts.isEmpty)
+        sess.instruction = "typed with no note open"
+        let keptUnder = sess.drafts[NoteSession.noNoteKey] == "typed with no note open"
+        type("A new note")
+        check("r16r4a B3: typing with no note open starts a note and clears the draft kept for \"no note\"",
+              keptUnder && sess.noteID != nil && sess.drafts[NoteSession.noNoteKey] == nil && sess.instruction.isEmpty && sess.drafts.isEmpty)
+        sess.save()
+        let realID = sess.noteID
+        sess.instruction = "kept with the note"
+        sess.leave() // a note with text is not discarded: its draft stays
+        check("r16r4a B3: a note that is kept keeps its draft", realID.flatMap { sess.drafts[$0] } == "kept with the note")
     }
 }
