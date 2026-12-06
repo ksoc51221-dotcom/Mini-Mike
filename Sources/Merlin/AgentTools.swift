@@ -1536,6 +1536,7 @@ final class AgentTools {
             guard !cancelled else { return no("This request was stopped. Nothing was set up.") }
             var s = AgentSchedule(botID: target.id, task: task, when: when, created: access.now())
             s.creator = access.botID
+            access.stamp(&s) // Repair C2-1: a hand-off run's routine keeps Merlin's rules too
             if let why = onMain({ access.store.add(s) }) { return no(why) }
             onMain { onStep?("Set up a routine") }
             return AgentToolResult(text: "Routine \(s.shortID) is set up for \(target.name): \(when.label(access.calendar)). The user sees it, and can cancel it, under the clock button of the agent's chat.", isError: false)

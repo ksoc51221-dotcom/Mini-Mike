@@ -489,6 +489,19 @@ struct AgentScheduleAccess {
     var nameOf: (UUID) -> String? = { _ in nil }
     var now: () -> Date = { Date() }
     var calendar: Calendar = .autoupdatingCurrent
+    /// Repair C2-1: in a Tab + Q hand-off run to an agent that is not Merlin, Merlin's rules (`Handoff.starterRules`) and
+    /// the creating agent's own rules; a routine made in that run keeps both, frozen (`stamp`). Empty: unchanged.
+    var starterRules: [String] = []
+    var starterUnchecked = false
+    var creatorOwnRules: [String] = []
+    var creatorOwnUnchecked = false
+
+    /// Repair C2-1: a NEW routine made in this run carries the starter's rules with the creator's (a typed chat: unchanged).
+    func stamp(_ s: inout AgentSchedule) {
+        guard !starterRules.isEmpty || starterUnchecked else { return }
+        s.creatorRules = AgentRules.merged([starterRules, creatorOwnRules])
+        s.creatorRulesUnchecked = (starterUnchecked || creatorOwnUnchecked) ? true : nil
+    }
     /// The yes/no before a routine is made (tests set a fake).
     var confirm: (AgentQuestion) -> Bool = { AgentDialog.ask($0) }
     /// Checks the source of an event routine while the user is there (a folder can be read; Mail or the calendar can

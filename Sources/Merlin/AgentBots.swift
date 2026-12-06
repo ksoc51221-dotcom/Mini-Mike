@@ -530,7 +530,8 @@ final class AgentBots: ObservableObject {
                 h.starterUnchecked = starter.rulesUnchecked == true
             }
             let r = bots.dispatch(task, to: b.id, origin: .user, handoff: h)
-            return (r.started ? b.name : nil, r.line + " Open the Agents window to follow it.")
+            // Repair C2-2: the suffix only when the job started (a cap or a busy agent's line stays as it is).
+            return r.started ? (b.name, r.line + " Open the Agents window to follow it.") : (nil, r.line)
         }
         guard let pool else { return (nil, "Agents aren't ready.") }
         var o = AgentPool.JobOptions()
@@ -543,9 +544,11 @@ final class AgentBots: ObservableObject {
 
     /// Round 17, slice C: the agent a name means (exact, any case), else the default agent "Merlin". Reads only.
     func resolve(_ name: String?) -> AgentBot? {
-        var n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if n.hasPrefix("@") || n.hasPrefix("＠") { n = String(n.dropFirst()).trimmingCharacters(in: .whitespaces) } // C1-3
-        return (n.isEmpty ? nil : bots.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }) ?? defaultBot
+        let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func named(_ x: String) -> AgentBot? { x.isEmpty ? nil : bots.first { $0.name.caseInsensitiveCompare(x) == .orderedSame } }
+        // Repair C2-4: the exact name first (an agent may be called "＠Sam"), then without one leading "@" or "＠".
+        let bare = n.hasPrefix("@") || n.hasPrefix("＠") ? String(n.dropFirst()).trimmingCharacters(in: .whitespaces) : ""
+        return named(n) ?? named(bare) ?? defaultBot
     }
 
     /// Round 17, slice C: the agents the quick loop may hand a task to, as DATA: one flat line each (name and role, no
@@ -685,6 +688,14 @@ final class AgentBots: ObservableObject {
         // it, and the routine tools, to a user run only.
         opts.remember = { [weak self] fact in self?.remember(fact, bot: id) ?? "Not saved: the agent is gone." }
         opts.schedules = scheduleAccess(for: id)
+        // Repair C2-1: a routine made in a hand-off run keeps Merlin's rules (the run's starter rules), frozen with this agent's.
+        if let handoff, var access = opts.schedules, !handoff.starterRules.isEmpty || handoff.starterUnchecked {
+            access.starterRules = handoff.starterRules
+            access.starterUnchecked = handoff.starterUnchecked
+            access.creatorOwnRules = b.rules ?? []
+            access.creatorOwnUnchecked = b.rulesUnchecked == true
+            opts.schedules = access
+        }
         final class Ref { var ended = false; var slept = false; var job: UUID? }
         let ref = Ref()
         // Round 13, slice 5: suggest_change in an attended run and a time routine (never an event run or an asked

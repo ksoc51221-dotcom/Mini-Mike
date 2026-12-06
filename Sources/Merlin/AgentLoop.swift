@@ -626,8 +626,8 @@ final class AgentLoop {
         let chromeOn = Self.chromeSwitch, actsOn = Self.chromeActsSwitch && tools.mayActInChrome
         Self.runCount += 1
         tools.chromeActs = profile.chrome && profile.worker && profile.merlinTools && chromeOn && actsOn
-        stopReason = nil
         guard !isRunning else { return finish(.failed("Merlin is still working on the last request.")) }
+        stopReason = nil // Repair C2-3: after the guard, so a second request can't erase a running run's Stop
         guard let cli = ClaudeSession.claudePath else { return finish(.failed("Merlin needs Claude Code for this, and it isn't installed. Install it from claude.com/code, then try again.")) }
         isRunning = true
         self.tools = tools

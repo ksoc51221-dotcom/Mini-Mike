@@ -8845,5 +8845,45 @@ extension FeatureTests {
               && toMerlin?.profile?.model == typedMerlin?.profile?.model && toMerlin?.profile?.effort == typedMerlin?.profile?.effort
               && Set(typedStrict?.tools?.rules ?? ["x"]).isSubset(of: Set(toStrict?.tools?.rules ?? [])) && toStrict?.profile != nil)
         check("r17c1 status: no job started, no name", AgentBots.handoffRun("", agent: "Helper", words: "", marks: AgentMarks(), bots: rBots, pool: rPool).started == nil)
+        // Repair C2-2: a line of a job that did not start has no "Open the Agents window" suffix and no name.
+        let refused = AgentBots.handoffRun("", agent: "Helper", words: "", marks: AgentMarks(), bots: rBots, pool: rPool)
+        check("r17c2 not started: no suffix, no name", refused.started == nil && refused.line == "Give the agent a task.")
+        // Repair C2-4: the exact name first, so an agent called "＠Sam" is found as itself.
+        // (Names are unique by their letters, so "＠Sam" and "Sam" can't both exist.)
+        let atSam = rBots.create(name: "＠Sam", role: "x", model: "haiku")
+        check("r17c2 resolve: exact first, then without the @", atSam != nil && rBots.resolve("＠Sam")?.id == atSam?.id
+              && rBots.resolve("@Helper")?.id == helper.id)
+        // Repair C2-1: a hand-off run's routine access carries Merlin's rules; a typed run's does not.
+        check("r17c2 routine access: a hand-off run to another agent carries Merlin's rules; a typed run none",
+              toHelper?.tools?.schedules?.starterRules == ["Never text anyone"] && typedHelper?.tools?.schedules?.starterRules == []
+              && toMerlin?.tools?.schedules?.starterRules == [])
+        var made = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
+        made.creator = strict.id
+        toStrict?.tools?.schedules?.stamp(&made)
+        check("r17c2 routine: a routine made in that run keeps Merlin's rule with its creator's (frozen)",
+              Set(made.creatorRules ?? []) == ["Never text anyone", "Be brief"] && made.creatorRulesUnchecked == nil)
+        var typedMade = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
+        typedMade.creator = strict.id
+        typedStrict?.tools?.schedules?.stamp(&typedMade)
+        check("r17c2 routine: one made in a typed chat is unchanged", typedMade.creatorRules == nil && typedMade.creatorRulesUnchecked == nil)
+        _ = rBots.schedules.add(made)
+        let later = run { _ = rBots.runRoutine(made, data: nil, catchUp: false) }
+        check("r17c2 routine: its later run keeps Merlin's rule", later?.tools?.rules.contains("Never text anyone") == true)
+        _ = rBots.schedules.cancel(made.id)
+        let plain = AgentSchedule(botID: strict.id, task: "x", when: .daily(hour: 19, minute: 0), created: Date())
+        let round = (try? JSONEncoder().encode(plain)).flatMap { try? JSONDecoder().decode(AgentSchedule.self, from: $0) }
+        check("r17c2 routine: an old routine decodes the same", round?.creatorRules == nil && round?.creatorRulesUnchecked == nil && round?.task == "x")
+        // Repair C2-6: the starter's unchecked flag reaches the run and a routine made in it.
+        var h = AgentBots.Handoff(words: "plan", marks: AgentMarks())
+        h.starterUnchecked = true
+        let uncheckedRun = run { _ = rBots.dispatch("plan my week", to: helper.id, origin: .user, handoff: h) }
+        var uMade = AgentSchedule(botID: helper.id, task: "x", when: .daily(hour: 19, minute: 0), created: Date())
+        uncheckedRun?.tools?.schedules?.stamp(&uMade)
+        check("r17c2 starterUnchecked: the run asks before risky steps and its routine keeps the flag",
+              uncheckedRun?.tools?.rulesUnchecked == true && uMade.creatorRulesUnchecked == true)
+        // Repair C2-3: no pure seam (`AgentLoop.run` needs the CLI); the reset now sits below the isRunning guard (source).
+        let loopSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentLoop.swift"), encoding: .utf8)) ?? ""
+        let guardAt = loopSrc.range(of: "guard !isRunning else")?.lowerBound, resetAt = loopSrc.range(of: "stopReason = nil")?.lowerBound
+        check("r17c2 stop: the Stop reset runs only after the isRunning guard", guardAt != nil && resetAt != nil && guardAt! < resetAt!)
     }
 }
