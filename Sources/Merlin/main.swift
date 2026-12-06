@@ -145,10 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watcher.onSelection = { [weak self] selection, point in
             self?.trigger.show(selection, at: point)
         }
-        watcher.onDismissSignal = { [weak self] in
-            self?.trigger.hide()
-            if let self { self.pendingTask = AgentRequest.pending(self.pendingTask, after: .hidden) } // Repair A1 (G)
-        }
+        // Repair A2-1: this fires on ANY key, click or scroll (the Tab of Tab + Q too), so it never clears a pending follow-up.
+        watcher.onDismissSignal = { [weak self] in self?.trigger.hide() }
         trigger.onClick = { [weak self] selection, iconFrame in
             self?.dock.open(selection, iconFrame: iconFrame)
         }
@@ -310,7 +308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .done(let line):
                 // Repair A1 (C): only a bare request's line becomes the one question; every other line is shown exactly.
                 guard let self else { return report(line) }
-                let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext)
+                let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext,
+                                                   toolsOK: tools.okCalls, stopped: self.agent.lastStopped) // Repair A2-2
                 if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp) }
                 report(shown.line)
             case .failed(let line): report(line)

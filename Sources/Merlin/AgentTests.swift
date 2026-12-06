@@ -584,6 +584,11 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S4Checks(check) }
         MainActor.assumeIsolated { agentR16R4aChecks(check) }
         MainActor.assumeIsolated { agentR16R5aChecks(check) }
+        // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
+        let counted = tools(), okBefore = counted.okCalls
+        let okRun = counted.call("timer_start", ["minutes": 5]), badRun = counted.call("timer_start", [:])
+        _ = counted.call("timer_cancel", [:])
+        check("r17a2: a successful tool call counts, a failed one does not", !okRun.isError && badRun.isError && okBefore == 0 && counted.okCalls == 2)
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -8552,6 +8557,42 @@ extension FeatureTests {
             ("remind me to call Mum in 20 minutes", "I can't add the reminder: Merlin has no access to Reminders. Turn it on in System Settings.")]
         let changed = honest.filter { AgentRequest.afterDone($0.1, request: $0.0, context: ctx) != ($0.1, false) }.map(\.1)
         check("r17a1 C: each line stays exact: \(changed)", changed.isEmpty)
+        // Repair A2-2: a bare request's line becomes the question only when no tool call worked and the run was not stopped.
+        let stopLine = "Stopped: you stopped it."
+        check("r17a2: bare + a stop or a limit keeps the line, no pending",
+              AgentRequest.afterDone(stopLine, request: "set a timer", context: ctx, toolsOK: 0, stopped: true) == (stopLine, false)
+              && AgentRequest.afterDone("Stopped: it reached the $1.00 limit.", request: "set a reminder", context: ctx, toolsOK: 0, stopped: true)
+                 == ("Stopped: it reached the $1.00 limit.", false))
+        check("r17a2: bare + a successful tool call keeps the model's line, no pending",
+              AgentRequest.afterDone("Timer set for 5 minutes.", request: "set a timer", context: ctx, toolsOK: 1, stopped: false) == ("Timer set for 5 minutes.", false)
+              && AgentRequest.afterDone("I drafted the email.", request: "send an email", context: ctx, toolsOK: 2, stopped: false) == ("I drafted the email.", false))
+        let noTool = AgentRequest.afterDone("Which timer?", request: "set a timer", context: ctx, toolsOK: 0, stopped: false)
+        check("r17a2: bare + no tool call → the question, pending", noTool.awaitAnswer && noTool.line.hasPrefix("How long"))
+        check("r17a2: \"the\" is not a bare filler", !AgentRequest.isBareRequest("send the email") && !AgentRequest.isBareRequest("send the message")
+              && AgentRequest.isBareRequest("send a message"))
+        // Restored (A2-3): plain questions stay plain answers, and the follow-up fits the tool.
+        let negatives = ["how do I set a reminder on my iPhone?", "what is a reminder app?", "why does a ball fall at 9.8 metres per second squared",
+                         "text me the answer", "remind me what elasticity means"]
+        let leaked = negatives.filter { path($0) == .agent || asks($0) }
+        check("r17 negatives: questions stay plain answers: \(leaked)", leaked.isEmpty)
+        check("r17 spread: the follow-up fits the tool", AgentRequest.followUp("can you set a timer").hasPrefix("How long")
+              && AgentRequest.followUp("can you message Sam").hasPrefix("Who to") && AgentRequest.followUp("find my essay").hasPrefix("Which file")
+              && AgentRequest.followUp("make a note").hasPrefix("What should the note"))
+        check("r17: safety lines stay exact for a request with details, and for a bare request once a tool ran",
+              AgentRequest.afterDone("I can't do that: it is blocked by your rule.", request: "remind me to call Mum in 20 minutes", context: ctx) == ("I can't do that: it is blocked by your rule.", false)
+              && AgentRequest.afterDone("I can't do that: it is blocked by your rule.", request: "set a reminder", context: ctx, toolsOK: 1, stopped: false) == ("I can't do that: it is blocked by your rule.", false)
+              && AgentRequest.afterDone("Sorry, this task would pass the $1.00 cap.", request: "set a reminder", context: ctx, toolsOK: 0, stopped: true).awaitAnswer == false)
+        // Repair A2-1 (highest level without real keys): the code that runs on any key, click or scroll
+        // (`watcher.onDismissSignal`) never touches the pending task; only the press, a typed request, a point start and the
+        // question itself change it. Read from main.swift's source.
+        let mainSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("main.swift"), encoding: .utf8)) ?? ""
+        let afterDismiss = mainSrc.components(separatedBy: "watcher.onDismissSignal = ").dropFirst().first ?? "MISSING"
+        let dismissLine = afterDismiss.prefix(while: { $0 != "\n" })
+        let dismissBody = dismissLine.hasSuffix("}") ? String(dismissLine) : (afterDismiss.components(separatedBy: "\n        }\n").first ?? "")
+        let events = Set(mainSrc.components(separatedBy: "after: .").dropFirst().map { String($0.prefix(while: { $0.isLetter })) })
+        check("r17a2: a key, click or scroll does not clear the pending task", !mainSrc.isEmpty && dismissBody != "MISSING" && !dismissBody.contains("pendingTask"))
+        check("r17a2: only the press, a typed request, a point start and the question change it: \(events.sorted())",
+              events == ["asked", "press", "typedCommand", "pointStart"])
         let bareDone = AgentRequest.afterDone("I'm sorry, I cannot set a reminder for you.", request: reminder, context: ctx)
         check("r17a1 C: a bare request's line becomes the question", bareDone.awaitAnswer && bareDone.line.hasPrefix("What should I remind you"))
         check("r17a1 C: a request with its details keeps the real answer",
@@ -8574,8 +8615,8 @@ extension FeatureTests {
         check("r17a1 E/F: set only when the question was shown on a spoken run",
               AgentRequest.pending(nil, after: .asked(reminder, t0, shown: true)) == p && AgentRequest.pending(nil, after: .asked(reminder, t0, shown: false)) == nil
               && AgentRequest.pending(p, after: .asked(reminder, t0, shown: false)) == nil)
-        check("r17a1 G: a typed command, a hide, a point start and the next press clear it",
-              [AgentRequest.PendingEvent.typedCommand, .hidden, .pointStart, .press].allSatisfy { AgentRequest.pending(p, after: $0) == nil })
+        check("r17a1 G: a typed command, a point start and the next press clear it",
+              [AgentRequest.PendingEvent.typedCommand, .pointStart, .press].allSatisfy { AgentRequest.pending(p, after: $0) == nil })
 
     }
 }

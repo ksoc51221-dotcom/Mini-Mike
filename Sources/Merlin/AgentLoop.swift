@@ -74,7 +74,7 @@ enum AgentRequest {
     /// Repair A1 (A): a do-request with NO object ("set a reminder", "send a message for me"): after `core`, every word is
     /// a verb, a filler, or ONE target noun. Anything with a time, a number, a name or another word is not bare.
     static let bareVerbs: Set<String> = ["set", "create", "make", "add", "start", "send", "write", "new"]
-    static let bareFillers: Set<String> = ["a", "an", "the", "my", "me", "for", "please", "new"]
+    static let bareFillers: Set<String> = ["a", "an", "my", "me", "for", "please", "new"] // A2-3: no "the" ("send the email" names one)
     static let bareTargets: Set<String> = ["reminder", "reminders", "timer", "alarm", "event", "note", "message", "text", "email"]
 
     static func isBareRequest(_ spoken: String) -> Bool {
@@ -108,8 +108,11 @@ enum AgentRequest {
 
     /// Repair A1 (C): the loop's last line. Only a bare request's line becomes the follow-up question (true: the next
     /// press may answer it). Every other line is kept exactly: no check of the model's wording.
-    static func afterDone(_ line: String, request spoken: String, context: ActionContext) -> (line: String, awaitAnswer: Bool) {
-        isBareRequest(spoken) ? (followUp(CommandCenter.cleaned(spoken)), true) : (line, false)
+    /// Repair A2-2: and only when no tool call worked (`toolsOK`: `AgentTools.okCalls`) and the run was not stopped or
+    /// cut by a limit (`stopped`: `AgentLoop.lastStopped`). Flags from the run, never the line's wording.
+    static func afterDone(_ line: String, request spoken: String, context: ActionContext, toolsOK: Int = 0,
+                          stopped: Bool = false) -> (line: String, awaitAnswer: Bool) {
+        isBareRequest(spoken) && toolsOK == 0 && !stopped ? (followUp(CommandCenter.cleaned(spoken)), true) : (line, false)
     }
 
     /// Seconds a follow-up question waits for its answer.
@@ -135,10 +138,10 @@ enum AgentRequest {
     }
 
     /// Repair A1 (E, F, G): the pending follow-up, as a pure step. Set only when the question was really shown on a
-    /// spoken run (`shown`: false for a typed run or a line dropped while talking); cleared by a typed command, a hide, a
-    /// point-to-ask start, and by the next press (which may join it first).
+    /// spoken run (`shown`: false for a typed run or a line dropped while talking); cleared by a typed command, a
+    /// point-to-ask start (A2-1: not by a hide: that fires on any key, the Tab of Tab + Q too), and by the next press (which may join it first).
     struct Pending: Equatable { var text: String; var at: Date }
-    enum PendingEvent { case asked(String, Date, shown: Bool), press, typedCommand, hidden, pointStart }
+    enum PendingEvent { case asked(String, Date, shown: Bool), press, typedCommand, pointStart }
 
     static func pending(_ now: Pending?, after event: PendingEvent) -> Pending? {
         if case let .asked(text, at, shown) = event { return shown ? Pending(text: text, at: at) : nil }
@@ -383,6 +386,8 @@ final class AgentLoop {
     var onProgress: ((String?, Int) -> Void)?
     /// Set by `stop()`: the run ends with this line.
     private var stopReason: String?
+    /// Repair A2-2: the last run ended by a stop or a limit (its line starts "Stopped:"). Set on the main queue.
+    private(set) var lastStopped = false
     /// Round 13 (ask_agent): the run's own spend so far, an estimate from each message's tokens at list prices plus a
     /// quarter (the CLI tells the real cost only at the end); the seconds on its clock (a dialog stops it); and what the
     /// agents it asked spent, which counts against its own cap (`extraSpentUSD`, set by the pool).
@@ -698,6 +703,7 @@ final class AgentLoop {
                     if stop == nil, subtype?.contains("budget") == true, let b = profile.budgetUSD {
                         stop = "it reached the $\(String(format: "%.2f", b)) limit"
                     }
+                    self.lastStopped = stop != nil
                     if let stop { return self.end(.done("Stopped: \(stop).\(result.map { " " + $0 } ?? "")"), finish) }
                     guard let result, !result.isEmpty else { return self.end(.failed("Claude didn't send an answer. Check the internet connection and your Claude usage limit, then try again."), finish) }
                     if result == "QUESTION" { return self.end(.question, finish) }

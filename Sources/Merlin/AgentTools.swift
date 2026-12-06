@@ -133,6 +133,10 @@ final class AgentTools {
     var request = ""
     /// Called with a short status line when a tool starts ("Searching…", "Adding Notion to the dock").
     var onStep: ((String) -> Void)?
+    /// Repair A2-2: how many tool calls worked in this run (a failed or blocked call does not count).
+    private let okLock = NSLock()
+    private var okCount = 0
+    var okCalls: Int { okLock.lock(); defer { okLock.unlock() }; return okCount }
     /// Result cards of this run (at most `maxCards`), made from tool results only, never from the model's words.
     private(set) var cards: [AgentCard] = []
     /// Called with each new card, on the tool's thread (the pool moves it to the main queue).
@@ -631,7 +635,7 @@ final class AgentTools {
             cutNote = c.note
         }
         var r = AgentHold.unattended(origin.isUnattended) { callTool(name, args) }
-        if !r.isError { makeCards(name, args, r.text) }
+        if !r.isError { makeCards(name, args, r.text); okLock.lock(); okCount += 1; okLock.unlock() }
         if let cutNote, !r.isError { r = AgentToolResult(text: cutNote + "\n" + r.text, isError: false) }
         return r
     }
