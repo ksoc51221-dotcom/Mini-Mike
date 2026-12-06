@@ -410,14 +410,32 @@ final class NoteTextView: NSTextView {
     }
     /// The width the last styling used: a table is aligned again when the view's width changes.
     private var lastTableWidth: CGFloat = -1
+    /// Tests: how many times the note was styled in full, and a stand-in for `inLiveResize` (nil: AppKit's own value).
+    private(set) var restyles = 0
+    var liveResizeOverride: Bool?
+    /// Repair 5a: a re-style waits for the next main-loop turn (never inside a layout pass), at most one at a time.
+    private var restylePending = false
+    private var widthRestyleDue: Bool { abs(usableTextWidth - lastTableWidth) > 0.5 && !hasMarkedText() && string.contains("|") }
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if abs(usableTextWidth - lastTableWidth) > 0.5, !hasMarkedText(), string.contains("|") { restyle() }
+        // Repair 5a: during a live resize nothing re-styles (viewDidEndLiveResize does it once); the note's text is untouched.
+        guard widthRestyleDue, !(liveResizeOverride ?? inLiveResize), !restylePending else { return }
+        restylePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.restylePending = false
+            if self.widthRestyleDue, !(self.liveResizeOverride ?? self.inLiveResize) { self.restyle() }
+        }
+    }
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        if widthRestyleDue { restyle() }
     }
 
     /// Styles the whole note again (notes are short; this is cheap).
     func restyle() {
         guard let storage = textStorage else { return }
+        restyles += 1
         let all = NSRange(location: 0, length: storage.length)
         storage.beginEditing()
         storage.setAttributes(baseAttributes, range: all)

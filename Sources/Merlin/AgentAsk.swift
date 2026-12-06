@@ -176,7 +176,7 @@ extension AgentBots {
         guard let b = bot(named: name) else {
             return AgentToolResult(text: "No agent called “\(AgentAsk.clean(name))”. The agents: " + bots.map(\.name).joined(separator: ", ") + ".", isError: true)
         }
-        let list = messages(b.id).filter { $0.approval == nil && $0.suggestion == nil }.suffix(min(max(last, 1), AgentAsk.maxChat))
+        let list = messages(b.id).filter { $0.approval == nil && $0.suggestion == nil && $0.notice != true }.suffix(min(max(last, 1), AgentAsk.maxChat))
         let lines = list.map { m -> String in
             let who = m.role == .user ? (m.fromAgent.map { "Agent \($0) asked" } ?? "User") : b.name
             let t = m.text.replacingOccurrences(of: "\n", with: " ")
@@ -197,7 +197,7 @@ extension AgentBots {
         guard !words.isEmpty else { return (AgentToolResult(text: "search_my_history needs words to look for.", isError: true), false) }
         var seen = Set<UUID>()
         var all: [AgentMessage] = []
-        for m in archive(id) + messages(id) where m.approval == nil && m.suggestion == nil && seen.insert(m.id).inserted { all.append(m) }
+        for m in archive(id) + messages(id) where m.approval == nil && m.suggestion == nil && m.notice != true && seen.insert(m.id).inserted { all.append(m) }
         // Newest first; the later one first on the same date.
         let ordered = all.enumerated().sorted { $0.element.date != $1.element.date ? $0.element.date > $1.element.date : $0.offset > $1.offset }.map(\.element)
         var hits: [(AgentMessage, String)] = []

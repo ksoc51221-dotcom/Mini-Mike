@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,9 +17,21 @@ enum AgentPhotoImage {
     /// Repair 3a: the most pixels a source may have (its header is read before any decode).
     static let maxSourcePixels = 50_000_000
     /// Tests: how many pictures were decoded, whether the last decode ran on the main thread, and how many files were opened.
-    nonisolated(unsafe) static var decodes = 0
-    nonisolated(unsafe) static var decodedOnMain = false
-    nonisolated(unsafe) static var fileReads = 0
+    /// Repair 5a: written on the main thread and in the decode task, so they sit behind one lock.
+    private struct Counters { var decodes = 0, decodedOnMain = false, fileReads = 0 }
+    private static let counters = OSAllocatedUnfairLock(initialState: Counters())
+    static var decodes: Int {
+        get { counters.withLock { $0.decodes } }
+        set { counters.withLock { $0.decodes = newValue } }
+    }
+    static var decodedOnMain: Bool {
+        get { counters.withLock { $0.decodedOnMain } }
+        set { counters.withLock { $0.decodedOnMain = newValue } }
+    }
+    static var fileReads: Int {
+        get { counters.withLock { $0.fileReads } }
+        set { counters.withLock { $0.fileReads = newValue } }
+    }
 
     enum Failure: Error, Equatable {
         case tooBig, tooManyPixels, notAPicture, notSaved
@@ -50,7 +63,7 @@ enum AgentPhotoImage {
 
     /// At most `limit` bytes of a file (nil: it could not be opened or read).
     static func readAtMost(_ limit: Int, from url: URL) -> Data? {
-        fileReads += 1
+        counters.withLock { $0.fileReads += 1 }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         do { return try handle.read(upToCount: limit) ?? Data() } catch { return nil }
@@ -86,8 +99,8 @@ enum AgentPhotoImage {
             kCGImageSourceThumbnailMaxPixelSize: max(1, decodeSide),
             kCGImageSourceShouldCacheImmediately: true,
         ]
-        decodes += 1
-        decodedOnMain = Thread.isMainThread
+        let onMain = Thread.isMainThread
+        counters.withLock { $0.decodes += 1; $0.decodedOnMain = onMain }
         guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return .failure(.notAPicture) }
         let side = min(decoded.width, decoded.height)
         let crop = CGRect(x: (decoded.width - side) / 2, y: (decoded.height - side) / 2, width: side, height: side)

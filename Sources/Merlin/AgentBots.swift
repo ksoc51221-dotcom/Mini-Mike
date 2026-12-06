@@ -166,6 +166,10 @@ struct AgentMessage: Identifiable, Codable, Equatable {
     /// Round 16, slice 4: a task was saved from this answer ("Save as a task"), so the button no longer shows under it.
     /// Optional: older files lack it (false).
     var taskSaved: Bool? = nil
+    /// Repair 5a: an app-written notice line (the archive or picture notice), not conversation: it is found by this flag
+    /// only (never by its text), and it never goes into a prompt, another agent's read or the history search. Optional:
+    /// older files lack it (a line saved before it existed stays a normal message).
+    var notice: Bool? = nil
 }
 
 /// Pre-install review 1: a message is read field by field. A bad card drops only that card; a bad held question or
@@ -207,6 +211,7 @@ extension AgentMessage {
         privateData = opt(Bool.self, .privateData)
         handoff = opt(Bool.self, .handoff)
         taskSaved = opt(Bool.self, .taskSaved)
+        notice = opt(Bool.self, .notice)
     }
 }
 
@@ -807,7 +812,8 @@ final class AgentBots: ObservableObject {
     /// `data`: an event run's DATA block; `unattended`: what started a run nobody typed (a routine, another agent).
     /// The messages of the chat that go into a prompt: the newest ones, held questions left out (not conversation).
     static func promptChat(_ chat: [AgentMessage]) -> [AgentMessage] {
-        Array(chat.filter { $0.approval == nil && $0.suggestion == nil }.suffix(contextMessages))
+        // Repair 5a: and the app's own notice lines (not conversation).
+        Array(chat.filter { $0.approval == nil && $0.suggestion == nil && $0.notice != true }.suffix(contextMessages))
     }
 
     static func prompt(task: String, bot: AgentBot, chat: [AgentMessage], facts: [AgentFact] = [], data: String? = nil,
@@ -1009,16 +1015,17 @@ final class AgentBots: ObservableObject {
     @discardableResult
     func applyPhotoOnCreate(_ edit: AgentPhotoEdit, bot: UUID) -> AgentPhotoImage.Failure? {
         let failure = applyPhoto(edit, bot: bot)
-        if failure != nil { append(AgentMessage(id: UUID(), role: .agent, text: Self.photoNotSavedLine, date: Date()), to: bot) }
+        if failure != nil { append(AgentMessage(id: UUID(), role: .agent, text: Self.photoNotSavedLine, date: Date(), notice: true), to: bot) }
         return failure
     }
 
     /// Repair 3a: at launch, pictures of agents that no longer exist (a removal that failed) go. Only files named exactly
     /// <UUID>.png that are regular files; links (and a linked folder) are never followed; anything else stays. Only when
-    /// agents.json loaded whole, so an agent that may come back from a kept copy keeps its picture.
+    /// agents.json loaded whole, so an agent that may come back from a kept copy keeps its picture. Repair 5a: and only
+    /// while no agents.json.bad-* copy is in the folder (a later clean load lacks the agents that copy still holds).
     func removeOrphanPhotos() {
         let fm = FileManager.default
-        guard !photosFolderIsLink, let names = try? fm.contentsOfDirectory(atPath: photosFolder.path) else { return }
+        guard !photosFolderIsLink, !keptBotsCopyExists, let names = try? fm.contentsOfDirectory(atPath: photosFolder.path) else { return }
         let known = Set(bots.map(\.id))
         for name in names where name.hasSuffix(".png") {
             guard let id = UUID(uuidString: String(name.dropLast(4))), "\(id.uuidString).png" == name, !known.contains(id) else { continue }
@@ -1026,6 +1033,12 @@ final class AgentBots: ObservableObject {
             guard (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType == .typeRegular else { continue }
             try? fm.removeItem(atPath: path)
         }
+    }
+
+    /// Repair 5a: an agents.json.bad-* copy is in the folder (a folder that can't be listed counts as one).
+    private var keptBotsCopyExists: Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return true }
+        return names.contains { $0.hasPrefix(botsFile.lastPathComponent + ".bad-") }
     }
 
     static let photoNotSavedLine = "Merlin couldn't save the picture for this agent. Choose it again in Edit."
@@ -1077,7 +1090,7 @@ final class AgentBots: ObservableObject {
         chats[id] = list
         saveChat(id)
         // Round 16, slice 4: the chat grows past 200 because the archive can't be written: said once (until it works again).
-        if say { append(AgentMessage(id: UUID(), role: .agent, text: Self.archiveLockedLine, date: Date()), to: id) }
+        if say { append(AgentMessage(id: UUID(), role: .agent, text: Self.archiveLockedLine, date: Date(), notice: true), to: id) }
     }
 
     /// The agents whose chat grew past the cap since their archive last failed, and whose chat already says so.
@@ -1095,7 +1108,9 @@ final class AgentBots: ObservableObject {
         Self.noticeStore.set(Array(noticesNow).sorted(), forKey: noticeKey)
     }
     static let archiveLockedLine = "Older messages can't be archived right now, so this chat keeps them for now."
-    private static func isArchiveNotice(_ m: AgentMessage) -> Bool { m.role == .agent && m.text == archiveLockedLine }
+    /// Repair 5a: the flag makes it the app's line (a model reply with the same words has none); the text tells the archive
+    /// notice from the picture notice. A line saved before the flag existed stays a normal message.
+    private static func isArchiveNotice(_ m: AgentMessage) -> Bool { m.notice == true && m.text == archiveLockedLine }
     /// The archive file is readable and writable (not locked).
     private func archiveWorks(_ id: UUID) -> Bool { _ = archive(id); return !lockedFiles.contains(archiveFile(id)) }
 
@@ -1278,7 +1293,7 @@ final class AgentBots: ObservableObject {
                 // Round 16, slice 4: still past 200 (the archive did not save): the chat says so once.
                 if list.count > Self.maxMessages, archiveNoticed.insert(b.id).inserted, newNotice("archive-\(b.id.uuidString)"),
                    !list.contains(where: Self.isArchiveNotice) { // repair 4a: never a second line when the chat already has it
-                    list.append(AgentMessage(id: UUID(), role: .agent, text: Self.archiveLockedLine, date: Date()))
+                    list.append(AgentMessage(id: UUID(), role: .agent, text: Self.archiveLockedLine, date: Date(), notice: true))
                     chats[b.id] = list
                     saveChat(b.id)
                     markUnread(b.id)

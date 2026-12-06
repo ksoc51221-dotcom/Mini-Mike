@@ -582,6 +582,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16R3aChecks(check) }
         MainActor.assumeIsolated { agentR16S4Checks(check) }
         MainActor.assumeIsolated { agentR16R4aChecks(check) }
+        MainActor.assumeIsolated { agentR16R5aChecks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -8224,9 +8225,12 @@ extension FeatureTests {
         let (e3, live) = view(eco, width: 570)
         _ = e3
         let k0 = kernedCount(live)
+        // Repair 5a: the re-style runs on the next main-loop turn.
         live.setFrameSize(NSSize(width: 1300, height: 300))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let k1 = kernedCount(live), l1 = lined(pipeRows(live))
         live.setFrameSize(NSSize(width: 570, height: 300))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         check("r16r4a A2: when the view gets wider the table aligns, and when it gets narrow again it stops",
               k0 == 0 && k1 > 0 && l1 && kernedCount(live) == 0 && live.string == eco)
         // The edge: the narrowest view that pads the small table has the padded widest row inside the text width, within
@@ -8312,7 +8316,7 @@ extension FeatureTests {
         let ld0 = AgentBots(pool: makePool(), folder: ldDir)
         let ldBot = ld0.create(name: "Loader", role: "", model: "haiku")!
         var big = (0..<205).map { i in AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60)) }
-        big.append(AgentMessage(id: UUID(), role: .agent, text: AgentBots.archiveLockedLine, date: base.addingTimeInterval(99_999)))
+        big.append(AgentMessage(id: UUID(), role: .agent, text: AgentBots.archiveLockedLine, date: base.addingTimeInterval(99_999), notice: true)) // repair 5a: the app's flag
         try? JSONEncoder().encode(big).write(to: ld0.chatFile(ldBot.id))
         let ld = AgentBots(pool: makePool(), folder: ldDir)
         let ldText = ld.messages(ldBot.id).map(\.text)
@@ -8356,5 +8360,145 @@ extension FeatureTests {
         sess.instruction = "kept with the note"
         sess.leave() // a note with text is not discarded: its draft stays
         check("r16r4a B3: a note that is kept keeps its draft", realID.flatMap { sess.drafts[$0] } == "kept with the note")
+    }
+
+    /// Round 16, repair 5a: the orphan sweep waits while a kept agents.json copy exists; an app notice is found by its flag
+    /// only and never reaches a prompt, another agent's read or the history search; a note re-styles once after a resize.
+    @MainActor static func agentR16R5aChecks(_ check: (String, Bool) -> Void) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-r16r5a-\(UUID().uuidString)")
+        var dirs: [URL] = []
+        defer {
+            for u in dirs { AgentBots.noticeStore.removeObject(forKey: "merlin.agents.notices." + u.path) }
+            try? fm.removeItem(at: root)
+        }
+        func folder(_ n: String) -> URL {
+            let u = root.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            dirs.append(u)
+            return u
+        }
+        let suite = "merlin.r16r5a.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func makePool() -> AgentPool {
+            AgentPool(profile: .worker, makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        }
+
+        // 1. A kept agents.json.bad-* copy may still hold an agent: its picture stays at launch until no such copy exists.
+        func orphanKept(badCopy: Bool) -> Bool {
+            let dir = folder(badCopy ? "sweep-bad" : "sweep-clean")
+            let b0 = AgentBots(pool: makePool(), folder: dir)
+            try? fm.createDirectory(at: b0.photosFolder, withIntermediateDirectories: true)
+            let orphan = b0.photosFolder.appendingPathComponent("\(UUID().uuidString).png")
+            try? Data("png".utf8).write(to: orphan)
+            if badCopy { try? Data("[]".utf8).write(to: dir.appendingPathComponent("agents.json.bad-2026-12-06 10.00.00")) }
+            _ = AgentBots(pool: makePool(), folder: dir) // agents.json itself loads whole
+            return fm.fileExists(atPath: orphan.path)
+        }
+        check("r16r5a 1: with an agents.json.bad-* copy in the folder, an orphan picture is kept at launch", orphanKept(badCopy: true))
+        check("r16r5a 1: with no such copy, the orphan picture is removed", !orphanKept(badCopy: false))
+
+        // 2. The notice flag, not the text.
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        func msg(_ i: Int) -> AgentMessage {
+            AgentMessage(id: UUID(), role: i % 2 == 0 ? .user : .agent, text: "filler \(i)", date: base.addingTimeInterval(Double(i) * 60))
+        }
+        let rDir = folder("reply")
+        let rb = AgentBots(pool: makePool(), folder: rDir)
+        let rBot = rb.create(name: "Replier", role: "", model: "haiku")!
+        let reply = AgentMessage(id: UUID(), role: .agent, text: AgentBots.archiveLockedLine, date: base)
+        rb.debugAppendMessage(reply, to: rBot.id)
+        for i in 1...200 { rb.debugAppendMessage(msg(i), to: rBot.id) }
+        check("r16r5a 2: an agent reply with exactly the archive notice's text and no flag is a normal message (counted, archived, never removed)",
+              rb.messages(rBot.id).count == 200 && rb.messages(rBot.id).map(\.text) == (1...200).map { "filler \($0)" }
+              && rb.archive(rBot.id).map(\.id) == [reply.id])
+        let fDir = folder("flagged")
+        let fb = AgentBots(pool: makePool(), folder: fDir)
+        let fBot = fb.create(name: "Flagged", role: "", model: "haiku")!
+        let flagged = AgentMessage(id: UUID(), role: .agent, text: AgentBots.archiveLockedLine, date: base, notice: true)
+        let photoLine = AgentMessage(id: UUID(), role: .agent, text: AgentBots.photoNotSavedLine, date: base.addingTimeInterval(1), notice: true)
+        fb.debugAppendMessage(flagged, to: fBot.id)
+        for i in 1...150 { fb.debugAppendMessage(msg(i), to: fBot.id) }
+        fb.debugAppendMessage(photoLine, to: fBot.id)
+        for i in 151...200 { fb.debugAppendMessage(msg(i), to: fBot.id) }
+        let fTexts = fb.messages(fBot.id).map(\.text)
+        check("r16r5a 2: a flagged archive notice is the notice (not counted, not archived, gone once the archive saves); a flagged picture notice stays",
+              !fb.messages(fBot.id).contains { $0.id == flagged.id } && fb.messages(fBot.id).contains { $0.id == photoLine.id }
+              && !fb.archive(fBot.id).contains { $0.id == flagged.id } && fTexts.filter { $0.hasPrefix("filler") }.count == 199)
+        // The app writes the flag: the archive notice (a write that fails) and the picture notice.
+        let lDir = folder("locked")
+        let lb = AgentBots(pool: makePool(), folder: lDir)
+        let lBot = lb.create(name: "Locked", role: "", model: "haiku")!
+        _ = lb.archive(lBot.id)
+        try? fm.createDirectory(at: lb.archiveFile(lBot.id).appendingPathComponent("block"), withIntermediateDirectories: true)
+        for i in 0...200 { lb.debugAppendMessage(msg(i), to: lBot.id) }
+        let written = lb.messages(lBot.id).filter { $0.text == AgentBots.archiveLockedLine }
+        check("r16r5a 2: the archive notice the app writes carries the flag", written.count == 1 && written.first?.notice == true)
+        let bDir = folder("photo-blocked")
+        let pb = AgentBots(pool: makePool(), folder: bDir)
+        try? Data("a file where the folder goes".utf8).write(to: pb.photosFolder)
+        let pBot = pb.create(name: "Pictureless", role: "", model: "haiku")!
+        _ = pb.applyPhotoOnCreate(.set(Data("x".utf8), NSImage(size: NSSize(width: 2, height: 2))), bot: pBot.id)
+        check("r16r5a 2: the picture notice the app writes carries the flag",
+              pb.messages(pBot.id).last?.text == AgentBots.photoNotSavedLine && pb.messages(pBot.id).last?.notice == true)
+        // Old files decode (no key: nil); a file with the key and an unknown key decodes too (an older build ignores keys it lacks).
+        let json = { (extra: String) in Data(#"[{"id":"\#(UUID().uuidString)","role":"agent","text":"t","date":0\#(extra)}]"#.utf8) }
+        let oldList = try? JSONDecoder().decode([AgentMessage].self, from: json(""))
+        let newList = try? JSONDecoder().decode([AgentMessage].self, from: json(#","notice":true,"someFutureKey":[1,2]"#))
+        let reEncoded = (try? JSONEncoder().encode(newList ?? [])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("r16r5a 2: an old message decodes with no flag; a flagged one (with an unknown key beside it) decodes and saves its flag",
+              oldList?.first?.notice == nil && newList?.first?.notice == true && reEncoded.contains(#""notice":true"#))
+
+        // 3. Notices never reach a prompt, another agent's read or the history search.
+        let chat = [msg(0), flagged, photoLine]
+        let p = AgentBots.prompt(task: "hello", bot: rBot, chat: chat)
+        let archWords = "archived right now", picWords = "save the picture"
+        check("r16r5a 3: a prompt built after each notice holds neither notice's text (and still holds the chat)",
+              !p.contains(archWords) && !p.contains(picWords) && p.contains("filler 0")
+              && AgentBots.promptChat(chat).map(\.id) == [chat[0].id])
+        check("r16r5a 3: the same text from the agent itself (no flag) still goes into the prompt",
+              AgentBots.prompt(task: "hello", bot: rBot, chat: [msg(0), reply]).contains(archWords))
+        let cDir = folder("reader")
+        let cb = AgentBots(pool: makePool(), folder: cDir)
+        let cBot = cb.create(name: "Reader", role: "", model: "haiku")!
+        for m in chat { cb.debugAppendMessage(m, to: cBot.id) }
+        let read = cb.readChat("Reader", last: 50).text
+        check("r16r5a 3: read_agent_messages leaves the notices out", read.contains("filler 0") && !read.contains(archWords) && !read.contains(picWords))
+        let hitArch = cb.searchHistory("archived", bot: cBot.id).result.text
+        let hitPic = cb.searchHistory("picture", bot: cBot.id).result.text
+        let hitFill = cb.searchHistory("filler", bot: cBot.id).result.text
+        check("r16r5a 3: search_my_history leaves the notices out", !hitArch.contains(archWords) && !hitPic.contains(picWords) && hitFill.contains("filler 0"))
+
+        // 4. A note re-styles once after many width changes, never inside them, and once at the end of a live resize.
+        func kerned(_ tv: NoteTextView) -> Int {
+            guard let st = tv.textStorage else { return 0 }
+            return (0..<st.length).filter { (st.attribute(.kern, at: $0, effectiveRange: nil) as? CGFloat ?? 0) > 0 }.count
+        }
+        func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        let eco = MarkdownTable.economicsSample
+        let (nScroll, tv) = NoteTextView.make()
+        _ = nScroll
+        tv.setFrameSize(NSSize(width: 570, height: 300))
+        tv.load(eco)
+        pump()
+        let r0 = tv.restyles, k0 = kerned(tv)
+        for i in 0..<30 { tv.setFrameSize(NSSize(width: 600 + CGFloat(i * 25), height: 300)) }
+        let during = tv.restyles - r0
+        pump()
+        check("r16r5a 4: 30 width changes in a row: no re-style inside them, one after the main loop turns; the text is unchanged",
+              during == 0 && tv.restyles - r0 == 1 && k0 == 0 && kerned(tv) > 0 && tv.string == eco)
+        tv.liveResizeOverride = true
+        let r1 = tv.restyles
+        for w in [570, 800, 1000, 1200, 570] { tv.setFrameSize(NSSize(width: CGFloat(w), height: 300)) }
+        pump()
+        let inLive = tv.restyles - r1, kLive = kerned(tv)
+        tv.liveResizeOverride = nil
+        tv.viewDidEndLiveResize()
+        let atEnd = tv.restyles - r1
+        pump()
+        check("r16r5a 4: during a live resize nothing re-styles; its end re-styles once (and nothing more after)",
+              inLive == 0 && kLive > 0 && atEnd == 1 && tv.restyles - r1 == 1 && kerned(tv) == 0 && tv.string == eco)
     }
 }
