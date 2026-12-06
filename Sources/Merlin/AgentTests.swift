@@ -573,6 +573,7 @@ extension FeatureTests {
         agentRepairB1Checks(check, mail: fakeMail, mac: fakeMac)
         MainActor.assumeIsolated { agentR16S0Checks(check) }
         MainActor.assumeIsolated { agentR16S1Checks(check) }
+        MainActor.assumeIsolated { agentR16S2Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -7055,5 +7056,144 @@ extension FeatureTests {
         check("r16s1: no tool, suggestion, routine, group store, pool, loop or review path reads the look",
               readers.isDisjoint(with: ["AgentTools.swift", "AgentSuggest.swift", "AgentSchedule.swift", "AgentGroups.swift", "AgentPool.swift",
                                         "AgentLoop.swift", "AgentReview.swift", "AgentAsk.swift", "AgentTaught.swift", "AgentMemory.swift"]))
+    }
+}
+
+// MARK: Round 16, slice 2: the picture shows the agent's state (motion only while it has a job)
+
+extension FeatureTests {
+    @MainActor static func agentR16S2Checks(_ check: (String, Bool) -> Void) {
+        typealias S = AgentAvatarState
+        typealias M = AgentAvatarMotion
+        let fx = AgentPool.fixtures
+        func job(_ st: AgentJobView.State) -> AgentJobView { fx.first { $0.state == st }! }
+
+        // 1. The mapping from the pool's job state, for each case.
+        check("r16s2: no job is idle", S.of(nil) == .idle)
+        check("r16s2: working is working", S.of(job(.working)) == .working)
+        check("r16s2: waiting for a yes is waiting", S.of(job(.waiting)) == .waiting)
+        check("r16s2: queued (no free place yet) is idle", S.of(job(.queued)) == .idle)
+        check("r16s2: done is done", S.of(job(.done)) == .done)
+        check("r16s2: stopped and failed are idle (no hop)", S.of(job(.stopped)) == .idle && S.of(job(.failed)) == .idle)
+        var ended = job(.done)
+        let now = Date()
+        ended.ended = now.addingTimeInterval(-0.4)
+        check("r16s2: a job that ended well a moment ago shows done", S.current(running: nil, ended: ended, now: now) == .done)
+        check("r16s2: the done face is over after the settle window",
+              S.current(running: nil, ended: ended, now: now.addingTimeInterval(S.settleWindow)) == .idle)
+        var failed = job(.failed); failed.ended = now
+        check("r16s2: a job that just failed or stopped shows no done face",
+              S.current(running: nil, ended: failed, now: now) == .idle
+              && S.current(running: nil, ended: { var s = job(.stopped); s.ended = now; return s }(), now: now) == .idle)
+        check("r16s2: a running job wins over the last ended one",
+              S.current(running: job(.working), ended: ended, now: now) == .working
+              && S.current(running: job(.waiting), ended: ended, now: now) == .waiting)
+
+        // 2. Hover: the step while it works, the role line when idle.
+        check("r16s2: hover shows the step while it works", S.hoverText(job: job(.working), role: "physics tutor") == "Reading: econlib.org")
+        check("r16s2: hover shows the role line when idle", S.hoverText(job: nil, role: "physics tutor") == "physics tutor"
+              && S.hoverText(job: nil, role: "") == "Your agent")
+        check("r16s2: hover says it waits for a yes", S.hoverText(job: job(.waiting), role: "x") == "Waiting for your yes")
+
+        // 3. The still frames (Reduce Motion, pictures): each state differs, in the pose and in pixels, for every eye style.
+        let stills = S.allCases.map { M.frame($0, t: 0, still: true) }
+        check("r16s2: each state has its own still frame", Set(stills.map { "\($0)" }).count == S.allCases.count)
+        check("r16s2: still working looks aside, waiting looks up with the ring, done shows the happy face",
+              stills[1].pose.dx > 0 && stills[2].pose.dy < 0 && stills[2].ring > 0 && stills[3].pose.happy && stills[3].pose.cheeks
+              && stills[0] == AgentAvatarFrame())
+        check("r16s2: still frames never move with time", S.allCases.allSatisfy { M.frame($0, t: 1.3, still: true) == M.frame($0, t: 0, still: true) })
+        check("r16s2: the moving eyes shift at least 1 pt at list size",
+              (0..<80).map { abs(M.glance(Double($0) * 0.05).0) * 28 * 0.74 }.max()! >= 1)
+        check("r16s2: the waiting ring never grows past its full size", (0..<100).allSatisfy { M.frame(.waiting, t: Double($0) * 0.03, still: false).ringScale <= 1 })
+        check("r16s2: the ring keeps a gap round the body and stays near the frame, for every accessory, at 28 and 96 pt",
+              AgentAvatarLook.Accessory.allCases.allSatisfy { a in [CGFloat(28), 96].allSatisfy { S in
+                  let l = AgentAvatarLook(shape: .round, colour: .teal, eyes: .dots, accessory: a)
+                  let ring = AgentAvatarDrawing.ring(l, side: S), body = AgentAvatarDrawing.box(l, side: S)
+                  let inner = ring.width * 0.95 / 2 - AgentAvatarDrawing.ringLine(side: S)
+                  return inner > body.width / 2 + 0.2 && ring.maxY <= S * 1.06 && ring.minX >= -S * 0.01 && ring.maxX <= S * 1.01 } })
+        let wasStill = Motion.still
+        Motion.still = true
+        func px(_ l: AgentAvatarLook, _ s: S, dark: Bool) -> [UInt8] {
+            let r = ImageRenderer(content: AgentLiveAvatar(look: l, state: s, size: 28).frame(width: 34, height: 34)
+                .environment(\.colorScheme, dark ? .dark : .light))
+            r.scale = 2
+            guard let cg = r.cgImage, let data = cg.dataProvider?.data as Data? else { return [] }
+            return [UInt8](data)
+        }
+        /// Pixels (4 bytes) where some channel differs by more than 24.
+        func changed(_ a: [UInt8], _ b: [UInt8]) -> Int {
+            guard a.count == b.count, !a.isEmpty else { return 0 }
+            var n = 0
+            for i in stride(from: 0, to: a.count - 3, by: 4) where (0..<4).contains(where: { abs(Int(a[i + $0]) - Int(b[i + $0])) > 24 }) { n += 1 }
+            return n
+        }
+        var weakest = Int.max, weakestCase = ""
+        for c in AgentAvatarLook.Colour.allCases {
+            for e in AgentAvatarLook.Eyes.allCases {
+                for dark in [false, true] {
+                    let l = AgentAvatarLook(shape: .round, colour: c, eyes: e, accessory: .none)
+                    let frames = S.allCases.map { px(l, $0, dark: dark) }
+                    for i in 0..<frames.count {
+                        for j in (i + 1)..<frames.count {
+                            let n = changed(frames[i], frames[j])
+                            if n < weakest { weakest = n; weakestCase = "\(c) \(e) \(dark ? "dark" : "light") \(S.allCases[i])/\(S.allCases[j])" }
+                        }
+                    }
+                }
+            }
+        }
+        print("r16s2 still frames: the closest pair differs in \(weakest) pixels (\(weakestCase))")
+        check("r16s2: the four still frames differ by at least 12 pixels at 28 pt (2x) for every colour and eye style, light and dark", weakest >= 12)
+        Motion.still = wasStill
+
+        // 4. The idle cost: idle pictures in an off-screen window, counted as shown, draw nothing over 2 s (no clock);
+        // a working picture in the same harness draws many frames (the counter sees motion).
+        func measure(_ states: [S], seconds: Double) -> (bodies: Int, draws: Int) {
+            let looks = (0..<states.count).map { _ in AgentAvatarLook.derived(from: UUID()) }
+            let host = NSHostingView(rootView: HStack(spacing: 4) {
+                ForEach(Array(states.enumerated()), id: \.offset) { i, s in AgentLiveAvatar(look: looks[i], state: s, size: 28, seed: UInt64(i)) }
+            }.frame(width: 400, height: 40))
+            host.frame = NSRect(x: 0, y: 0, width: 400, height: 40)
+            let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: 400, height: 40), styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4)) // the first layout and draw
+            AgentLiveAvatar.bodies = 0; AgentLiveAvatar.draws = 0
+            AgentLiveAvatar.counting = true
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            AgentLiveAvatar.counting = false
+            return (AgentLiveAvatar.bodies, AgentLiveAvatar.draws)
+        }
+        let wasShown = AgentLiveAvatar.assumeShown
+        Motion.still = false
+        AgentLiveAvatar.assumeShown = true
+        let idle = measure(Array(repeating: .idle, count: 12), seconds: 2)
+        let working = measure([.working], seconds: 2)
+        AgentLiveAvatar.assumeShown = wasShown
+        Motion.still = wasStill
+        print("r16s2 idle cost: 12 idle pictures, 2 s: \(idle.bodies) bodies, \(idle.draws) draws; 1 working picture, 2 s: \(working.draws) draws; reduce motion \(Motion.reduceMotion)")
+        check("r16s2: 12 idle pictures evaluate and draw at most 4 times in 2 s (no clock while idle)", idle.bodies + idle.draws <= 4)
+        // The hidden test window throttles its display (about 7 frames a second here), so the bar is low; idle draws none.
+        check("r16s2: a working picture keeps drawing frames in the same harness (the counter sees motion)",
+              Motion.reduceMotion || (working.draws >= 3 && working.draws > idle.draws))
+        check("r16s2: idle blinks come every 6 to 12 s, different for two agents",
+              AgentLiveAvatar.blinkGaps(seed: 1, count: 50).allSatisfy { $0 >= 6 && $0 <= 12 }
+              && AgentLiveAvatar.blinkGaps(seed: 1, count: 5) != AgentLiveAvatar.blinkGaps(seed: 2, count: 5))
+
+        // 5. Where it animates: the roster row, the chat header and the group header; never the chat bubbles.
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let win = (try? String(contentsOf: dir.appendingPathComponent("AgentsWindow.swift"), encoding: .utf8)) ?? ""
+        let grp = (try? String(contentsOf: dir.appendingPathComponent("AgentGroupsView.swift"), encoding: .utf8)) ?? ""
+        let liveCount = (win + grp).components(separatedBy: "live: true)").count - 1
+        check("r16s2: three live marks (roster, chat header, group header); the chat bubbles stay still",
+              liveCount == 3 && !(win + grp).contains("AgentMark(bot: bot, job: nil, size: 24, live: true"))
+        check("r16s2: the mark no longer swaps the picture for the orb",
+              !win.contains("ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78"))
     }
 }

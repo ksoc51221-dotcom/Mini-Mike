@@ -130,11 +130,16 @@ extension AgentBot {
 struct AgentAvatar: View {
     let look: AgentAvatarLook
     var size: CGFloat = 30
+    /// Where the eyes look, a blink, the done face (slice 2); `.rest` is the plain picture.
+    var pose: AgentAvatarPose = .rest
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let dark = scheme == .dark
-        Canvas { ctx, sz in AgentAvatarDrawing.draw(look, in: &ctx, side: min(sz.width, sz.height), dark: dark) }
+        Canvas { ctx, sz in
+            if AgentLiveAvatar.counting { AgentLiveAvatar.draws += 1 }
+            AgentAvatarDrawing.draw(look, in: &ctx, side: min(sz.width, sz.height), dark: dark, pose: pose)
+        }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
@@ -166,6 +171,14 @@ enum AgentAvatarDrawing {
         default: return 0.83
         }
     }
+
+    /// The waiting ring: a circle round the body's box with a small gap (its centre follows the body, which sits lower
+    /// under an accessory on top). It may pass the picture's frame by a few hundredths at the bottom (nothing clips it).
+    static func ring(_ look: AgentAvatarLook, side S: CGFloat) -> CGRect {
+        let b = box(look, side: S), d = b.width * 1.2
+        return CGRect(x: b.midX - d / 2, y: b.midY - d / 2, width: d, height: d)
+    }
+    static func ringLine(side S: CGFloat) -> CGFloat { max(1.2, S * 0.04) }
 
     /// An accessory that sits above the head (the body moves down to make room).
     static func onTop(_ a: AgentAvatarLook.Accessory) -> Bool { [.sprout, .antenna, .crown, .headphones].contains(a) }
@@ -233,7 +246,7 @@ enum AgentAvatarDrawing {
         return p
     }
 
-    static func draw(_ look: AgentAvatarLook, in ctx: inout GraphicsContext, side S: CGFloat, dark: Bool) {
+    static func draw(_ look: AgentAvatarLook, in ctx: inout GraphicsContext, side S: CGFloat, dark: Bool, pose: AgentAvatarPose = .rest) {
         let fill = Color(nsColor: look.colour.fill(dark: dark))
         let tint = Color(nsColor: look.colour.tint(dark: dark))
         let deep = Color(nsColor: look.colour.deep)
@@ -248,26 +261,46 @@ enum AgentAvatarDrawing {
         let c = CGPoint(x: b.minX + f.x * s, y: b.minY + f.y * s)
         let r = f.eye * s
         let wideR = r * 1.55
-        eyes(look.eyes, in: &ctx, left: CGPoint(x: c.x - f.gap * s, y: c.y), right: CGPoint(x: c.x + f.gap * s, y: c.y),
-             r: r, wideR: wideR, line: lw, deep: deep)
+        if pose.cheeks {
+            // The done face: two soft cheeks under the eyes (a second cue, for agents whose own eyes are already happy).
+            // Rose on most bodies; on the warm pink and coral bodies (where rose vanishes) a soft shade of the body's own deep colour.
+            let warm = look.colour == .pink || look.colour == .coral
+            let cheek = warm ? deep.opacity(0.3) : Color(red: 1, green: 0.42, blue: 0.48).opacity(dark ? 0.55 : 0.5)
+            let w = r * 2.0, h = r * 1.15, y = c.y + r * 1.75
+            for m in [-1.0, 1.0] as [CGFloat] {
+                let x = c.x + m * (f.gap * s + r * 0.55)
+                ctx.fill(Path(ellipseIn: CGRect(x: x - w / 2, y: y - h / 2, width: w, height: h)), with: .color(cheek))
+            }
+        }
+        eyes(pose.happy ? .happy : look.eyes, in: &ctx, left: CGPoint(x: c.x - f.gap * s, y: c.y), right: CGPoint(x: c.x + f.gap * s, y: c.y),
+             r: r, wideR: wideR, line: lw, deep: deep, shift: CGSize(width: pose.dx * s, height: pose.dy * s), lid: pose.lid)
         // Lines that stand out of the body (a stem, the band) are light on dark, where the deep colour would vanish.
         accessory(look, in: &ctx, box: b, face: f, eyeY: c.y, eyeGap: f.gap * s, r: r, wideR: wideR, line: line,
                   tint: tint, deep: deep, outside: dark ? tint : deep)
     }
 
     /// The two eyes (also drawn alone, larger, on the sheet's Eyes chips).
+    /// `shift` moves the eyes (wide eyes: only the pupils, so they stay inside their whites); `lid` 1 shuts them (a blink).
     static func eyes(_ style: AgentAvatarLook.Eyes, in ctx: inout GraphicsContext, left: CGPoint, right: CGPoint, r: CGFloat,
-                     wideR: CGFloat, line: CGFloat, deep: Color) {
-        func dot(_ p: CGPoint) { ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)), with: .color(deep)) }
-        func arc(_ p: CGPoint) {
-            let R = r * 1.25
-            var a = Path()
-            a.move(to: CGPoint(x: p.x - R, y: p.y + R * 0.45))
-            a.addCurve(to: CGPoint(x: p.x + R, y: p.y + R * 0.45), control1: CGPoint(x: p.x - R, y: p.y - R * 0.95),
-                       control2: CGPoint(x: p.x + R, y: p.y - R * 0.95))
-            ctx.stroke(a, with: .color(deep), style: StrokeStyle(lineWidth: max(1, r * 0.95), lineCap: .round))
-        }
-        for (i, p) in [left, right].enumerated() {
+                     wideR: CGFloat, line: CGFloat, deep: Color, shift: CGSize = .zero, lid: CGFloat = 0) {
+        for (i, base) in [left, right].enumerated() {
+            let p = style == .wide ? base : CGPoint(x: base.x + shift.width, y: base.y + shift.height)
+            var g = ctx
+            if lid > 0 {
+                g.translateBy(x: p.x, y: p.y)
+                g.scaleBy(x: 1, y: max(0.12, 1 - lid))
+                g.translateBy(x: -p.x, y: -p.y)
+            }
+            let ctx = g
+            func dot(_ p: CGPoint) { ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)), with: .color(deep)) }
+            func arc(_ p: CGPoint) {
+                let R = r * 1.25
+                var a = Path()
+                a.move(to: CGPoint(x: p.x - R, y: p.y + R * 0.45))
+                a.addCurve(to: CGPoint(x: p.x + R, y: p.y + R * 0.45), control1: CGPoint(x: p.x - R, y: p.y - R * 0.95),
+                           control2: CGPoint(x: p.x + R, y: p.y - R * 0.95))
+                ctx.stroke(a, with: .color(deep), style: StrokeStyle(lineWidth: max(1, r * 0.95), lineCap: .round))
+            }
             switch style {
             case .dots: dot(p)
             case .bright:
@@ -292,8 +325,8 @@ enum AgentAvatarDrawing {
                 let white = Path(ellipseIn: CGRect(x: p.x - wideR, y: p.y - wideR, width: 2 * wideR, height: 2 * wideR))
                 ctx.fill(white, with: .color(.white))
                 ctx.stroke(white, with: .color(deep), lineWidth: max(0.9, line * 0.85))
-                let pr = r * 0.82
-                ctx.fill(Path(ellipseIn: CGRect(x: p.x - pr, y: p.y - pr + r * 0.18, width: 2 * pr, height: 2 * pr)), with: .color(deep))
+                let pr = r * 0.82, q = CGPoint(x: p.x + shift.width * 0.8, y: p.y + shift.height * 0.8)
+                ctx.fill(Path(ellipseIn: CGRect(x: q.x - pr, y: q.y - pr + r * 0.18, width: 2 * pr, height: 2 * pr)), with: .color(deep))
             case .wink: i == 0 ? dot(p) : arc(p)
             }
         }
@@ -370,6 +403,242 @@ enum AgentAvatarDrawing {
                 filled(Path(roundedRect: CGRect(x: x - w / 2, y: eyeY - h * 0.35, width: w, height: h), cornerRadius: w * 0.45, style: .continuous))
             }
         }
+    }
+}
+
+// MARK: State motion (round 16, slice 2)
+
+/// What an agent's picture shows. Only the roster row, the chat header and the group header animate it
+/// (`AgentMark(live: true)`); the chat bubbles keep the still picture.
+enum AgentAvatarState: String, CaseIterable, Equatable {
+    /// No job, or a job that is queued (waiting for a free place), stopped or failed: still, with a rare blink.
+    case idle
+    /// The job runs: the eyes glance around, the body breathes.
+    case working
+    /// A yes/no dialog of the job is open: the eyes look up at Merlin, a soft orange ring pulses; the body is still.
+    case waiting
+    /// The job just ended well: one small hop, happy eyes and cheeks, then rest.
+    case done
+
+    /// The state of one job (the pool's state; queued, stopped and failed show no motion).
+    static func of(_ job: AgentJobView?) -> AgentAvatarState {
+        switch job?.state {
+        case .working?: return .working
+        case .waiting?: return .waiting
+        case .done?: return .done
+        case nil, .queued?, .stopped?, .failed?: return .idle
+        }
+    }
+
+    /// How long after a job ended well the picture still counts as done (the hop plays once in this time).
+    static let settleWindow: TimeInterval = 1.5
+
+    /// The running job wins; else the agent's last ended job (`pool.history`) is done for `settleWindow` after it ended.
+    /// (The pool drops a job from `jobs` when it ends, so a running job is never done.)
+    static func current(running: AgentJobView?, ended: AgentJobView?, now: Date = Date()) -> AgentAvatarState {
+        if let running { return of(running) }
+        if let e = ended, e.state == .done, let t = e.ended {
+            let age = now.timeIntervalSince(t)
+            if age >= 0 && age < settleWindow { return .done }
+        }
+        return .idle
+    }
+
+    /// The hover text of the picture: the job's current step, or the agent's role line when it has no job.
+    static func hoverText(job: AgentJobView?, role: String) -> String {
+        if let job {
+            if job.state == .waiting { return "Waiting for your yes" }
+            if !job.step.isEmpty { return job.step }
+        }
+        return role.isEmpty ? "Your agent" : role
+    }
+}
+
+/// The parts of the face that move: drawn by `AgentAvatarDrawing.draw`.
+struct AgentAvatarPose: Equatable {
+    /// Where the eyes look, in fractions of the body's side (negative dy: up).
+    var dx: CGFloat = 0, dy: CGFloat = 0
+    /// 0 open, 1 shut (a blink).
+    var lid: CGFloat = 0
+    /// Closed happy eyes and soft cheeks: the done face.
+    var happy = false, cheeks = false
+    static let rest = AgentAvatarPose()
+}
+
+/// One frame of the picture: the face, plus the breath of the body and the waiting ring (around the picture).
+struct AgentAvatarFrame: Equatable {
+    var pose = AgentAvatarPose.rest
+    /// The body's breath: 0 at rest; it grows up from its base by this fraction (and a half of it narrower).
+    var breathe: CGFloat = 0
+    /// The waiting ring's opacity (0: no ring) and size (at most 1: its full size round the body).
+    var ring: Double = 0
+    var ringScale: CGFloat = 1
+}
+
+enum AgentAvatarMotion {
+    static let glancePeriod = 4.0
+    static let breathPeriod = 2.4
+
+    /// The frame of a state at time `t` (seconds). `still`: the frame for Reduce Motion and pictures, one per state,
+    /// each different (working looks aside, waiting looks up with the ring, done shows the happy face).
+    static func frame(_ s: AgentAvatarState, t: Double, still: Bool) -> AgentAvatarFrame {
+        switch s {
+        case .idle:
+            return AgentAvatarFrame()
+        case .done:
+            return AgentAvatarFrame(pose: AgentAvatarPose(happy: true, cheeks: true))
+        case .working:
+            if still { return AgentAvatarFrame(pose: AgentAvatarPose(dx: 0.07, dy: -0.025)) }
+            let (dx, dy) = glance(t)
+            return AgentAvatarFrame(pose: AgentAvatarPose(dx: dx, dy: dy, lid: blink(t, period: glancePeriod, at: 3.05)),
+                                    breathe: 0.03 * wave(t, period: breathPeriod))
+        case .waiting:
+            if still { return AgentAvatarFrame(pose: AgentAvatarPose(dy: -0.07), ring: 0.75, ringScale: 1) }
+            let w = wave(t, period: breathPeriod)
+            return AgentAvatarFrame(pose: AgentAvatarPose(dy: -0.07, lid: blink(t, period: 4.8, at: 4.2)),
+                                    ring: 0.3 + 0.45 * Double(w), ringScale: 0.95 + 0.05 * w)
+        }
+    }
+
+    /// 0 → 1 → 0 once per period (a soft sine).
+    static func wave(_ t: Double, period: Double) -> CGFloat { CGFloat(0.5 - 0.5 * cos(2 * .pi * t / period)) }
+
+    /// A 0.14 s blink at `at` seconds into each period.
+    static func blink(_ t: Double, period: Double, at: Double) -> CGFloat {
+        let u = t.truncatingRemainder(dividingBy: period) - at
+        guard u >= 0, u < 0.14 else { return 0 }
+        return CGFloat(1 - abs(u / 0.07 - 1))
+    }
+
+    /// The working glance: hold, a quick eased move (0.18 s), hold. Right, left, up-right (thinking), back to the middle.
+    static func glance(_ t: Double) -> (CGFloat, CGFloat) {
+        let keys: [(at: Double, x: CGFloat, y: CGFloat)] = [(0, 0, 0), (0.7, 0.07, 0), (1.7, -0.07, 0), (2.6, 0.05, -0.05), (3.4, 0, 0)]
+        let u = t.truncatingRemainder(dividingBy: glancePeriod)
+        var i = 0
+        for k in keys.indices where keys[k].at <= u { i = k }
+        let to = keys[i], from = keys[(i + keys.count - 1) % keys.count]
+        let a = min(1, max(0, (u - to.at) / 0.18))
+        let k = CGFloat(a * a * (3 - 2 * a))
+        return (from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k)
+    }
+}
+
+/// A picture that shows its agent's state. Working and waiting draw from one clock (a `TimelineView` at 30 frames a
+/// second at most) that exists only in those states and pauses while the window is hidden (`AgentShownProbe`). Idle has
+/// no clock: one sleeping task blinks every 6 to 12 s (the gaps come from the agent's id). Done is one hop (a keyframe
+/// run on a trigger). Reduce Motion and pictures (`AgentMotion.still`) draw one still frame per state.
+struct AgentLiveAvatar: View {
+    let look: AgentAvatarLook
+    let state: AgentAvatarState
+    var size: CGFloat = 28
+    /// From the agent's id: the clock's phase and the blink gaps, so two agents never move in step.
+    var seed: UInt64 = 0
+
+    /// Tests: treat the picture as on screen (an off-screen test window never counts as shown).
+    nonisolated(unsafe) static var assumeShown = false
+    /// Tests: count body evaluations and canvas draws (the idle cost check).
+    nonisolated(unsafe) static var counting = false
+    nonisolated(unsafe) static var bodies = 0
+    nonisolated(unsafe) static var draws = 0
+
+    @State private var shown = false
+    @State private var settling = false
+    @State private var hops = 0
+    @State private var lid: CGFloat = 0
+
+    /// A steady number from an id's bytes (FNV-1a), never `hashValue`.
+    static func seed(_ id: UUID) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        withUnsafeBytes(of: id.uuid) { for b in $0 { h ^= UInt64(b); h = h &* 0x0000_0100_0000_01B3 } }
+        return h
+    }
+
+    /// The gaps between idle blinks: 6 to 12 s, from the seed (SplitMix64).
+    static func blinkGaps(seed: UInt64, count: Int) -> [Double] {
+        var x = seed
+        return (0..<count).map { _ in
+            x &+= 0x9E37_79B9_7F4A_7C15
+            var z = x
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z ^= z >> 31
+            return 6 + Double(z % 6001) / 1000
+        }
+    }
+
+    private static func count() { if counting { bodies += 1 } }
+
+    var body: some View {
+        let _ = Self.count()
+        let still = AgentMotion.still
+        let on = shown || Self.assumeShown
+        // Done shows only while it settles (a picture shows it at once); afterwards the picture rests.
+        let shownState: AgentAvatarState = state == .done && !(settling || Motion.still) ? .idle : state
+        let phase = Double(seed % 997) / 997 * AgentAvatarMotion.glancePeriod
+        ZStack {
+            if !still && (shownState == .working || shownState == .waiting) {
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !on)) { ctx in
+                    face(AgentAvatarMotion.frame(shownState, t: ctx.date.timeIntervalSinceReferenceDate + phase, still: false))
+                }
+            } else {
+                face(stillFrame(shownState))
+            }
+        }
+        .keyframeAnimator(initialValue: CGFloat(0), trigger: hops) { content, lift in
+            content.offset(y: lift * size)
+        } keyframes: { _ in
+            KeyframeTrack {
+                CubicKeyframe(-0.07, duration: 0.14)
+                SpringKeyframe(0, duration: 0.45, spring: Spring(duration: 0.45, bounce: 0.35))
+            }
+        }
+        .frame(width: size, height: size)
+        .background {
+            // Only where motion can play: a picture (ImageRenderer) can't draw an AppKit view.
+            if !still { AgentShownProbe { shown = $0 } }
+        }
+        .onChange(of: state, initial: true) { _, new in
+            guard new == .done else { return }
+            settling = true
+            if !AgentMotion.still { hops += 1 }
+        }
+        .task(id: state == .done && settling) {
+            guard state == .done, settling else { return }
+            try? await Task.sleep(for: .seconds(1.1))
+            if !Task.isCancelled { settling = false }
+        }
+        .task(id: shownState == .idle && on && !still) {
+            guard shownState == .idle, on, !still else { return }
+            for gap in Self.blinkGaps(seed: seed &+ UInt64(Date().timeIntervalSince1970), count: 1000) {
+                try? await Task.sleep(for: .seconds(gap))
+                if Task.isCancelled { return }
+                lid = 1
+                try? await Task.sleep(for: .milliseconds(120))
+                lid = 0
+                if Task.isCancelled { return }
+            }
+        }
+    }
+
+    /// The still frame, with the idle blink.
+    private func stillFrame(_ s: AgentAvatarState) -> AgentAvatarFrame {
+        var f = AgentAvatarMotion.frame(s, t: 0, still: true)
+        if s == .idle { f.pose.lid = lid }
+        return f
+    }
+
+    private func face(_ f: AgentAvatarFrame) -> some View {
+        AgentAvatar(look: look, size: size, pose: f.pose)
+            .scaleEffect(x: 1 - f.breathe * 0.5, y: 1 + f.breathe, anchor: .bottom)
+            .background(alignment: .topLeading) {
+                if f.ring > 0 {
+                    let r = AgentAvatarDrawing.ring(look, side: size)
+                    Circle().strokeBorder(Color.orange.opacity(f.ring), lineWidth: AgentAvatarDrawing.ringLine(side: size))
+                        .frame(width: r.width, height: r.height)
+                        .scaleEffect(f.ringScale)
+                        .offset(x: r.minX, y: r.minY)
+                }
+            }
     }
 }
 

@@ -86,26 +86,29 @@ struct AgentLook: Equatable {
     }
 }
 
-/// The agent's mark: its picture, or its thinking orb on a soft tile while it works.
+/// The agent's mark: its picture. `live` (the roster row, the chat header, the group header): the picture shows the
+/// agent's state (`AgentLiveAvatar`); it replaces the thinking orb that stood here while an agent worked. The chat
+/// bubbles keep the still picture. Hover: the current step, or the role line when the agent has no job.
 struct AgentMark: View {
     let bot: AgentBot
     let job: AgentJobView?
     var size: CGFloat = 30
+    /// The agent's last ended job (`pool.history`): a job that just ended well plays the done hop.
+    var ended: AgentJobView? = nil
+    var live = false
 
     var body: some View {
-        ZStack {
-            if let job {
-                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                    .fill(AgentLook.of(bot).color.opacity(0.10))
-                ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78, speed: job.state == .waiting ? 0.4 : 1.0)
-                    .transition(.opacity)
+        Group {
+            if live {
+                AgentLiveAvatar(look: bot.avatar, state: AgentAvatarState.current(running: job, ended: ended), size: size,
+                                seed: AgentLiveAvatar.seed(bot.id))
             } else {
                 AgentAvatar(look: bot.avatar, size: size)
-                    .transition(.opacity)
             }
         }
         .frame(width: size, height: size)
-        .animation(.easeOut(duration: 0.2), value: job == nil)
+        .contentShape(Rectangle())
+        .help(AgentAvatarState.hoverText(job: job, role: bot.role))
         .accessibilityHidden(true)
     }
 }
@@ -348,7 +351,7 @@ struct AgentsView: View {
             withAnimation(AgentMotion.arriveOrFade) { selected = b.id; selectedGroup = nil }
         } label: {
             HStack(spacing: 9) {
-                AgentMark(bot: b, job: job, size: 28)
+                AgentMark(bot: b, job: job, size: 28, ended: pool.history.first { $0.botID == b.id }, live: true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(b.name).font(Font.geist(13, .medium)).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Text(subtitle).font(Font.geist(11))
@@ -493,7 +496,7 @@ struct AgentChatView: View {
         HStack(spacing: 10) {
             Button(action: onEdit) {
                 HStack(spacing: 10) {
-                    AgentMark(bot: bot, job: job, size: 28)
+                    AgentMark(bot: bot, job: job, size: 28, ended: pool.history.first { $0.botID == bot.id }, live: true)
                     Text(bot.name).font(Font.geist(14, .semibold)).tracking(-0.1).foregroundStyle(Ink.onSurface).lineLimit(1)
                     Image(systemName: "pencil").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.onVariant.opacity(0.7))
                 }
@@ -1822,6 +1825,44 @@ extension AgentsWindow {
         snap(view, size: NSSize(width: 900, height: 820), dark: dark, to: out)
     }
 
+    /// Round 16, slice 2: each state's still frame (Reduce Motion and pictures), one row per state, at 96 pt and at
+    /// list size (28 pt, also enlarged 3x pixel for pixel), over looks that cover every eye style.
+    @MainActor private static func drawAvatarStates(dark: Bool, to out: URL) {
+        typealias L = AgentAvatarLook
+        let looks = L.Eyes.allCases.enumerated().map { i, e in
+            L(shape: L.Shape.allCases[(i * 3) % 7], colour: L.Colour.allCases[(i * 3 + 1) % 8], eyes: e, accessory: L.Accessory.allCases[(i * 2 + 1) % 7])
+        }
+        func enlarged(_ l: L, _ s: AgentAvatarState) -> some View {
+            let r = ImageRenderer(content: AgentLiveAvatar(look: l, state: s, size: 28).environment(\.colorScheme, dark ? .dark : .light))
+            r.scale = 2
+            return Image(nsImage: r.nsImage ?? NSImage()).interpolation(.none).resizable().frame(width: 84, height: 84)
+        }
+        let view = ThemedRoot {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(AgentAvatarState.allCases, id: \.self) { s in
+                    HStack(alignment: .center, spacing: 14) {
+                        Text(s.rawValue.capitalized).font(Font.geist(12, .medium)).foregroundStyle(Ink.onVariant).frame(width: 64, alignment: .leading)
+                        ForEach(Array(looks.prefix(4).enumerated()), id: \.offset) { _, l in AgentLiveAvatar(look: l, state: s, size: 96) }
+                        ForEach(Array(looks.enumerated()), id: \.offset) { _, l in AgentLiveAvatar(look: l, state: s, size: 28) }
+                        enlarged(looks[0], s); enlarged(looks[4], s)
+                    }
+                }
+                // Two moving frames: the idle blink (lids shut) and the working breath at its peak.
+                HStack(alignment: .center, spacing: 14) {
+                    Text("Blink").font(Font.geist(12, .medium)).foregroundStyle(Ink.onVariant).frame(width: 64, alignment: .leading)
+                    ForEach(Array(looks.prefix(4).enumerated()), id: \.offset) { _, l in AgentAvatar(look: l, size: 96, pose: AgentAvatarPose(lid: 1)) }
+                    ForEach(Array(looks.enumerated()), id: \.offset) { _, l in
+                        AgentAvatar(look: l, size: 28, pose: AgentAvatarPose(dx: -0.07)).scaleEffect(x: 0.985, y: 1.03, anchor: .bottom)
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Ink.surface)
+        }
+        snap(view, size: NSSize(width: 1080, height: 640), dark: dark, to: out)
+    }
+
     /// Round 16, slice 1: the dock's moon labels (always on the dock's dark base).
     private static func drawEdgeLabels(_ rows: [(AgentJobView, AgentBot?)], dark: Bool, to out: URL) {
         let view = ThemedRoot {
@@ -2027,6 +2068,7 @@ extension AgentsWindow {
         for dark in [false, true] {
             let t = dark ? "-dark" : ""
             MainActor.assumeIsolated { drawAvatars(dark: dark, to: URL(fileURLWithPath: base + "-avatars\(t).png")) }
+            MainActor.assumeIsolated { drawAvatarStates(dark: dark, to: URL(fileURLWithPath: base + "-states\(t).png")) }
             if let tutor, let music {
                 var a = AgentPool.fixtures[0]; a.botID = tutor.id; a.name = "Chapter 4 summary"; a.step = "Reading: Physics"
                 var b = AgentPool.fixtures[0]; b.botID = music.id; b.name = "Study playlist"; b.step = "Searching: calm piano"

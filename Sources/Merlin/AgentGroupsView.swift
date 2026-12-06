@@ -22,7 +22,7 @@ struct AgentGroupMarks: View {
         let small = size * 0.7
         ZStack(alignment: .topLeading) {
             ForEach(Array(shown.enumerated()), id: \.element.id) { i, b in
-                AgentMark(bot: b, job: jobs[b.id], size: small)
+                AgentMark(bot: b, job: jobs[b.id], size: small, live: true)
                     .offset(x: CGFloat(i) * (size - small), y: CGFloat(i) * (size - small))
             }
         }
