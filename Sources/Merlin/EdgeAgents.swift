@@ -142,7 +142,7 @@ struct EdgeAgentHub: View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(sats.enumerated()), id: \.element.id) { i, job in
                 let at = EdgePanelLayout.agentSatelliteCentre(i, of: sats.count)
-                EdgeAgentSatellite(job: job, bot: model.agentBot(job.botID), palette: p) {
+                EdgeAgentSatellite(job: job, bot: model.agentBot(job.botID), photo: model.agentPhoto(job.botID), palette: p) {
                     model.tapAgents(select: job.botID)
                 }
                     .position(x: at.x, y: at.y)
@@ -252,6 +252,8 @@ private struct EdgeAgentSatellite: View {
     let job: AgentJobView
     /// The chat agent that runs it (nil: a job of the quick loop): its picture shows in the hover label.
     let bot: AgentBot?
+    /// Slice 3: the agent's own picture (nil: the drawn one).
+    var photo: NSImage? = nil
     let palette: DockPalette
     let action: () -> Void
     @State private var hovering = false
@@ -271,7 +273,7 @@ private struct EdgeAgentSatellite: View {
         .buttonStyle(EdgePressStyle(scale: 0.9))
         .overlay(alignment: .trailing) {
             if hovering {
-                EdgeAgentLabel(job: job, bot: bot, palette: palette)
+                EdgeAgentLabel(job: job, bot: bot, photo: photo, palette: palette)
                 .offset(x: -(size + 6))
                 .allowsHitTesting(false)
                 .transition(.opacity)
@@ -308,12 +310,13 @@ private struct EdgeAgentSatellite: View {
 struct EdgeAgentLabel: View {
     let job: AgentJobView
     let bot: AgentBot?
+    var photo: NSImage? = nil
     let palette: DockPalette
 
     var body: some View {
         HStack(spacing: 7) {
             // The label is always on the dock's dark base, whatever the dock's own scheme.
-            if let bot { AgentAvatar(look: bot.avatar, size: 24).environment(\.colorScheme, .dark) }
+            if let bot { AgentAvatar(look: bot.avatar, size: 24, photo: photo).environment(\.colorScheme, .dark) }
             VStack(alignment: .leading, spacing: 1) {
                 Text(job.name).font(.geist(11, .semibold)).foregroundStyle(.primary)
                 Text(job.step).font(.geist(10)).foregroundStyle(.secondary)

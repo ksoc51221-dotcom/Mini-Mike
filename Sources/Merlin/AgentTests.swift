@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import SwiftUI
 
 private final class FakeAgentWorkspace: DockWorkspace {
@@ -576,6 +578,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S2Checks(check) }
         MainActor.assumeIsolated { agentR16R1Checks(check) }
         MainActor.assumeIsolated { agentR16R2aChecks(check) }
+        MainActor.assumeIsolated { agentR16S3Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -7476,5 +7479,242 @@ extension FeatureTests {
         check("r16r2a: the roster group row and the group header pass the running jobs",
               win.contains("jobs: groupJobs, ended:") && grp.contains("size: 28, jobs: jobs, ended:")
               && grp.contains("AgentMark(bot: b, job: jobs[b.id], size: small, ended: ended[b.id], live: true)"))
+    }
+
+    /// Round 16, slice 3: the user's own picture for an agent (the picture step, the store, the motion choice, and
+    /// that it never reaches a model, a tool or a still picture).
+    @MainActor static func agentR16S3Checks(_ check: (String, Bool) -> Void) {
+        typealias P = AgentPhotoImage
+        typealias A = AgentLiveAvatar
+        let fm = FileManager.default
+        // Generated pictures only: colour bands drawn into a bitmap.
+        func bands(_ w: Int, _ h: Int, vertical: Bool, colours: [(CGFloat, CGFloat, CGFloat)]) -> CGImage? {
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            let n = colours.count
+            for (i, c) in colours.enumerated() {
+                ctx.setFillColor(CGColor(red: c.0, green: c.1, blue: c.2, alpha: 1))
+                // Bands left to right, or top to bottom (CG's y grows upward, so the first band is drawn highest).
+                let r = vertical ? CGRect(x: w * i / n, y: 0, width: w * (i + 1) / n - w * i / n, height: h)
+                                 : CGRect(x: 0, y: h - h * (i + 1) / n, width: w, height: h * (i + 1) / n - h * i / n)
+                ctx.fill(r)
+            }
+            return ctx.makeImage()
+        }
+        func encode(_ img: CGImage, _ type: UTType, props: [CFString: Any]? = nil) -> Data {
+            let out = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(out, type.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, img, props as CFDictionary?)
+            CGImageDestinationFinalize(dest)
+            return out as Data
+        }
+        func props(_ d: Data) -> [CFString: Any] {
+            guard let src = CGImageSourceCreateWithData(d as CFData, nil) else { return [:] }
+            return (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
+        }
+        func size(_ d: Data) -> (Int, Int) { (props(d)[kCGImagePropertyPixelWidth] as? Int ?? 0, props(d)[kCGImagePropertyPixelHeight] as? Int ?? 0) }
+        /// The colour at (x, y from the top) of a picture, as 0...255.
+        func pixel(_ d: Data, _ x: Int, _ y: Int) -> (Int, Int, Int) {
+            guard let src = CGImageSourceCreateWithData(d as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                  let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: img.width * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return (-1, -1, -1) }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+            let b = ctx.data!.assumingMemoryBound(to: UInt8.self), o = (y * img.width + x) * 4
+            return (Int(b[o]), Int(b[o + 1]), Int(b[o + 2]))
+        }
+        func ok(_ r: Result<Data, P.Failure>) -> Data? { if case .success(let d) = r { return d }; return nil }
+        func isGreen(_ c: (Int, Int, Int)) -> Bool { c.1 > 200 && c.0 < 60 && c.2 < 60 }
+        let rgb: [(CGFloat, CGFloat, CGFloat)] = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+
+        // 1. The picture step: square crops of a wide and a tall picture keep the middle, at most 256 px, PNG.
+        let wide = ok(P.prepare(encode(bands(900, 200, vertical: true, colours: rgb)!, .png)))
+        check("r16s3: a wide picture becomes a square of its middle (no upscale)", wide.map { size($0) == (200, 200) } == true
+              && wide.map { isGreen(pixel($0, 3, 100)) && isGreen(pixel($0, 196, 100)) } == true)
+        let tall = ok(P.prepare(encode(bands(200, 900, vertical: false, colours: rgb)!, .jpeg)))
+        check("r16s3: a tall picture becomes a square of its middle", tall.map { size($0) == (200, 200) } == true
+              && tall.map { isGreen(pixel($0, 100, 3)) && isGreen(pixel($0, 100, 196)) } == true)
+        let big = ok(P.prepare(encode(bands(1600, 1000, vertical: true, colours: rgb)!, .png)))
+        check("r16s3: a big picture is made at most 256 px", big.map { size($0) == (256, 256) } == true)
+        check("r16s3: the output is PNG", [wide, tall, big].allSatisfy { d in
+            guard let d, let src = CGImageSourceCreateWithData(d as CFData, nil) else { return false }
+            return Array(d.prefix(4)) == [0x89, 0x50, 0x4E, 0x47] && (CGImageSourceGetType(src) as String?) == UTType.png.identifier })
+        // Metadata: a JPEG with EXIF, GPS and an orientation (checked present first) comes out with none, upright.
+        let tagged = encode(bands(300, 300, vertical: false, colours: [(1, 0, 0), (0, 0, 1)])!, .jpeg, props: [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: "test comment", kCGImagePropertyExifLensModel: "test lens"],
+            kCGImagePropertyGPSDictionary: [kCGImagePropertyGPSLatitude: 51.5, kCGImagePropertyGPSLatitudeRef: "N",
+                                            kCGImagePropertyGPSLongitude: 0.12, kCGImagePropertyGPSLongitudeRef: "W"],
+        ])
+        let tin = props(tagged)
+        check("r16s3: the test JPEG carries EXIF, GPS and an orientation", tin[kCGImagePropertyExifDictionary] != nil
+              && tin[kCGImagePropertyGPSDictionary] != nil && (tin[kCGImagePropertyOrientation] as? Int) == 6)
+        let clean = ok(P.prepare(tagged))
+        let tout = clean.map(props) ?? [kCGImagePropertyGPSDictionary: 1]
+        check("r16s3: the output has no EXIF, no GPS, no TIFF and no orientation", clean != nil && tout[kCGImagePropertyExifDictionary] == nil
+              && tout[kCGImagePropertyGPSDictionary] == nil && tout[kCGImagePropertyTIFFDictionary] == nil
+              && ((tout[kCGImagePropertyOrientation] as? Int) ?? 1) == 1)
+        check("r16s3: the PNG has no metadata chunks (eXIf, text)", clean.map { d in ["eXIf", "tEXt", "iTXt", "zTXt"].allSatisfy { d.range(of: Data($0.utf8)) == nil } } == true)
+        // Orientation 6 turns the picture a quarter turn clockwise: its top (red) ends on the right.
+        if let clean {
+            let (w, h) = size(clean), l = pixel(clean, 4, h / 2), r = pixel(clean, w - 5, h / 2)
+            check("r16s3: the picture is turned upright (EXIF orientation)", r.0 > 180 && r.2 < 90 && l.2 > 180 && l.0 < 90)
+        } else { check("r16s3: the picture is turned upright (EXIF orientation)", false) }
+        check("r16s3: bytes that are not a picture are refused", P.prepare(Data("hello, not a picture".utf8)) == .failure(.notAPicture)
+              && P.prepare(Data()) == .failure(.notAPicture) && P.prepare(Data(repeating: 0xFF, count: 4096)) == .failure(.notAPicture))
+        // Over 25 MB: a picture that decodes, padded past the cap, is refused for its size (not for its bytes).
+        let small = encode(bands(64, 64, vertical: true, colours: rgb)!, .png)
+        var padded = small; padded.append(Data(count: P.maxSourceBytes + 1 - small.count))
+        check("r16s3: a picture over 25 MB is refused as too big; the same picture under it is fine",
+              P.prepare(padded) == .failure(.tooBig) && ok(P.prepare(small)) != nil && P.maxSourceBytes == 25 * 1024 * 1024)
+        let tmp = fm.temporaryDirectory.appendingPathComponent("merlin-photo-\(UUID().uuidString)")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let bigFile = tmp.appendingPathComponent("big.png")
+        try? padded.write(to: bigFile)
+        check("r16s3: a file over 25 MB is refused by its size", P.prepare(fileAt: bigFile) == .failure(.tooBig))
+        check("r16s3: the open panel never runs in a test launch", AgentPhotoPicker.choose() == nil)
+
+        // 2. The store: avatars/<id>.png, presence decides, read once per change.
+        let d = UserDefaults(suiteName: "merlin.photo.test")!
+        d.removePersistentDomain(forName: "merlin.photo.test")
+        let pool = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d)
+        let dir = tmp.appendingPathComponent("agents")
+        let store = AgentBots(pool: pool, folder: dir)
+        guard let tutor = store.create(name: "Physics tutor", role: "explains physics", model: "sonnet"),
+              let other = store.create(name: "Email helper", role: "", model: "haiku") else { check("r16s3: the test agents exist", false); return }
+        let file = dir.appendingPathComponent("avatars/\(tutor.id.uuidString).png")
+        let botsFile = dir.appendingPathComponent("agents.json")
+        let jsonBefore = try? Data(contentsOf: botsFile)
+        let promptBefore = AgentBots.prompt(task: "explain inertia", bot: store.bots.first { $0.id == tutor.id }!, chat: [], others: store.bots)
+        check("r16s3: no picture at first", !store.hasPhoto(tutor.id) && store.photo(tutor.id) == nil && store.photoFile(tutor.id) == file)
+        AgentBots.photoLoads = 0
+        _ = store.photo(tutor.id); _ = store.photo(tutor.id)
+        check("r16s3: no file is not looked for again on every draw", AgentBots.photoLoads == 0)
+        let v0 = store.photoVersion
+        let saved = store.setPhoto(encode(bands(500, 300, vertical: true, colours: rgb)!, .jpeg), bot: tutor.id)
+        check("r16s3: a saved picture is avatars/<id>.png, a square PNG of at most 256 px", saved == nil && fm.fileExists(atPath: file.path)
+              && store.hasPhoto(tutor.id) && (try? Data(contentsOf: file)).map { size($0) == (256, 256) && Array($0.prefix(4)) == [0x89, 0x50, 0x4E, 0x47] } == true)
+        check("r16s3: a save changes the version (the views redraw)", store.photoVersion == v0 + 1)
+        let first = store.photo(tutor.id), second = store.photo(tutor.id)
+        check("r16s3: the picture is read once per change, then from the cache", first != nil && first === second && AgentBots.photoLoads == 1)
+        _ = store.setPhoto(encode(bands(300, 300, vertical: true, colours: [(0, 0, 1)])!, .png), bot: tutor.id)
+        let third = store.photo(tutor.id)
+        check("r16s3: a new picture drops the cached one", third != nil && third !== first && AgentBots.photoLoads == 2)
+        let jsonAfter = try? Data(contentsOf: botsFile)
+        check("r16s3: agents.json is the same with and without a picture (no path, no flag)",
+              jsonBefore != nil && jsonBefore == jsonAfter && !(String(data: jsonAfter ?? Data(), encoding: .utf8) ?? "x").contains("avatars"))
+        let promptAfter = AgentBots.prompt(task: "explain inertia", bot: store.bots.first { $0.id == tutor.id }!, chat: [], others: store.bots)
+        check("r16s3: the prompt text is the same with and without a picture", promptBefore == promptAfter && !promptAfter.contains(".png"))
+        check("r16s3: bytes that are not a picture are not saved", store.setPhoto(Data("no".utf8), bot: other.id) == .notAPicture
+              && !store.hasPhoto(other.id))
+        check("r16s3: no picture is saved for an agent that does not exist", store.setPhoto(small, bot: UUID()) != nil
+              && ((try? fm.contentsOfDirectory(atPath: dir.appendingPathComponent("avatars").path)) ?? []).count == 1)
+        check("r16s3: Save with the picture unchanged keeps it", store.applyPhoto(.unchanged, bot: tutor.id) == nil && store.hasPhoto(tutor.id))
+        store.applyPhoto(.removed, bot: tutor.id)
+        check("r16s3: Remove picture deletes the file and the cached picture", !fm.fileExists(atPath: file.path) && store.photo(tutor.id) == nil
+              && AgentBots.photoLoads == 3)
+        let img = NSImage(size: NSSize(width: 2, height: 2))
+        check("r16s3: the sheet shows the chosen picture, none after Remove, else the saved one",
+              AgentPhotoEdit.set(small, img).shown(saved: nil) === img && AgentPhotoEdit.removed.shown(saved: img) == nil
+              && AgentPhotoEdit.unchanged.shown(saved: img) === img)
+        _ = store.applyPhoto(.set(small, img), bot: other.id)
+        let otherFile = store.photoFile(other.id)
+        check("r16s3: Save with a chosen picture writes it", fm.fileExists(atPath: otherFile.path))
+        store.delete(other.id)
+        check("r16s3: deleting the agent deletes its picture", !fm.fileExists(atPath: otherFile.path) && store.photo(other.id) == nil)
+
+        // 3. Drawing and motion: a still picture always draws the character; a picture has no eye motion.
+        check("r16s3: a still picture never draws the user's picture", AgentAvatar.showsPhoto(img, still: false) && !AgentAvatar.showsPhoto(img, still: true)
+              && !AgentAvatar.showsPhoto(nil, still: false))
+        check("r16s3: with a picture, idle never blinks and working runs no clock",
+              !A.blinkKey(.idle, on: true, reduceMotion: false, picture: false, photo: true).blinks
+              && !A.animates(.working, reduceMotion: false, picture: false, photo: true))
+        check("r16s3: with a picture, waiting keeps its ring clock (not under Reduce Motion)",
+              A.animates(.waiting, reduceMotion: false, picture: false, photo: true) && !A.animates(.waiting, reduceMotion: true, picture: false, photo: true))
+        check("r16s3: without a picture the motion is as before", A.animates(.working, reduceMotion: false, picture: false)
+              && A.blinkKey(.idle, on: true, reduceMotion: false, picture: false).blinks)
+        let ring = A.photoRing(side: 28), circle = AgentAvatar.photoCircle(side: 28)
+        check("r16s3: the waiting ring sits round the picture's circle", abs(ring.midX - circle.midX) < 0.01 && abs(ring.midY - circle.midY) < 0.01
+              && ring.width > circle.width)
+
+        // 3b. Pixels: the picture is drawn in a circle at small and large sizes; a still picture draws the character;
+        // the list's mark finds the picture through the window's book and drops it after Remove.
+        func centre(_ v: some View, side: CGFloat) -> ((Int, Int, Int, Int), (Int, Int, Int, Int)) {
+            let r = ImageRenderer(content: v.frame(width: side, height: side)); r.scale = 1
+            guard let img = r.cgImage, let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8,
+                bytesPerRow: img.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return ((-1, -1, -1, -1), (-1, -1, -1, -1)) }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+            let b = ctx.data!.assumingMemoryBound(to: UInt8.self)
+            func at(_ x: Int, _ y: Int) -> (Int, Int, Int, Int) { let o = (y * img.width + x) * 4; return (Int(b[o]), Int(b[o + 1]), Int(b[o + 2]), Int(b[o + 3])) }
+            return (at(img.width / 2, img.height / 2), at(0, 0))
+        }
+        func isGreenPx(_ c: (Int, Int, Int, Int)) -> Bool { c.1 > 200 && c.0 < 60 && c.2 < 60 && c.3 > 200 }
+        let greenPNG = encode(bands(64, 64, vertical: true, colours: [(0, 1, 0)])!, .png)
+        let greenImage = NSImage(data: greenPNG)!
+        let wasStill = Motion.still
+        Motion.still = false
+        let look = AgentAvatarLook.derived(from: tutor.id)
+        let tiny = centre(AgentAvatar(look: look, size: 24, photo: greenImage), side: 24)
+        let large = centre(AgentAvatar(look: look, size: 96, photo: greenImage), side: 96)
+        check("r16s3: the picture is drawn in a circle at 24 and 96 pt (centre the picture, corner clear)",
+              isGreenPx(tiny.0) && isGreenPx(large.0) && tiny.1.3 < 30 && large.1.3 < 30)
+        Motion.still = true
+        check("r16s3: a still picture draws the character, not the user's picture",
+              !isGreenPx(centre(AgentAvatar(look: look, size: 96, photo: greenImage), side: 96).0))
+        Motion.still = false
+        _ = store.setPhoto(greenPNG, bot: tutor.id)
+        let tutorBot = store.bots.first { $0.id == tutor.id }!
+        let withPhoto = centre(AgentMark(bot: tutorBot, job: nil, size: 48)
+            .environment(\.agentPhotos, AgentPhotoBook(store: store, version: store.photoVersion)), side: 48)
+        store.removePhoto(bot: tutor.id)
+        let without = centre(AgentMark(bot: tutorBot, job: nil, size: 48)
+            .environment(\.agentPhotos, AgentPhotoBook(store: store, version: store.photoVersion)), side: 48)
+        check("r16s3: the list's mark shows the saved picture, and the drawn one after Remove", isGreenPx(withPhoto.0) && !isGreenPx(without.0))
+        Motion.still = wasStill
+
+        // 4. Who may write: only the store saves, only the sheet (and its stills) asks it; no tool knows the picture.
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let sources = ((try? fm.contentsOfDirectory(atPath: srcDir.path)) ?? []).filter { $0.hasSuffix(".swift") && $0 != "AgentTests.swift" }
+        var callers: Set<String> = [], folderUsers: Set<String> = [], panels: Set<String> = []
+        var text: [String: String] = [:]
+        for f in sources {
+            guard let t = try? String(contentsOf: srcDir.appendingPathComponent(f), encoding: .utf8) else { continue }
+            text[f] = t
+            if t.contains("setPhoto(") || t.contains("removePhoto(") || t.contains("applyPhoto(") { callers.insert(f) }
+            if t.contains("\"avatars\"") || t.contains("photosFolder") || t.contains("photoFile(") { folderUsers.insert(f) }
+            if t.contains("AgentPhotoPicker") { panels.insert(f) }
+        }
+        check("r16s3: only the store and the Agents window (the sheet and its stills) save or remove a picture",
+              sources.count > 20 && callers == ["AgentBots.swift", "AgentsWindow.swift"])
+        check("r16s3: only the store knows the avatars folder", folderUsers == ["AgentBots.swift"])
+        check("r16s3: only the sheet opens the picture panel", panels == ["AgentPhoto.swift", "AgentsWindow.swift"])
+        let pipeline = ["AgentTools.swift", "AgentLoop.swift", "AgentPool.swift", "AgentReview.swift", "AgentSuggest.swift", "AgentSchedule.swift",
+                        "AgentGroups.swift", "AgentAsk.swift", "AgentTaught.swift", "AgentMemory.swift", "MacTools.swift"]
+        check("r16s3: no tool, loop, pool, review or routine path mentions the picture",
+              pipeline.allSatisfy { f in guard let t = text[f] else { return true }; return !t.contains("photo(") && !t.contains("Photo") && !t.contains("avatars") })
+        func keys(_ v: Any) -> [String] {
+            if let d = v as? [String: Any] { return d.keys.map { $0 } + d.values.flatMap(keys) }
+            if let a = v as? [Any] { return a.flatMap(keys) }
+            return []
+        }
+        let toolProps = AgentTools.list.flatMap { t -> [String] in
+            guard let schema = t["inputSchema"] as? [String: Any], let props = schema["properties"] else { return [] }
+            return keys(props)
+        }
+        check("r16s3: no tool has a picture parameter", !toolProps.isEmpty
+              && !toolProps.contains { k in ["photo", "avatar", "picture", "avatars"].contains { k.lowercased().contains($0) } })
+        let bots = text["AgentBots.swift"] ?? ""
+        let promptBody = bots.components(separatedBy: "static func prompt(task: String").dropFirst().first?.components(separatedBy: "\n    }\n").first ?? "x"
+        check("r16s3: the prompt builder never reads the picture", !promptBody.isEmpty && !promptBody.contains("photo") && !promptBody.contains("avatars"))
+        let win = text["AgentsWindow.swift"] ?? ""
+        let shot = win.components(separatedBy: "static func renderShot(to url: URL)").dropFirst().first?.prefix(900) ?? ""
+        check("r16s3: the stills use a temporary folder", shot.contains("FileManager.default.temporaryDirectory") && shot.contains("AgentBots(pool: pool, folder: dir)"))
+        check("r16s3: the two picture buttons have their labels", AgentLookEditor.chooseLabel == "Choose picture…" && AgentLookEditor.removeLabel == "Remove picture"
+              && (text["AgentAvatar.swift"] ?? "").contains(".accessibilityLabel(Self.chooseLabel)") && (text["AgentAvatar.swift"] ?? "").contains(".accessibilityLabel(Self.removeLabel)")
+              && (text["AgentAvatar.swift"] ?? "").contains("if let removePhoto, photo != nil {"))
+        check("r16s3: the open panel takes pictures only", (text["AgentPhoto.swift"] ?? "").contains("panel.allowedContentTypes = [.image]"))
+        try? fm.removeItem(at: tmp)
     }
 }

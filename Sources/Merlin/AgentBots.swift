@@ -245,6 +245,12 @@ final class AgentBots: ObservableObject {
     @Published private(set) var memory: [UUID: [AgentFact]] = [:]
     /// Agents with news the user hasn't seen (a held question, a routine's answer): the sidebar's badge.
     @Published private(set) var unread: [UUID: Int] = [:]
+    /// Round 16, slice 3: grows when an agent's picture is saved or removed (views and the dock redraw).
+    @Published private(set) var photoVersion = 0
+    /// The pictures read so far (nil inside: no file), dropped for an agent when its picture changes.
+    private var photoCache: [UUID: NSImage?] = [:]
+    /// Tests: how many times a picture was read from disk.
+    nonisolated(unsafe) static var photoLoads = 0
     /// The held questions that still wait (by message id); in memory only, so after a quit none is live.
     @Published private(set) var liveHolds: Set<UUID> = []
     private var holds: [UUID: AgentHoldWaiter] = [:]
@@ -403,6 +409,7 @@ final class AgentBots: ObservableObject {
         removeKeepingBad(archiveFile(id))
         memory[id] = nil
         removeKeepingBad(memoryFile(id))
+        removePhoto(bot: id)
         schedules.removeAll(bot: id)
         groups.removeMember(id)
         unread[id] = nil
@@ -918,6 +925,62 @@ final class AgentBots: ObservableObject {
     func chatFile(_ id: UUID) -> URL { folder.appendingPathComponent("chat-\(id.uuidString).json") }
     func memoryFile(_ id: UUID) -> URL { folder.appendingPathComponent("memory-\(id.uuidString).json") }
     func archiveFile(_ id: UUID) -> URL { folder.appendingPathComponent("archive-\(id.uuidString).json") }
+
+    // MARK: Photo (round 16, slice 3)
+    // An agent's own picture: avatars/<id>.png beside the chats. The file's presence is the only record (no path or
+    // flag in agents.json). Only the agent's sheet sets or removes it (`applyPhoto`); deleting the agent deletes it.
+    // It is never read by a prompt, a tool or a model.
+
+    var photosFolder: URL { folder.appendingPathComponent("avatars", isDirectory: true) }
+    func photoFile(_ id: UUID) -> URL { photosFolder.appendingPathComponent("\(id.uuidString).png") }
+    func hasPhoto(_ id: UUID) -> Bool { FileManager.default.fileExists(atPath: photoFile(id).path) }
+
+    /// The agent's picture, read from disk at most once per change (absence is cached too).
+    func photo(_ id: UUID) -> NSImage? {
+        if let cached = photoCache[id] { return cached }
+        Self.photoLoads += 1
+        let image = hasPhoto(id) ? NSImage(contentsOf: photoFile(id)) : nil
+        photoCache[id] = .some(image)
+        return image
+    }
+
+    /// Saves a picture for an agent: the bytes go through `AgentPhotoImage.prepare` again (a square PNG of at most
+    /// 256 px, no metadata), then an atomic write. Nil: saved; else why not.
+    @discardableResult
+    func setPhoto(_ data: Data, bot: UUID) -> AgentPhotoImage.Failure? {
+        guard bots.contains(where: { $0.id == bot }) else { return .notAPicture }
+        let png: Data
+        switch AgentPhotoImage.prepare(data) {
+        case .success(let d): png = d
+        case .failure(let f): return f
+        }
+        do {
+            try FileManager.default.createDirectory(at: photosFolder, withIntermediateDirectories: true)
+            try png.write(to: photoFile(bot), options: .atomic)
+        } catch { return .notSaved }
+        photoChanged(bot)
+        return nil
+    }
+
+    func removePhoto(bot: UUID) {
+        try? FileManager.default.removeItem(at: photoFile(bot))
+        photoChanged(bot)
+    }
+
+    /// The sheet's Save or Create: what the user chose for the picture.
+    @discardableResult
+    func applyPhoto(_ edit: AgentPhotoEdit, bot: UUID) -> AgentPhotoImage.Failure? {
+        switch edit {
+        case .unchanged: return nil
+        case .set(let png, _): return setPhoto(png, bot: bot)
+        case .removed: removePhoto(bot: bot); return nil
+        }
+    }
+
+    private func photoChanged(_ id: UUID) {
+        photoCache[id] = nil
+        photoVersion += 1
+    }
 
     static let botsFileLockedLine = "Merlin couldn't read or copy its agents file, so changes to agents are not saved until the next launch."
     /// Repair 3, finding 1: a chat or memory file Merlin could not read or copy aside (never written over).

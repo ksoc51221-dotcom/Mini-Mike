@@ -146,19 +146,40 @@ extension AgentBot {
 
 // MARK: Drawing
 
-/// An agent's picture at any size (vector, drawn each time; no image files).
+/// An agent's picture at any size: the drawn character (vector, drawn each time), or the user's own picture in a
+/// circle (slice 3). A still picture (`Motion.still`) always draws the character.
 struct AgentAvatar: View {
     let look: AgentAvatarLook
     var size: CGFloat = 30
     /// Where the eyes look, a blink, the done face (slice 2); `.rest` is the plain picture.
     var pose: AgentAvatarPose = .rest
+    /// The user's own picture for this agent (slice 3), nil: the drawn character.
+    var photo: NSImage? = nil
     @Environment(\.colorScheme) private var scheme
+
+    /// The one rule for drawing the user's picture: there is one, and this is not a still picture.
+    static func showsPhoto(_ photo: NSImage?, still: Bool = Motion.still) -> Bool { photo != nil && !still }
+    /// The picture's circle: centred, a little inside the frame (the waiting ring fits round it).
+    static func photoCircle(side S: CGFloat) -> CGRect {
+        let d = S * 0.9
+        return CGRect(x: (S - d) / 2, y: (S - d) / 2, width: d, height: d)
+    }
 
     var body: some View {
         let dark = scheme == .dark
-        Canvas { ctx, sz in
-            if AgentLiveAvatar.counting { AgentLiveAvatar.draws += 1 }
-            AgentAvatarDrawing.draw(look, in: &ctx, side: min(sz.width, sz.height), dark: dark, pose: pose)
+        Group {
+            if let photo, Self.showsPhoto(photo) {
+                let d = Self.photoCircle(side: size).width
+                Image(nsImage: photo).resizable().interpolation(.high).scaledToFill()
+                    .frame(width: d, height: d)
+                    .clipShape(Circle())
+                    .overlay(Circle().strokeBorder(Ink.outline.opacity(dark ? 0.45 : 0.3), lineWidth: max(0.5, size * 0.015)))
+            } else {
+                Canvas { ctx, sz in
+                    if AgentLiveAvatar.counting { AgentLiveAvatar.draws += 1 }
+                    AgentAvatarDrawing.draw(look, in: &ctx, side: min(sz.width, sz.height), dark: dark, pose: pose)
+                }
+            }
         }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
@@ -559,6 +580,9 @@ struct AgentLiveAvatar: View {
     var size: CGFloat = 28
     /// From the agent's id: the clock's phase and the blink gaps, so two agents never move in step.
     var seed: UInt64 = 0
+    /// The user's own picture (slice 3): no eyes, so no blink, no glance and no breath; the waiting ring and the done
+    /// hop stay.
+    var photo: NSImage? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotionSetting
 
@@ -605,12 +629,14 @@ struct AgentLiveAvatar: View {
         var idle: Bool, on: Bool, still: Bool
         var blinks: Bool { idle && on && !still }
     }
-    static func blinkKey(_ s: AgentAvatarState, on: Bool, reduceMotion: Bool, picture: Bool = Motion.still) -> BlinkKey {
-        BlinkKey(idle: s == .idle, on: on, still: isStill(reduceMotion: reduceMotion, picture: picture))
+    /// `photo`: the user's own picture shows (it has no eyes to blink).
+    static func blinkKey(_ s: AgentAvatarState, on: Bool, reduceMotion: Bool, picture: Bool = Motion.still, photo: Bool = false) -> BlinkKey {
+        BlinkKey(idle: s == .idle, on: on, still: isStill(reduceMotion: reduceMotion, picture: picture) || photo)
     }
-    /// Working and waiting run the clock unless the picture is still.
-    static func animates(_ s: AgentAvatarState, reduceMotion: Bool, picture: Bool = Motion.still) -> Bool {
-        !isStill(reduceMotion: reduceMotion, picture: picture) && (s == .working || s == .waiting)
+    /// Working and waiting run the clock unless the picture is still. With the user's own picture only waiting does
+    /// (its ring); working has nothing to move.
+    static func animates(_ s: AgentAvatarState, reduceMotion: Bool, picture: Bool = Motion.still, photo: Bool = false) -> Bool {
+        !isStill(reduceMotion: reduceMotion, picture: picture) && (photo ? s == .waiting : (s == .working || s == .waiting))
     }
 
     /// The idle blink loop: blinks until the task is cancelled (no fixed count). `sleep` and `blink` are given so the
@@ -635,9 +661,10 @@ struct AgentLiveAvatar: View {
         // Done shows only while it settles (a picture shows it at once); afterwards the picture rests.
         let shownState: AgentAvatarState = state == .done && !(settling || picture) ? .idle : state
         let phase = Double(seed % 997) / 997 * AgentAvatarMotion.glancePeriod
-        let blinkKey = Self.blinkKey(shownState, on: on, reduceMotion: reduce, picture: picture)
+        let hasPhoto = AgentAvatar.showsPhoto(photo, still: picture)
+        let blinkKey = Self.blinkKey(shownState, on: on, reduceMotion: reduce, picture: picture, photo: hasPhoto)
         ZStack {
-            if Self.animates(shownState, reduceMotion: reduce, picture: picture) {
+            if Self.animates(shownState, reduceMotion: reduce, picture: picture, photo: hasPhoto) {
                 TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !on)) { ctx in
                     face(AgentAvatarMotion.frame(shownState, t: ctx.date.timeIntervalSinceReferenceDate + phase, still: false))
                 }
@@ -681,6 +708,12 @@ struct AgentLiveAvatar: View {
         }
     }
 
+    /// The waiting ring round the user's picture: its circle with a small gap.
+    static func photoRing(side S: CGFloat) -> CGRect {
+        let c = AgentAvatar.photoCircle(side: S), d = c.width * 1.18
+        return CGRect(x: c.midX - d / 2, y: c.midY - d / 2, width: d, height: d)
+    }
+
     /// The still frame, with the idle blink.
     private func stillFrame(_ s: AgentAvatarState) -> AgentAvatarFrame {
         var f = AgentAvatarMotion.frame(s, t: 0, still: true)
@@ -689,11 +722,12 @@ struct AgentLiveAvatar: View {
     }
 
     private func face(_ f: AgentAvatarFrame) -> some View {
-        AgentAvatar(look: look, size: size, pose: f.pose)
-            .scaleEffect(x: 1 - f.breathe * 0.5, y: 1 + f.breathe, anchor: .bottom)
+        let hasPhoto = AgentAvatar.showsPhoto(photo)
+        return AgentAvatar(look: look, size: size, pose: f.pose, photo: photo)
+            .scaleEffect(x: 1 - (hasPhoto ? 0 : f.breathe) * 0.5, y: 1 + (hasPhoto ? 0 : f.breathe), anchor: .bottom)
             .background(alignment: .topLeading) {
                 if f.ring > 0 {
-                    let r = AgentAvatarDrawing.ring(look, side: size)
+                    let r = hasPhoto ? Self.photoRing(side: size) : AgentAvatarDrawing.ring(look, side: size)
                     Circle().strokeBorder(Color.orange.opacity(f.ring), lineWidth: AgentAvatarDrawing.ringLine(side: size))
                         .frame(width: r.width, height: r.height)
                         .scaleEffect(f.ringScale)
@@ -709,7 +743,14 @@ struct AgentLiveAvatar: View {
 /// Accessory (each choice a small drawn button). The only place that changes a look.
 struct AgentLookEditor: View {
     @Binding var look: AgentAvatarLook
+    /// Slice 3: the user's own picture shown large (nil: the drawn one), and the two picture buttons (nil: none).
+    var photo: NSImage? = nil
+    var choosePhoto: (() -> Void)? = nil
+    var removePhoto: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
+
+    static let chooseLabel = "Choose picture…"
+    static let removeLabel = "Remove picture"
 
     static let cell: CGFloat = 28
 
@@ -719,11 +760,12 @@ struct AgentLookEditor: View {
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(spacing: 6) {
-                AgentAvatar(look: look, size: 96)
+                AgentAvatar(look: look, size: 96, photo: photo)
                     .frame(width: 104, height: 104)
                     .background(Ink.container, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .accessibilityElement()
-                    .accessibilityLabel("Picture: \(look.colour.title) \(look.shape.title), \(look.eyes.title) eyes"
+                    .accessibilityLabel(AgentAvatar.showsPhoto(photo) ? "Picture: your own picture"
+                                        : "Picture: \(look.colour.title) \(look.shape.title), \(look.eyes.title) eyes"
                                         + (look.accessory == .none ? "" : ", \(look.accessory.title)"))
                 Button { look = look.randomized() } label: {
                     HStack(spacing: 5) {
@@ -738,6 +780,32 @@ struct AgentLookEditor: View {
                 .buttonStyle(AgentPressStyle())
                 .help("Randomize")
                 .accessibilityLabel("Randomize")
+                if let choosePhoto {
+                    Button(action: choosePhoto) {
+                        // Text only: with an icon the label would not fit the 104 pt column.
+                        Text(Self.chooseLabel).font(Font.geist(11.5, .medium)).lineLimit(1).minimumScaleFactor(0.85)
+                        .foregroundStyle(Ink.onSurface)
+                        .frame(width: 104, height: 24)
+                        .background(Ink.container, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(AgentPressStyle())
+                    .help("Use your own picture for this agent")
+                    .accessibilityLabel(Self.chooseLabel)
+                }
+                if let removePhoto, photo != nil {
+                    // Quieter than Choose: a text button (it only takes the picture away; Cancel keeps it).
+                    Button(action: removePhoto) {
+                        Text(Self.removeLabel).font(Font.geist(11, .medium)).lineLimit(1).fixedSize()
+                            .foregroundStyle(Ink.onVariant)
+                            .frame(width: 104, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(AgentPressStyle())
+                    .help("Show the drawn picture again")
+                    .accessibilityLabel(Self.removeLabel)
+                    .transition(.opacity)
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
                 row(AgentAvatarLook.Shape.allCases, selected: look.shape, label: { Self.label("Shape", $0.title) }) { v in

@@ -736,9 +736,16 @@ final class EdgePanelModel: ObservableObject {
     /// The chat agents (`AgentBots.shared`; the app sets it once they exist). A change to the list redraws the dock, so a
     /// moon's picture follows a look saved in the sheet (round 16, repair 1).
     var agentBots: AgentBots? {
-        didSet { botsForward = agentBots?.$bots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() } }
+        didSet {
+            botsForward = agentBots?.$bots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }
+            // Slice 3: a picture saved or removed in the sheet redraws the hover label too.
+            photosForward = agentBots?.$photoVersion.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }
+        }
     }
     private var botsForward: AnyCancellable?
+    private var photosForward: AnyCancellable?
+    /// The agent's own picture (slice 3), read once per change by the store.
+    func agentPhoto(_ id: UUID?) -> NSImage? { id.flatMap { agentBots?.photo($0) } }
     /// The chat agent that runs a job (nil: a quick-loop job, or no agents yet).
     func agentBot(_ id: UUID?) -> AgentBot? { id.flatMap { id in agentBots?.bots.first { $0.id == id } } }
     var agentJobs: [AgentJobView] { agentSource?.agentJobs ?? [] }

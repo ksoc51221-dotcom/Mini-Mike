@@ -106,14 +106,17 @@ struct AgentMark: View {
     /// The picture's own tooltip (the step or role). Off inside a button that gives one tooltip for both.
     var hover = true
     var live = false
+    /// Slice 3: the agents' own pictures (set at the window's root).
+    @Environment(\.agentPhotos) private var photos
 
     var body: some View {
+        let photo = photos.photo(bot.id)
         Group {
             if live {
                 AgentLiveAvatar(look: bot.avatar, state: AgentAvatarState.current(running: job, ended: ended), size: size,
-                                seed: AgentLiveAvatar.seed(bot.id))
+                                seed: AgentLiveAvatar.seed(bot.id), photo: photo)
             } else {
-                AgentAvatar(look: bot.avatar, size: size)
+                AgentAvatar(look: bot.avatar, size: size, photo: photo)
             }
         }
         .frame(width: size, height: size)
@@ -197,19 +200,23 @@ struct AgentsView: View {
         } message: {
             Text("The agents and their own chats stay. This can't be undone.")
         }
-        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules, look in
+        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules, look, photo in
             guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
             store.setEffort(effort, bot: b.id)
             store.setLook(look, bot: b.id)
+            store.applyPhoto(photo, bot: b.id)
             _ = store.setRules(rules, bot: b.id)
             selected = b.id
             return true
         } }
-        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules, look in
+        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules, look, photo in
             guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return false }
             store.setEffort(effort, bot: b.id)
             store.setLook(look, bot: b.id)
-            return store.setRules(rules, bot: b.id) == nil
+            // The picture only once the rest saved: a refused Save keeps the sheet open with nothing written.
+            guard store.setRules(rules, bot: b.id) == nil else { return false }
+            store.applyPhoto(photo, bot: b.id)
+            return true
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) {
@@ -222,6 +229,7 @@ struct AgentsView: View {
             let made = deleting.map { store.schedules.createdForOthers(by: $0.id).count } ?? 0
             Text(made == 0 ? "This can't be undone." : "This can't be undone. It created \(made) routine\(made == 1 ? "" : "s") for other agents: \(made == 1 ? "it stays" : "they stay"), with this agent's rules as they are now.")
         }
+        .environment(\.agentPhotos, AgentPhotoBook(store: store, version: store.photoVersion))
     }
 
     private var working: Int { store.bots.filter { store.runningJob($0.id) != nil }.count }
@@ -1119,6 +1127,7 @@ struct AgentCardView: View {
     let open: (() -> Void)?
     /// For an "Asked <agent>" card: that agent, so the card shows its picture (`askedBot`).
     var bot: AgentBot? = nil
+    @Environment(\.agentPhotos) private var photos
 
     /// The agent of an "Asked <name>" card, by the id the card saved (`AgentCard.agentID`), if it still exists. An
     /// older card with no id gets nil (the plain symbol): a name may now belong to another agent.
@@ -1158,7 +1167,7 @@ struct AgentCardView: View {
         let s = Self.style(card.kind)
         return HStack(alignment: .top, spacing: 10) {
             if let bot {
-                AgentAvatar(look: bot.avatar, size: 28)
+                AgentAvatar(look: bot.avatar, size: 28, photo: photos.photo(bot.id))
             } else {
                 Image(systemName: s.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(s.color)
                     .frame(width: 28, height: 28)
@@ -1190,9 +1199,9 @@ private struct AgentEditSheet: View {
     let bot: AgentBot?
     /// The store of an agent being edited: its memory shows in the sheet. Nil for a new agent.
     var store: AgentBots? = nil
-    /// (name, role, model, effort (nil: Automatic), rules text, picture) → saved? (false: the name is empty or in use,
-    /// or the rules are too long).
-    let save: (String, String, String, String?, String, AgentAvatarLook) -> Bool
+    /// (name, role, model, effort (nil: Automatic), rules text, picture, own picture) → saved? (false: the name is
+    /// empty or in use, or the rules are too long).
+    let save: (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var role = ""
@@ -1201,6 +1210,9 @@ private struct AgentEditSheet: View {
     @State private var rules = ""
     /// The picture: the agent's own, or for a new agent a fresh one (saved with Create).
     @State private var look: AgentAvatarLook
+    /// Slice 3: the user's own picture as chosen in this sheet; written only by Save or Create.
+    @State private var photo: AgentPhotoEdit = .unchanged
+    @State private var photoProblem: AgentPhotoImage.Failure?
     @State private var problem = false
     /// The open list (nil: none) and its highlighted row.
     @State private var open: AgentSheetList?
@@ -1210,7 +1222,7 @@ private struct AgentEditSheet: View {
 
     /// `openList`: a still picture's open list (off screen only); the window always starts closed.
     init(title: String, bot: AgentBot?, store: AgentBots? = nil, openList: AgentSheetList? = nil,
-         save: @escaping (String, String, String, String?, String, AgentAvatarLook) -> Bool) {
+         save: @escaping (String, String, String, String?, String, AgentAvatarLook, AgentPhotoEdit) -> Bool) {
         self.title = title
         self.bot = bot
         self.store = store
@@ -1228,7 +1240,12 @@ private struct AgentEditSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(Font.geist(16, .semibold))
-            AgentLookEditor(look: $look)
+            AgentLookEditor(look: $look, photo: shownPhoto, choosePhoto: choosePhoto, removePhoto: {
+                withAnimation(Motion.animation(.easeOut(duration: 0.16))) { photo = .removed; photoProblem = nil }
+            })
+            if let photoProblem {
+                Text(photoProblem.line).font(Font.geist(12)).foregroundStyle(Ink.error)
+            }
             TextField("Name (for example: Physics tutor)", text: $name).textFieldStyle(.roundedBorder)
                 .disabled(bot?.name == AgentBot.defaultName)
             TextField("Role, optional (for example: explains physics step by step)", text: $role).textFieldStyle(.roundedBorder)
@@ -1250,7 +1267,7 @@ private struct AgentEditSheet: View {
                 // While a list is open, Return and Escape belong to the list.
                 Button("Cancel") { dismiss() }.keyboardShortcut(open == nil ? .cancelAction : nil)
                 Button(bot == nil ? "Create" : "Save") {
-                    if save(name, role, model, effort, rules, look) { dismiss() } else { problem = true }
+                    if save(name, role, model, effort, rules, look, photo) { dismiss() } else { problem = true }
                 }
                 .keyboardShortcut(open == nil ? .defaultAction : nil)
             }
@@ -1277,6 +1294,23 @@ private struct AgentEditSheet: View {
     }
 
     /// "careful, for most tasks" from "Sonnet: careful, for most tasks".
+    /// The picture the sheet shows: the one chosen here, none (removed), or the agent's saved one.
+    private var shownPhoto: NSImage? { photo.shown(saved: bot.flatMap { b in store?.photo(b.id) }) }
+
+    /// "Choose picture…": the open panel (never in tests or still pictures), then the picture step. A refusal shows a
+    /// line and keeps what was there.
+    private func choosePhoto() {
+        guard let url = AgentPhotoPicker.choose() else { return }
+        switch AgentPhotoImage.prepare(fileAt: url) {
+        case .success(let png):
+            guard let image = NSImage(data: png) else { photoProblem = .notAPicture; return }
+            photo = .set(png, image)
+            photoProblem = nil
+        case .failure(let f):
+            photoProblem = f
+        }
+    }
+
     private static func detail(_ help: String) -> String {
         help.split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? help
     }
@@ -1678,7 +1712,7 @@ extension AgentsWindow {
                     AgentTeachSheet(store: store, bot: bot.id, task: nil, draft: draft)
                 } else if rules {
                     // Round 13, slice 4: the edit sheet with its Rules field.
-                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _, _ in true }
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _, _, _ in true }
                 } else {
                     AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
                     AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
@@ -1710,9 +1744,9 @@ extension AgentsWindow {
             Group {
                 if let bot {
                     AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store,
-                                   openList: open) { _, _, _, _, _, _ in true }
+                                   openList: open) { _, _, _, _, _, _, _ in true }
                 } else {
-                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _, _ in true }
+                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _, _, _ in true }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -2077,6 +2111,15 @@ extension AgentsWindow {
                 drawSheet(store: store, bot: tutor, dark: dark, open: .model, to: URL(fileURLWithPath: base + "-sheet-edit-model\(t).png"))
             }
             drawSheet(store: store, bot: nil, dark: false, open: .effort, to: URL(fileURLWithPath: base + "-sheet-new-effort.png"))
+            // Round 16, slice 3: the Edit sheet of an agent with its own picture (a generated test pattern, saved in
+            // this temporary folder): both picture buttons show; a still always draws the character instead.
+            if let pattern = AgentPhotoImage.testPattern(width: 320, height: 200) {
+                store.setPhoto(pattern, bot: tutor.id)
+                for dark in [false, true] {
+                    drawSheet(store: store, bot: tutor, dark: dark, open: nil, to: URL(fileURLWithPath: base + "-sheet-edit-photo\(dark ? "-dark" : "").png"))
+                }
+                store.removePhoto(bot: tutor.id)
+            }
         }
         // Round 16, slice 1: every part of the picture at list size, enlarged and large; and a moon's label in the dock.
         for dark in [false, true] {
