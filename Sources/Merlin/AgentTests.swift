@@ -572,6 +572,7 @@ extension FeatureTests {
         agentRepairA1Checks(check, mail: fakeMail, mac: fakeMac)
         agentRepairB1Checks(check, mail: fakeMail, mac: fakeMac)
         MainActor.assumeIsolated { agentR16S0Checks(check) }
+        MainActor.assumeIsolated { agentR16S1Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -6921,5 +6922,138 @@ extension FeatureTests {
         let group = AgentGroupChatView(store: store, pool: pool, groups: store.groups, groupID: UUID(), onEdit: { opened += 10 })
         group.onEdit()
         check("r16s0: the chat and group headers hand their Edit press to the closure AgentsView fills in", opened == 11)
+    }
+}
+
+// MARK: Round 16, slice 1: each agent's picture (only the sheet writes it)
+
+extension FeatureTests {
+    @MainActor static func agentR16S1Checks(_ check: (String, Bool) -> Void) {
+        typealias L = AgentAvatarLook
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-r16s1-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "merlin.r16s1.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func pool() -> AgentPool { AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d) }
+
+        // An agents.json of today (no look), a look with unknown strings, one half known, and one that is no object.
+        let id1 = UUID(), id2 = UUID(), id3 = UUID(), id4 = UUID()
+        let json = """
+        [{"id":"\(id1.uuidString)","name":"Merlin","role":"","model":"sonnet","created":0},
+         {"id":"\(id2.uuidString)","name":"Tutor","role":"physics","model":"opus","created":0,
+          "look":{"shape":"blob","colour":"plaid","eyes":"laser","accessory":"cape"}},
+         {"id":"\(id3.uuidString)","name":"Coach","role":"","model":"haiku","created":0,"look":{"shape":"cat","colour":"zzz","eyes":"wink"}},
+         {"id":"\(id4.uuidString)","name":"Odd","role":"","model":"sonnet","created":0,"look":42}]
+        """
+        let file = root.appendingPathComponent("agents.json")
+        try? Data(json.utf8).write(to: file)
+        let a = AgentBots(pool: pool(), folder: root)
+        let b = AgentBots(pool: pool(), folder: root)
+        func bot(_ s: AgentBots, _ id: UUID) -> AgentBot? { s.bots.first { $0.id == id } }
+        check("r16s1: an agents.json with no look loads every agent, with no look stored",
+              a.bots.count == 4 && bot(a, id1)?.look == nil && bot(a, id4)?.look == nil)
+        check("r16s1: an agent with no look shows the default from its id, the same in two loads",
+              bot(a, id1)?.avatar == L.derived(from: id1) && bot(b, id1)?.avatar == bot(a, id1)?.avatar
+              && L.derived(from: id1) == L.derived(from: UUID(uuidString: id1.uuidString)!))
+        // A fixed id gives fixed values in every process (hashValue would change each launch).
+        check("r16s1: the default comes from the id's bytes, the same in every launch",
+              L.derived(from: UUID(uuidString: "6F9619FF-8B86-D011-B42D-00C04FC964FF")!)
+                == L(shape: .bear, colour: .amber, eyes: .happy, accessory: .headphones))
+        check("r16s1: unknown strings load as that part of the id's default",
+              bot(a, id2)?.look == L.derived(from: id2))
+        let d3 = L.derived(from: id3)
+        check("r16s1: known parts are kept, unknown or missing parts take the default",
+              bot(a, id3)?.look == L(shape: .cat, colour: d3.colour, eyes: .wink, accessory: d3.accessory))
+        check("r16s1: a look that is no object loads as the default and drops nothing else",
+              bot(a, id4)?.avatar == L.derived(from: id4) && bot(a, id4)?.name == "Odd" && bot(a, id4)?.model == "sonnet")
+        let entries = ((try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]) ?? []
+        let first = entries.first { ($0["id"] as? String) == id1.uuidString }
+        check("r16s1: a load writes no look into agents.json for an agent that had none", first != nil && first?["look"] == nil)
+
+        // Round trip, and the default stays out of the file.
+        let picked = L(shape: .bear, colour: .pink, eyes: .sleepy, accessory: .headphones)
+        var withLook = AgentBot(id: UUID(), name: "X", role: "", model: "sonnet", created: Date(timeIntervalSinceReferenceDate: 0))
+        let plainData = (try? JSONEncoder().encode(withLook)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        withLook.look = picked
+        let back = (try? JSONEncoder().encode(withLook)).flatMap { try? JSONDecoder().decode(AgentBot.self, from: $0) }
+        check("r16s1: a look survives encode and decode", back?.look == picked && back == withLook)
+        check("r16s1: an agent with no look encodes no \"look\" key", !plainData.isEmpty && !plainData.contains("\"look\""))
+        let enc = (try? JSONEncoder().encode(picked)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("r16s1: a look is saved as four strings", ["\"bear\"", "\"pink\"", "\"sleepy\"", "\"headphones\""].allSatisfy { enc.contains($0) })
+
+        // The sheet's write: only a change writes; it reloads; the default is never written by a plain save.
+        guard let tutor = bot(a, id1) else { check("r16s1: the agent exists", false); return }
+        let before = (try? Data(contentsOf: file)) ?? Data()
+        a.setLook(tutor.avatar, bot: tutor.id)
+        check("r16s1: saving the look shown now writes nothing", bot(a, id1)?.look == nil && ((try? Data(contentsOf: file)) ?? Data()) == before)
+        a.setLook(picked, bot: tutor.id)
+        check("r16s1: the sheet's look is saved and loads again", bot(a, id1)?.look == picked && bot(AgentBots(pool: pool(), folder: root), id1)?.look == picked)
+
+        // Different ids give different defaults; every part is used.
+        let sample = (0..<200).map { _ in L.derived(from: UUID()) }
+        check("r16s1: the default differs between agents (200 ids)",
+              Set(sample).count > 150 && Set(sample.map(\.shape)).count == L.Shape.allCases.count
+              && Set(sample.map(\.colour)).count == L.Colour.allCases.count && Set(sample.map(\.eyes)).count == L.Eyes.allCases.count
+              && Set(sample.map(\.accessory)).count == L.Accessory.allCases.count)
+        check("r16s1: at least 6 shapes, 8 colours, 6 eyes, 6 accessories and none",
+              L.Shape.allCases.count >= 6 && L.Colour.allCases.count >= 8 && L.Eyes.allCases.count >= 6
+              && L.Accessory.allCases.count >= 7 && L.Accessory.allCases.contains(.none))
+        var g = SystemRandomNumberGenerator()
+        check("r16s1: Randomize always gives another look", (0..<50).allSatisfy { _ in picked.randomized(using: &g) != picked })
+
+        // The colours: the edge reads in both themes, the eyes read on the body, text in the colour is 4.5:1.
+        let lightCanvas = Theme.canvas.light, darkCanvas = Theme.canvas.dark
+        check("r16s1: every colour's edge is 3:1 on the window, light and dark", L.Colour.allCases.allSatisfy { c in
+            AccentTheme.contrast(c.deep, lightCanvas) >= 3 && AccentTheme.contrast(c.fill(dark: true), darkCanvas) >= 3 })
+        check("r16s1: the eyes are 3:1 on the body in both themes", L.Colour.allCases.allSatisfy { c in
+            AccentTheme.contrast(c.deep, c.fill(dark: false)) >= 3 && AccentTheme.contrast(c.deep, c.fill(dark: true)) >= 3 })
+        check("r16s1: an agent's text colour is 4.5:1 on the window in both themes", L.Colour.allCases.allSatisfy { c in
+            AccentTheme.contrast(AccentTheme(hue: c.hue).text(dark: false), lightCanvas) >= 4.5
+                && AccentTheme.contrast(AccentTheme(hue: c.hue).text(dark: true), darkCanvas) >= 4.5 })
+
+        // The sheet's buttons.
+        check("r16s1: each choice is a button named \"Part: Choice\"",
+              AgentLookEditor.label("Shape", L.Shape.round.title) == "Shape: Round"
+              && AgentLookEditor.label("Colour", L.Colour.teal.title) == "Colour: Teal"
+              && AgentLookEditor.label("Eyes", L.Eyes.sleepy.title) == "Eyes: Sleepy"
+              && AgentLookEditor.label("Accessory", L.Accessory.none.title) == "Accessory: None")
+
+        // Never in a prompt; no tool has a look parameter; only the sheet writes it.
+        let plainBot = AgentBot(id: UUID(), name: "Physics tutor", role: "explains physics", model: "sonnet", created: Date())
+        var lookBot = plainBot
+        lookBot.look = picked
+        let p1 = AgentBots.prompt(task: "explain forces", bot: plainBot, chat: [], others: [plainBot])
+        let p2 = AgentBots.prompt(task: "explain forces", bot: lookBot, chat: [], others: [lookBot])
+        check("r16s1: the prompt is the same with or without a look, and holds no look value",
+              p1 == p2 && !["headphones", "sleepy", "bear", "pink"].contains { p2.lowercased().contains($0) })
+        let lookWords: Set<String> = ["look", "avatar", "picture", "shape", "colour", "color", "eyes", "accessory"]
+        func keys(_ v: Any) -> [String] {
+            if let d = v as? [String: Any] { return d.keys.map { $0 } + d.values.flatMap(keys) }
+            if let a = v as? [Any] { return a.flatMap(keys) }
+            return []
+        }
+        let toolProps = AgentTools.list.flatMap { t -> [String] in
+            guard let schema = t["inputSchema"] as? [String: Any], let props = schema["properties"] else { return [] }
+            return keys(props)
+        }
+        check("r16s1: no tool has a look parameter", !toolProps.isEmpty && !toolProps.contains { lookWords.contains($0.lowercased()) })
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let sources = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".swift") && $0 != "AgentTests.swift" }
+        var writers: Set<String> = [], setters: Set<String> = [], readers: Set<String> = []
+        for f in sources {
+            guard let t = try? String(contentsOf: dir.appendingPathComponent(f), encoding: .utf8) else { continue }
+            if t.contains("setLook(") { writers.insert(f) }
+            if t.range(of: #"\.look\s*=[^=]"#, options: .regularExpression) != nil { setters.insert(f) }
+            if t.contains(".avatar") || t.contains(".look") || t.contains("AgentAvatarLook") { readers.insert(f) }
+        }
+        check("r16s1: only the sheet (and its pictures) call setLook", sources.count > 20 && writers == ["AgentBots.swift", "AgentsWindow.swift"])
+        check("r16s1: only setLook assigns a look", setters == ["AgentBots.swift"])
+        check("r16s1: no tool, suggestion, routine, group store, pool, loop or review path reads the look",
+              readers.isDisjoint(with: ["AgentTools.swift", "AgentSuggest.swift", "AgentSchedule.swift", "AgentGroups.swift", "AgentPool.swift",
+                                        "AgentLoop.swift", "AgentReview.swift", "AgentAsk.swift", "AgentTaught.swift", "AgentMemory.swift"]))
     }
 }

@@ -10,21 +10,20 @@ struct AgentGroupDraft: Identifiable {
     let editing: UUID?
 }
 
-/// Up to three member marks, overlapping (the group's mark in the sidebar and the chat header).
+/// The first two members' marks, overlapping on a diagonal (the group's mark in the sidebar and the chat header).
+/// Round 16: two pictures read at this size; a third made a cluttered pile.
 struct AgentGroupMarks: View {
     let bots: [AgentBot]
     var size: CGFloat = 28
     var jobs: [UUID: AgentJobView] = [:]
 
     var body: some View {
-        let shown = Array(bots.prefix(3))
-        let small = size * 0.66
+        let shown = Array(bots.prefix(2))
+        let small = size * 0.7
         ZStack(alignment: .topLeading) {
             ForEach(Array(shown.enumerated()), id: \.element.id) { i, b in
                 AgentMark(bot: b, job: jobs[b.id], size: small)
-                    .background(Ink.low, in: RoundedRectangle(cornerRadius: small * 0.3 + 1.5, style: .continuous).inset(by: -1.5))
-                    .offset(x: CGFloat(i) * (size - small) / CGFloat(max(shown.count - 1, 1)),
-                            y: CGFloat(i % 2) * (size - small))
+                    .offset(x: CGFloat(i) * (size - small), y: CGFloat(i) * (size - small))
             }
         }
         .frame(width: size, height: size, alignment: .topLeading)
@@ -266,7 +265,7 @@ struct AgentGroupChatView: View {
                     if let cards = m.cards, !cards.isEmpty {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8, alignment: .top), GridItem(.flexible(), alignment: .top)], alignment: .leading, spacing: 8) {
                             ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in
-                                AgentCardView(card: c, open: AgentChatView.cardAction(c, pool: pool)).merlinArrival(index: i, play: play)
+                                AgentCardView(card: c, open: AgentChatView.cardAction(c, pool: pool), bot: AgentCardView.askedBot(c, in: store.bots)).merlinArrival(index: i, play: play)
                             }
                         }
                     }

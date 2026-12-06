@@ -142,7 +142,9 @@ struct EdgeAgentHub: View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(sats.enumerated()), id: \.element.id) { i, job in
                 let at = EdgePanelLayout.agentSatelliteCentre(i, of: sats.count)
-                EdgeAgentSatellite(job: job, palette: p) { model.tapAgents(select: job.botID) }
+                EdgeAgentSatellite(job: job, bot: job.botID.flatMap { id in AgentBots.shared?.bots.first { $0.id == id } }, palette: p) {
+                    model.tapAgents(select: job.botID)
+                }
                     .position(x: at.x, y: at.y)
                     // motion.dev "spring pop": a new agent's moon springs out of the orb; an ended one shrinks back in.
                     .transition(.scale(scale: 0.2, anchor: .center).combined(with: .opacity))
@@ -248,6 +250,8 @@ private struct EdgeHubRing: View {
 /// A small moon: one agent's state colour. A hover shows its name and step line beside it.
 private struct EdgeAgentSatellite: View {
     let job: AgentJobView
+    /// The chat agent that runs it (nil: a job of the quick loop): its picture shows in the hover label.
+    let bot: AgentBot?
     let palette: DockPalette
     let action: () -> Void
     @State private var hovering = false
@@ -267,16 +271,7 @@ private struct EdgeAgentSatellite: View {
         .buttonStyle(EdgePressStyle(scale: 0.9))
         .overlay(alignment: .trailing) {
             if hovering {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(job.name).font(.geist(11, .semibold)).foregroundStyle(.primary)
-                    Text(job.step).font(.geist(10)).foregroundStyle(.secondary)
-                }
-                .lineLimit(1)
-                .frame(maxWidth: 170, alignment: .leading)
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.baseDarkColor.opacity(0.94)))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.hairlineColor, lineWidth: 1))
-                .fixedSize()
+                EdgeAgentLabel(job: job, bot: bot, palette: palette)
                 .offset(x: -(size + 6))
                 .allowsHitTesting(false)
                 .transition(.opacity)
@@ -306,5 +301,29 @@ private struct EdgeAgentSatellite: View {
         case .done: Image(systemName: "checkmark").font(.system(size: 6, weight: .heavy)).foregroundStyle(palette.accentColor)
         case .stopped, .failed: Circle().fill(Color.gray.opacity(0.7)).frame(width: 4, height: 4)
         }
+    }
+}
+
+/// A moon's hover label: the agent's picture (round 16), then the job's name and step line.
+struct EdgeAgentLabel: View {
+    let job: AgentJobView
+    let bot: AgentBot?
+    let palette: DockPalette
+
+    var body: some View {
+        HStack(spacing: 7) {
+            // The label is always on the dock's dark base, whatever the dock's own scheme.
+            if let bot { AgentAvatar(look: bot.avatar, size: 24).environment(\.colorScheme, .dark) }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(job.name).font(.geist(11, .semibold)).foregroundStyle(.primary)
+                Text(job.step).font(.geist(10)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .frame(maxWidth: 170, alignment: .leading)
+        }
+        .padding(.leading, bot == nil ? 8 : 5).padding(.trailing, 8).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.baseDarkColor.opacity(0.94)))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(palette.hairlineColor, lineWidth: 1))
+        .fixedSize()
     }
 }

@@ -58,11 +58,12 @@ extension Notification.Name {
 
 // MARK: Look
 
-/// An agent's mark: a symbol that fits its role, and a colour of its own (both from the agent, so they never change).
+/// An agent's colour for text and marks (its name in a group, its step line, a chip): the colour of its picture
+/// (`AgentAvatarLook`), at 4.5:1 on the window in both themes.
 struct AgentLook: Equatable {
-    let symbol: String
     let color: Color
 
+    /// The result cards' colours (`AgentCardView.style`), not an agent's.
     static let palette: [Color] = [
         Color(red: 0.36, green: 0.52, blue: 0.95), // blue
         Color(red: 0.20, green: 0.66, blue: 0.56), // teal
@@ -71,32 +72,8 @@ struct AgentLook: Equatable {
         Color(red: 0.90, green: 0.36, blue: 0.48), // rose
         Color(red: 0.42, green: 0.66, blue: 0.28), // green
     ]
-    /// Role words → symbol (the first match wins).
-    static let roleSymbols: [(words: [String], symbol: String)] = [
-        (["physics", "science", "chemistry"], "atom"),
-        (["math", "maths", "algebra", "calculus"], "function"),
-        (["email", "mail", "inbox"], "envelope.fill"),
-        (["message", "text", "whatsapp", "chat"], "bubble.left.and.bubble.right.fill"),
-        (["essay", "write", "writing", "draft"], "pencil.line"),
-        (["note", "notes", "summar"], "note.text"),
-        (["calendar", "schedule", "plan"], "calendar"),
-        (["research", "source", "web", "news"], "globe.americas.fill"),
-        (["code", "coding", "python", "program"], "chevron.left.forwardslash.chevron.right"),
-        (["music", "song", "spotify"], "music.note"),
-        (["econom", "money", "finance", "budget"], "chart.line.uptrend.xyaxis"),
-        (["tutor", "teach", "study", "school", "homework"], "graduationcap.fill"),
-        (["travel", "trip"], "airplane"),
-    ]
-    static let spare = ["bolt.fill", "leaf.fill", "flame.fill", "star.fill", "moon.stars.fill", "hare.fill", "puzzlepiece.fill", "lightbulb.fill"]
 
-    static func of(_ bot: AgentBot) -> AgentLook {
-        // A steady number from the id (Swift's hashValue changes each launch).
-        let seed = bot.id.uuidString.unicodeScalars.reduce(UInt32(7)) { $0 &* 31 &+ $1.value }
-        if bot.name == AgentBot.defaultName { return AgentLook(symbol: "sparkles", color: Ink.accent) }
-        let words = (bot.role + " " + bot.name).lowercased()
-        let symbol = roleSymbols.first { $0.words.contains { words.contains($0) } }?.symbol ?? spare[Int(seed % UInt32(spare.count))]
-        return AgentLook(symbol: symbol, color: palette[Int(seed % UInt32(palette.count))])
-    }
+    static func of(_ bot: AgentBot) -> AgentLook { AgentLook(color: Color(nsColor: bot.avatar.colour.text)) }
 
     /// The orb that fits what the agent does now.
     static func orbState(_ job: AgentJobView) -> Orb.State {
@@ -109,24 +86,21 @@ struct AgentLook: Equatable {
     }
 }
 
-/// The agent's mark: its symbol on a soft tile, or its thinking orb while it works.
+/// The agent's mark: its picture, or its thinking orb on a soft tile while it works.
 struct AgentMark: View {
     let bot: AgentBot
     let job: AgentJobView?
     var size: CGFloat = 30
 
     var body: some View {
-        let look = AgentLook.of(bot)
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                .fill(look.color.opacity(job == nil ? 0.16 : 0.10))
             if let job {
+                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                    .fill(AgentLook.of(bot).color.opacity(0.10))
                 ThinkingOrb(state: AgentLook.orbState(job), size: size * 0.78, speed: job.state == .waiting ? 0.4 : 1.0)
                     .transition(.opacity)
             } else {
-                Image(systemName: look.symbol)
-                    .font(.system(size: size * 0.44, weight: .semibold))
-                    .foregroundStyle(look.color)
+                AgentAvatar(look: bot.avatar, size: size)
                     .transition(.opacity)
             }
         }
@@ -210,16 +184,18 @@ struct AgentsView: View {
         } message: {
             Text("The agents and their own chats stay. This can't be undone.")
         }
-        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules in
+        .sheet(isPresented: $creating) { AgentEditSheet(title: "New agent", bot: nil) { name, role, model, effort, rules, look in
             guard AgentRules.problem(rules) == nil, let b = store.create(name: name, role: role, model: model) else { return false }
             store.setEffort(effort, bot: b.id)
+            store.setLook(look, bot: b.id)
             _ = store.setRules(rules, bot: b.id)
             selected = b.id
             return true
         } }
-        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules in
+        .sheet(item: $renaming) { b in AgentEditSheet(title: "Edit \(b.name)", bot: b, store: store) { name, role, model, effort, rules, look in
             guard AgentRules.problem(rules) == nil, store.update(b.id, name: name, role: role, model: model) else { return false }
             store.setEffort(effort, bot: b.id)
+            store.setLook(look, bot: b.id)
             return store.setRules(rules, bot: b.id) == nil
         } }
         .confirmationDialog("Delete the agent “\(deleting?.name ?? "")” and its chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
@@ -907,7 +883,7 @@ struct AgentChatView: View {
     private func cardGrid(_ cards: [AgentCard], play: Bool) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 8, alignment: .top), GridItem(.flexible(), alignment: .top)], alignment: .leading, spacing: 8) {
             ForEach(Array(cards.enumerated()), id: \.element.id) { i, c in
-                AgentCardView(card: c, open: action(for: c)).merlinArrival(index: i, play: play)
+                AgentCardView(card: c, open: action(for: c), bot: AgentCardView.askedBot(c, in: store.bots)).merlinArrival(index: i, play: play)
             }
         }
     }
@@ -1127,6 +1103,15 @@ private struct AgentSuggestionCard: View {
 struct AgentCardView: View {
     let card: AgentCard
     let open: (() -> Void)?
+    /// For an "Asked <agent>" card: that agent, so the card shows its picture (`askedBot`).
+    var bot: AgentBot? = nil
+
+    /// The agent an "Asked <name>" card names (the card keeps only its title), if it still exists.
+    static func askedBot(_ card: AgentCard, in bots: [AgentBot]) -> AgentBot? {
+        guard card.kind == "agent", card.title.hasPrefix("Asked ") else { return nil }
+        let name = card.title.dropFirst("Asked ".count).trimmingCharacters(in: .whitespaces)
+        return bots.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
 
     static func style(_ kind: String) -> (symbol: String, color: Color) {
         let p = AgentLook.palette
@@ -1158,9 +1143,13 @@ struct AgentCardView: View {
     private var face: some View {
         let s = Self.style(card.kind)
         return HStack(alignment: .top, spacing: 10) {
-            Image(systemName: s.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(s.color)
-                .frame(width: 28, height: 28)
-                .background(s.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if let bot {
+                AgentAvatar(look: bot.avatar, size: 28)
+            } else {
+                Image(systemName: s.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(s.color)
+                    .frame(width: 28, height: 28)
+                    .background(s.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(card.title).font(Font.geist(12.5, .semibold)).foregroundStyle(Ink.onSurface).lineLimit(1)
                 if !card.subtitle.isEmpty {
@@ -1187,15 +1176,17 @@ private struct AgentEditSheet: View {
     let bot: AgentBot?
     /// The store of an agent being edited: its memory shows in the sheet. Nil for a new agent.
     var store: AgentBots? = nil
-    /// (name, role, model, effort (nil: Automatic), rules text) → saved? (false: the name is empty or in use, or the
-    /// rules are too long).
-    let save: (String, String, String, String?, String) -> Bool
+    /// (name, role, model, effort (nil: Automatic), rules text, picture) → saved? (false: the name is empty or in use,
+    /// or the rules are too long).
+    let save: (String, String, String, String?, String, AgentAvatarLook) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var role = ""
     @State private var model = "sonnet"
     @State private var effort: String?
     @State private var rules = ""
+    /// The picture: the agent's own, or for a new agent a fresh one (saved with Create).
+    @State private var look: AgentAvatarLook
     @State private var problem = false
     /// The open list (nil: none) and its highlighted row.
     @State private var open: AgentSheetList?
@@ -1205,7 +1196,7 @@ private struct AgentEditSheet: View {
 
     /// `openList`: a still picture's open list (off screen only); the window always starts closed.
     init(title: String, bot: AgentBot?, store: AgentBots? = nil, openList: AgentSheetList? = nil,
-         save: @escaping (String, String, String, String?, String) -> Bool) {
+         save: @escaping (String, String, String, String?, String, AgentAvatarLook) -> Bool) {
         self.title = title
         self.bot = bot
         self.store = store
@@ -1215,6 +1206,7 @@ private struct AgentEditSheet: View {
         let m = bot?.model ?? "sonnet"
         _model = State(initialValue: m)
         _effort = State(initialValue: bot?.effort)
+        _look = State(initialValue: bot?.avatar ?? AgentAvatarLook.derived(from: UUID()))
         _open = State(initialValue: openList)
         _highlight = State(initialValue: openList.map { AgentSheetList.selectedIndex($0, model: m, effort: bot?.effort) } ?? 0)
     }
@@ -1222,6 +1214,7 @@ private struct AgentEditSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(Font.geist(16, .semibold))
+            AgentLookEditor(look: $look)
             TextField("Name (for example: Physics tutor)", text: $name).textFieldStyle(.roundedBorder)
                 .disabled(bot?.name == AgentBot.defaultName)
             TextField("Role, optional (for example: explains physics step by step)", text: $role).textFieldStyle(.roundedBorder)
@@ -1243,7 +1236,7 @@ private struct AgentEditSheet: View {
                 // While a list is open, Return and Escape belong to the list.
                 Button("Cancel") { dismiss() }.keyboardShortcut(open == nil ? .cancelAction : nil)
                 Button(bot == nil ? "Create" : "Save") {
-                    if save(name, role, model, effort, rules) { dismiss() } else { problem = true }
+                    if save(name, role, model, effort, rules, look) { dismiss() } else { problem = true }
                 }
                 .keyboardShortcut(open == nil ? .defaultAction : nil)
             }
@@ -1671,7 +1664,7 @@ extension AgentsWindow {
                     AgentTeachSheet(store: store, bot: bot.id, task: nil, draft: draft)
                 } else if rules {
                     // Round 13, slice 4: the edit sheet with its Rules field.
-                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _ in true }
+                    AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store) { _, _, _, _, _, _ in true }
                 } else {
                     AgentTaughtSection(store: store, bot: bot.id).padding(20).frame(width: 400)
                     AgentTeachSheet(store: store, bot: bot.id, task: store.taught(bot.id).first)
@@ -1703,9 +1696,9 @@ extension AgentsWindow {
             Group {
                 if let bot {
                     AgentEditSheet(title: "Edit \(bot.name)", bot: store.bots.first { $0.id == bot.id } ?? bot, store: store,
-                                   openList: open) { _, _, _, _, _ in true }
+                                   openList: open) { _, _, _, _, _, _ in true }
                 } else {
-                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _ in true }
+                    AgentEditSheet(title: "New agent", bot: nil, openList: open) { _, _, _, _, _, _ in true }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -1798,6 +1791,66 @@ extension AgentsWindow {
         return (true, Int(worst * 1000))
     }
 
+    /// Round 16, slice 1: a sheet of pictures. Each row shows every choice of one part; the 28 pt rows are also drawn
+    /// three times larger, pixel for pixel at 2x, to check them at list size.
+    @MainActor private static func drawAvatars(dark: Bool, to out: URL) {
+        typealias L = AgentAvatarLook
+        let colours = L.Colour.allCases
+        let shapes = L.Shape.allCases.enumerated().map { i, v in L(shape: v, colour: colours[i % 8], eyes: .dots, accessory: .none) }
+        let eyes = L.Eyes.allCases.enumerated().map { i, v in L(shape: .round, colour: colours[(i + 2) % 8], eyes: v, accessory: .none) }
+        let acc = L.Accessory.allCases.enumerated().map { i, v in L(shape: L.Shape.allCases[i % 7], colour: colours[(i + 4) % 8], eyes: L.Eyes.allCases[i % 6], accessory: v) }
+        let tints = colours.map { L(shape: .round, colour: $0, eyes: .dots, accessory: .none) }
+        func enlarged(_ l: L) -> some View {
+            let r = ImageRenderer(content: AgentAvatar(look: l, size: 28).environment(\.colorScheme, dark ? .dark : .light))
+            r.scale = 2
+            return Image(nsImage: r.nsImage ?? NSImage()).interpolation(.none).resizable().frame(width: 84, height: 84)
+        }
+        func line(_ looks: [L], size: CGFloat) -> some View {
+            HStack(spacing: size < 40 ? 14 : 18) { ForEach(Array(looks.enumerated()), id: \.offset) { _, l in AgentAvatar(look: l, size: size) } }
+        }
+        let view = ThemedRoot {
+            VStack(alignment: .leading, spacing: 14) {
+                line(shapes, size: 28); line(eyes, size: 28); line(acc, size: 28); line(tints, size: 28)
+                HStack(spacing: 6) { ForEach(Array((shapes + acc.suffix(3)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
+                HStack(spacing: 6) { ForEach(Array((eyes + acc.prefix(4)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
+                line(shapes, size: 96); line(acc, size: 96); line(eyes, size: 96)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Ink.surface)
+        }
+        snap(view, size: NSSize(width: 900, height: 820), dark: dark, to: out)
+    }
+
+    /// Round 16, slice 1: the dock's moon labels (always on the dock's dark base).
+    private static func drawEdgeLabels(_ rows: [(AgentJobView, AgentBot?)], dark: Bool, to out: URL) {
+        let view = ThemedRoot {
+            VStack(alignment: .trailing, spacing: 10) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, r in EdgeAgentLabel(job: r.0, bot: r.1, palette: .standard) }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: DockPalette.standard.base))
+        }
+        snap(view, size: NSSize(width: 300, height: 170), dark: dark, to: out)
+    }
+
+    private static func snap<V: View>(_ view: V, size: NSSize, dark: Bool, to out: URL) {
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = host.appearance
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out)
+        }
+        print("AGENTSSHOT \(out.path)")
+    }
+
     static func renderShot(to url: URL) -> Never {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("merlin-agents-shot-\(UUID().uuidString)")
         let d = UserDefaults(suiteName: "merlin.agents.shot")!
@@ -1809,6 +1862,21 @@ extension AgentsWindow {
         let helper = store.create(name: "Email helper", role: "drafts my emails", model: "haiku")
         if let tutor { store.setEffort("high", bot: tutor.id) }
         let essay = store.create(name: "Essay coach", role: "reads my essay drafts", model: "opus")
+        // Round 16, slice 1: three more agents (idle, so the list shows their pictures), and a look for each agent, set
+        // as the sheet saves it, so every picture shows a different one.
+        let music = store.create(name: "Music finder", role: "finds songs for my mood", model: "haiku")
+        let coder = store.create(name: "Code buddy", role: "helps with my Python homework", model: "sonnet")
+        let trip = store.create(name: "Trip planner", role: "plans weekend trips", model: "sonnet")
+        let looks: [(AgentBot?, AgentAvatarLook)] = [
+            (store.defaultBot, AgentAvatarLook(shape: .round, colour: .lime, eyes: .bright, accessory: .sprout)),
+            (tutor, AgentAvatarLook(shape: .square, colour: .blue, eyes: .dots, accessory: .glasses)),
+            (helper, AgentAvatarLook(shape: .ghost, colour: .violet, eyes: .happy, accessory: .none)),
+            (essay, AgentAvatarLook(shape: .cat, colour: .coral, eyes: .sleepy, accessory: .crown)),
+            (music, AgentAvatarLook(shape: .bear, colour: .pink, eyes: .wink, accessory: .headphones)),
+            (coder, AgentAvatarLook(shape: .hex, colour: .teal, eyes: .wide, accessory: .antenna)),
+            (trip, AgentAvatarLook(shape: .pill, colour: .amber, eyes: .dots, accessory: .bow)),
+        ]
+        for (b, l) in looks { if let b { store.setLook(l, bot: b.id) } }
         if let m = store.defaultBot {
             store.debugAppend(.user, "what do I have this week for physics?", to: m.id)
             store.debugAppend(.agent, "Your teacher wants **chapter 4** read by Monday, and the physics test is on **Thursday at 10:00**. I put both in your Physics note.",
@@ -1955,6 +2023,21 @@ extension AgentsWindow {
             }
             drawSheet(store: store, bot: nil, dark: false, open: .effort, to: URL(fileURLWithPath: base + "-sheet-new-effort.png"))
         }
+        // Round 16, slice 1: every part of the picture at list size, enlarged and large; and a moon's label in the dock.
+        for dark in [false, true] {
+            let t = dark ? "-dark" : ""
+            MainActor.assumeIsolated { drawAvatars(dark: dark, to: URL(fileURLWithPath: base + "-avatars\(t).png")) }
+            if let tutor, let music {
+                var a = AgentPool.fixtures[0]; a.botID = tutor.id; a.name = "Chapter 4 summary"; a.step = "Reading: Physics"
+                var b = AgentPool.fixtures[0]; b.botID = music.id; b.name = "Study playlist"; b.step = "Searching: calm piano"
+                drawEdgeLabels([(a, store.bots.first { $0.id == tutor.id }), (b, store.bots.first { $0.id == music.id }), (AgentPool.fixtures[1], nil)],
+                               dark: dark, to: URL(fileURLWithPath: base + "-edge\(t).png"))
+            }
+        }
+        // The list with every agent idle, so all seven pictures show (drawn last: it clears the jobs).
+        pool.debugShow([])
+        draw(music?.id, dark: false, to: URL(fileURLWithPath: base + "-roster.png"))
+        draw(music?.id, dark: true, to: URL(fileURLWithPath: base + "-roster-dark.png"))
         try? FileManager.default.removeItem(at: dir)
         d.removePersistentDomain(forName: "merlin.agents.shot")
         exit(0)

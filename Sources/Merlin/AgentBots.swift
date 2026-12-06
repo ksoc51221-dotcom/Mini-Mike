@@ -33,8 +33,12 @@ struct AgentBot: Identifiable, Codable, Equatable {
     /// The effort Merlin picked in the sheet: "low", "medium" or "high"; nil: Automatic (`autoEffort`). Only the sheet
     /// sets it. Optional: older files lack it.
     var effort: String? = nil
+    /// Round 16, slice 1: the picture Merlin picked in the sheet (`AgentAvatarLook`); nil: the steady default from the id
+    /// (`avatar`). Only the sheet writes it (`AgentBots.setLook`); no tool, suggestion, routine, group or prompt reads it.
+    /// Optional: older files lack it.
+    var look: AgentAvatarLook? = nil
 
-    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited, rulesUnchecked, effort }
+    enum CodingKeys: String, CodingKey { case id, name, role, model, created, taught, rules, roleEdited, rulesUnchecked, effort, look }
 
     static let defaultName = "Merlin"
     /// In the sheet's order: deepest first.
@@ -94,6 +98,11 @@ extension AgentBot {
         rulesUnchecked = (try? c.decodeIfPresent(Bool.self, forKey: .rulesUnchecked)) == true ? true : nil
         // An unknown effort loads as Automatic.
         effort = (try? c.decodeIfPresent(String.self, forKey: .effort)).flatMap { AgentBot.efforts.contains($0) ? $0 : nil }
+        // Round 16, slice 1: each part of the picture on its own; an unknown or missing part is that part of the id's
+        // default, and a look that is no object at all is the default (a picture never drops the agent).
+        if c.contains(.look), (try? c.decodeNil(forKey: .look)) != true, let raw = try? c.decode(AgentAvatarLook.Raw.self, forKey: .look) {
+            look = AgentAvatarLook(raw: raw, fallback: .derived(from: id))
+        } else { look = nil }
     }
 }
 
@@ -322,6 +331,18 @@ final class AgentBots: ObservableObject {
         let e = effort.flatMap { AgentBot.efforts.contains($0) ? $0 : nil }
         guard bots[i].effort != e else { return true }
         bots[i].effort = e
+        saveBots()
+        return true
+    }
+
+    /// Round 16, slice 1: the agent's picture. Only the agent's sheet calls this; no tool, suggestion, routine or group
+    /// does, and the look never goes into a prompt. A look equal to the one shown now writes nothing (so an agent keeps
+    /// its id default until Merlin picks another).
+    @discardableResult
+    func setLook(_ look: AgentAvatarLook, bot: UUID) -> Bool {
+        guard let i = bots.firstIndex(where: { $0.id == bot }) else { return false }
+        guard bots[i].avatar != look else { return true }
+        bots[i].look = look
         saveBots()
         return true
     }
