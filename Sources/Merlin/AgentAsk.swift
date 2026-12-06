@@ -18,6 +18,8 @@ struct AgentAskReply: Equatable {
     var text: String
     var isError: Bool
     var marks: AgentMarks? = nil
+    /// The agent that was asked and ran (nil: none ran). Its "Asked …" card keeps this id for its picture.
+    var agentID: UUID? = nil
 }
 
 /// A caller as the pool sees it at the moment it asks (`AgentPool.askInfo`).
@@ -151,7 +153,7 @@ extension AgentBots {
         return onMain {
             let job = w.ended!, b = w.bot!
             let marks = pool.takeMarks(job.id)
-            guard !cancelled() else { return AgentAskReply(text: "This request was stopped.", isError: true, marks: marks) }
+            guard !cancelled() else { return AgentAskReply(text: "This request was stopped.", isError: true, marks: marks, agentID: b.id) }
             // The app's own line (outside the data): a step that needed Merlin's yes and didn't get it, a stop, a failure.
             let held = messages(b.id).filter { $0.jobID == job.id && ($0.approval?.outcome == .refused || $0.approval?.outcome == .noAnswer) }.count
             let name = AgentAsk.clean(b.name)
@@ -164,7 +166,7 @@ extension AgentBots {
                 head = "Not done: \(name) failed."
             }
             let text = (head.map { $0 + "\n" } ?? "") + AgentAsk.wrap(b.name, "result", job.result ?? job.step)
-            return AgentAskReply(text: text, isError: false, marks: marks)
+            return AgentAskReply(text: text, isError: false, marks: marks, agentID: b.id)
         }
     }
 

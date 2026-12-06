@@ -53,6 +53,8 @@ final class AgentTools {
     /// Round 13, slice 2: asks another chat agent by name and waits for its answer: (name, task, this run's marks) →
     /// the reply (the app's header, the answer as data, the callee's marks). Set by the pool. Nil: no `ask_agent` tool.
     var askAgent: ((String, String, AgentMarks) -> AgentAskReply)?
+    /// The agent the last `ask_agent` call reached (from the reply, never from the typed name): its card keeps the id.
+    private(set) var askedAgentID: UUID?
     /// The newest messages of an agent's chat: (name, how many) → the text under the app's header. Nil: no tool.
     var readAgentChat: ((String, Int) -> AgentToolResult)?
     /// The memory slice: searches this run's own agent's chat and archive: (query) → the hits under the app's header,
@@ -795,6 +797,7 @@ final class AgentTools {
             guard !name.isEmpty, !task.isEmpty else { return AgentToolResult(text: "ask_agent needs the agent's name and the task.", isError: true) }
             onStep?("Asking \(name)")
             let r = ask(name, task, marks)
+            askedAgentID = r.agentID
             // The asked agent's marks come back: what it read counts as read in this run too.
             if let m = r.marks { inheritMarks(m); if m.web || m.personal { readInRun = true }; if m.personal { privateReadInRun = true; personalReadInRun = true } }
             guard !cancelled else { return AgentToolResult(text: "This request was stopped.", isError: true) }
@@ -1304,7 +1307,7 @@ final class AgentTools {
             let lines = text.split(separator: "\n").map(String.init)
             var first = lines.first?.hasPrefix("[From agent ") == true ? (lines.dropFirst().first ?? "") : (lines.first ?? "")
             if first.hasPrefix("│ ") { first = String(first.dropFirst(2)) }
-            addCard(AgentCard(kind: "agent", title: "Asked \(str("name"))", subtitle: AgentPool.firstLine(first), detail: ""))
+            addCard(AgentCard(kind: "agent", title: "Asked \(str("name"))", subtitle: AgentPool.firstLine(first), detail: "", agentID: askedAgentID))
         case "message_send":
             addCard(AgentCard(kind: "message", title: str("to"), subtitle: "Messages", detail: (args["text"] as? String) ?? ""))
         case "whatsapp_send":

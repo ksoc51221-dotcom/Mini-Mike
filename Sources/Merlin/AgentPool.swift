@@ -137,6 +137,9 @@ struct AgentCard: Codable, Equatable, Identifiable {
     var note: String? = nil
     /// A web address or a file path to open on a click.
     var url: String? = nil
+    /// An "Asked <agent>" card (`kind == "agent"`): the id of the agent that answered, so the card shows its picture
+    /// after a rename. Nil on older cards: they show the plain symbol (never a match by name).
+    var agentID: UUID? = nil
 
     static let maxDetail = 200
 }

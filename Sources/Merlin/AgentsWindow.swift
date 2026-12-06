@@ -1109,11 +1109,11 @@ struct AgentCardView: View {
     /// For an "Asked <agent>" card: that agent, so the card shows its picture (`askedBot`).
     var bot: AgentBot? = nil
 
-    /// The agent an "Asked <name>" card names (the card keeps only its title), if it still exists.
+    /// The agent of an "Asked <name>" card, by the id the card saved (`AgentCard.agentID`), if it still exists. An
+    /// older card with no id gets nil (the plain symbol): a name may now belong to another agent.
     static func askedBot(_ card: AgentCard, in bots: [AgentBot]) -> AgentBot? {
-        guard card.kind == "agent", card.title.hasPrefix("Asked ") else { return nil }
-        let name = card.title.dropFirst("Asked ".count).trimmingCharacters(in: .whitespaces)
-        return bots.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        guard card.kind == "agent", let id = card.agentID else { return nil }
+        return bots.first { $0.id == id }
     }
 
     static func style(_ kind: String) -> (symbol: String, color: Color) {
@@ -1803,6 +1803,8 @@ extension AgentsWindow {
         let eyes = L.Eyes.allCases.enumerated().map { i, v in L(shape: .round, colour: colours[(i + 2) % 8], eyes: v, accessory: .none) }
         let acc = L.Accessory.allCases.enumerated().map { i, v in L(shape: L.Shape.allCases[i % 7], colour: colours[(i + 4) % 8], eyes: L.Eyes.allCases[i % 6], accessory: v) }
         let tints = colours.map { L(shape: .round, colour: $0, eyes: .dots, accessory: .none) }
+        // Repair 1: the seventh shape (Peak) with every accessory, so each one is seen to sit on it.
+        let peaks = L.Accessory.allCases.enumerated().map { i, v in L(shape: .peak, colour: colours[(i + 1) % 8], eyes: L.Eyes.allCases[i % 6], accessory: v) }
         func enlarged(_ l: L) -> some View {
             let r = ImageRenderer(content: AgentAvatar(look: l, size: 28).environment(\.colorScheme, dark ? .dark : .light))
             r.scale = 2
@@ -1817,12 +1819,13 @@ extension AgentsWindow {
                 HStack(spacing: 6) { ForEach(Array((shapes + acc.suffix(3)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
                 HStack(spacing: 6) { ForEach(Array((eyes + acc.prefix(4)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
                 line(shapes, size: 96); line(acc, size: 96); line(eyes, size: 96)
+                line(peaks, size: 28); line(peaks, size: 64)
             }
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Ink.surface)
         }
-        snap(view, size: NSSize(width: 900, height: 820), dark: dark, to: out)
+        snap(view, size: NSSize(width: 900, height: 960), dark: dark, to: out)
     }
 
     /// Round 16, slice 2: each state's still frame (Reduce Motion and pictures), one row per state, at 96 pt and at
@@ -1909,9 +1912,9 @@ extension AgentsWindow {
         let coder = store.create(name: "Code buddy", role: "helps with my Python homework", model: "sonnet")
         let trip = store.create(name: "Trip planner", role: "plans weekend trips", model: "sonnet")
         let looks: [(AgentBot?, AgentAvatarLook)] = [
-            (store.defaultBot, AgentAvatarLook(shape: .round, colour: .lime, eyes: .bright, accessory: .sprout)),
+            // Merlin (the default agent) keeps no saved look: it shows its fixed default (`AgentAvatarLook.merlin`).
             (tutor, AgentAvatarLook(shape: .square, colour: .blue, eyes: .dots, accessory: .glasses)),
-            (helper, AgentAvatarLook(shape: .ghost, colour: .violet, eyes: .happy, accessory: .none)),
+            (helper, AgentAvatarLook(shape: .peak, colour: .violet, eyes: .happy, accessory: .none)),
             (essay, AgentAvatarLook(shape: .cat, colour: .coral, eyes: .sleepy, accessory: .crown)),
             (music, AgentAvatarLook(shape: .bear, colour: .pink, eyes: .wink, accessory: .headphones)),
             (coder, AgentAvatarLook(shape: .hex, colour: .teal, eyes: .wide, accessory: .antenna)),
@@ -1925,7 +1928,7 @@ extension AgentsWindow {
                               cards: [AgentCard(kind: "email", title: "Homework for Monday", subtitle: "Ms Patel · Monday 1 December",
                                                 detail: "Please read chapter 4 (forces) and do questions 1 to 6 before the lesson."),
                                       AgentCard(kind: "event", title: "Physics test", subtitle: "Thursday 4 December, 10:00", detail: "Room 12"),
-                                      AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4 is about forces and Newton's laws.", detail: "")],
+                                      AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4 is about forces and Newton's laws.", detail: "", agentID: tutor?.id)],
                               steps: ["Reading your inbox", "Reading your calendar", "Writing in Physics"], to: m.id)
             store.debugAppend(.user, "find two sources on price ceilings and put them in my economics note", to: m.id)
             var work = AgentPool.fixtures[0]
@@ -1953,7 +1956,7 @@ extension AgentsWindow {
             if let helper {
                 store.debugAppend(.user, "What is chapter 4 of the physics book about, in one line?", fromAgent: "Merlin", to: helper.id)
                 store.debugAppend(.agent, "Chapter 4 is about forces and Newton's laws. I asked the tutor to be sure.", cost: 0.01,
-                                  cards: [AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4: forces and Newton's three laws.", detail: "")],
+                                  cards: [AgentCard(kind: "agent", title: "Asked Physics tutor", subtitle: "Chapter 4: forces and Newton's three laws.", detail: "", agentID: tutor?.id)],
                                   to: helper.id)
             }
         }

@@ -101,7 +101,7 @@ extension AgentBot {
         // Round 16, slice 1: each part of the picture on its own; an unknown or missing part is that part of the id's
         // default, and a look that is no object at all is the default (a picture never drops the agent).
         if c.contains(.look), (try? c.decodeNil(forKey: .look)) != true, let raw = try? c.decode(AgentAvatarLook.Raw.self, forKey: .look) {
-            look = AgentAvatarLook(raw: raw, fallback: .derived(from: id))
+            look = AgentAvatarLook(raw: raw, fallback: .standard(id: id, name: name))
         } else { look = nil }
     }
 }

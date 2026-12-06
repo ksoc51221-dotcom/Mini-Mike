@@ -574,6 +574,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S0Checks(check) }
         MainActor.assumeIsolated { agentR16S1Checks(check) }
         MainActor.assumeIsolated { agentR16S2Checks(check) }
+        MainActor.assumeIsolated { agentR16R1Checks(check) }
     }
 
     /// Round 12: an agent's memory and its rules in code, and the chain-of-steps rule in both prompts. Fakes only.
@@ -2621,6 +2622,8 @@ extension FeatureTests {
               betaAsked?.fromAgent == "Alpha" && betaAsked?.text == "What is chapter 4 about?"
               && alphaJob?.cards?.contains { $0.kind == "agent" && $0.title == "Asked Beta" && $0.subtitle == "Chapter 4 is forces." } == true
               && AgentBots.prompt(task: "x", bot: beta, chat: bots.messages(beta.id)).contains("Agent Alpha asked: What is chapter 4"))
+        check("r16r1: the 'Asked Beta' card keeps the id of the agent that ran (not a name)",
+              alphaJob?.cards?.first { $0.kind == "agent" }?.agentID == beta.id)
         reset(); seen = Seen()
         // A fresh caller: Alpha's own chat now holds an answer that read mail, so Alpha would start private (S2-1).
         let zeta = bots.create(name: "Zeta", role: "asks", model: "haiku")!
@@ -6957,8 +6960,8 @@ extension FeatureTests {
         func bot(_ s: AgentBots, _ id: UUID) -> AgentBot? { s.bots.first { $0.id == id } }
         check("r16s1: an agents.json with no look loads every agent, with no look stored",
               a.bots.count == 4 && bot(a, id1)?.look == nil && bot(a, id4)?.look == nil)
-        check("r16s1: an agent with no look shows the default from its id, the same in two loads",
-              bot(a, id1)?.avatar == L.derived(from: id1) && bot(b, id1)?.avatar == bot(a, id1)?.avatar
+        check("r16s1: an agent with no look shows its default, the same in two loads (Merlin: its fixed one; others: from the id)",
+              bot(a, id1)?.avatar == L.merlin && bot(b, id1)?.avatar == bot(a, id1)?.avatar && bot(a, id4)?.avatar == L.derived(from: id4)
               && L.derived(from: id1) == L.derived(from: UUID(uuidString: id1.uuidString)!))
         // A fixed id gives fixed values in every process (hashValue would change each launch).
         check("r16s1: the default comes from the id's bytes, the same in every launch",
@@ -7056,6 +7059,154 @@ extension FeatureTests {
         check("r16s1: no tool, suggestion, routine, group store, pool, loop or review path reads the look",
               readers.isDisjoint(with: ["AgentTools.swift", "AgentSuggest.swift", "AgentSchedule.swift", "AgentGroups.swift", "AgentPool.swift",
                                         "AgentLoop.swift", "AgentReview.swift", "AgentAsk.swift", "AgentTaught.swift", "AgentMemory.swift"]))
+    }
+}
+
+// MARK: Round 16, repair 1: a new seventh shape, the dock follows a saved look, cards keep the agent's id, the group
+// icon's ring and badge, Merlin's fixed default, and a look scan that covers AgentBots.swift
+
+extension FeatureTests {
+    /// The lines of a source file that read an agent's look, outside the places allowed in AgentBots.swift (the stored
+    /// property, its CodingKeys, its decode and `setLook`). Comments are skipped. `allowed`: how many look lines were let
+    /// through (so a scan that matches nothing is seen).
+    static func lookReads(_ text: String) -> (leaks: [String], allowed: Int) {
+        let hit = try! NSRegularExpression(pattern: #"\blook\b|\.avatar\b|AgentAvatarLook"#, options: [.caseInsensitive])
+        var leaks: [String] = [], allowed = 0
+        var depth = 0, inSetLook = false
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("//") { continue }
+            let braces = line.filter { $0 == "{" }.count - line.filter { $0 == "}" }.count
+            if line.contains("func setLook(") { inSetLook = true; depth = braces; allowed += 1; if depth <= 0 { inSetLook = false }; continue }
+            if inSetLook { depth += braces; allowed += 1; if depth <= 0 { inSetLook = false }; continue }
+            guard hit.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil else { continue }
+            let ok = line.hasPrefix("var look: AgentAvatarLook?") || (line.hasPrefix("enum CodingKeys:") && line.hasSuffix("look }"))
+                || line.contains("forKey: .look") || line.hasPrefix("look = AgentAvatarLook(raw:") || line == "} else { look = nil }"
+            if ok { allowed += 1 } else { leaks.append(line) }
+        }
+        return (leaks, allowed)
+    }
+
+    @MainActor static func agentR16R1Checks(_ check: (String, Bool) -> Void) {
+        typealias L = AgentAvatarLook
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-r16r1-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let suite = "merlin.r16r1.test"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func pool() -> AgentPool { AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "" }, report: { _ in }, spend: AgentSpend(defaults: d), store: d) }
+
+        // 1. The seventh shape: an old saved name loads as the new shape, saves as the new name, keeps the other parts.
+        let oldName = L.Shape.oldNames.first { $0.value == .peak }?.key ?? ""
+        let oldJSON = #"{"shape":"\#(oldName)","colour":"violet","eyes":"happy","accessory":"crown"}"#
+        let fromOld = try? JSONDecoder().decode(L.self, from: Data(oldJSON.utf8))
+        let reEnc = fromOld.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check("r16r1: a look saved with the shape's old name loads as Peak and keeps its other parts",
+              !oldName.isEmpty && fromOld == L(shape: .peak, colour: .violet, eyes: .happy, accessory: .crown))
+        check("r16r1: it saves again under the new name only", reEnc.contains("\"peak\"") && !reEnc.contains(oldName))
+        let idOld = UUID()
+        let file = root.appendingPathComponent("agents.json")
+        try? Data(#"[{"id":"\#(idOld.uuidString)","name":"Old","role":"","model":"sonnet","created":0,"look":{"shape":"\#(oldName)","colour":"teal","eyes":"dots","accessory":"none"}}]"#.utf8).write(to: file)
+        let loaded = AgentBots(pool: pool(), folder: root)
+        check("r16r1: an agents.json with the old shape name loads it as Peak",
+              loaded.bots.first { $0.id == idOld }?.look == L(shape: .peak, colour: .teal, eyes: .dots, accessory: .none))
+        check("r16r1: no shape case, title or old-name value uses the old name",
+              L.Shape.allCases.allSatisfy { $0.rawValue != oldName && $0.title.lowercased() != oldName }
+              && L.Shape.allCases.count == 7 && L.Shape.allCases[3] == .peak)
+        // The face and the accessories sit on the body: both eyes inside it, the crown line at its top.
+        let side: CGFloat = 96
+        let pk = L(shape: .peak, colour: .teal, eyes: .dots, accessory: .none)
+        let b = AgentAvatarDrawing.box(pk, side: side), f = AgentAvatarDrawing.face(.peak), path = AgentAvatarDrawing.body(.peak, in: b)
+        let eyeY = b.minY + f.y * b.width
+        check("r16r1: Peak's eyes are inside its body, its crown line at its top",
+              [-1.0, 1.0].allSatisfy { m in path.contains(CGPoint(x: b.minX + (f.x + m * (f.gap + f.eye)) * b.width, y: eyeY)) }
+              && path.contains(CGPoint(x: b.midX, y: b.minY + (f.crown + 0.03) * b.width))
+              && !path.contains(CGPoint(x: b.midX, y: b.minY + (f.crown - 0.04) * b.width))
+              && path.contains(CGPoint(x: b.midX - f.half * b.width * 0.9, y: eyeY)))
+
+        // 2. The dock follows a saved look: the model forwards the agents' changes and reads the current picture.
+        let (dA, nameA) = EdgeDockFixtures.defaults()
+        defer { EdgeDockFixtures.forget(nameA) }
+        let m = EdgePanelModel(apps: EdgeDockFixtures.appStore(FixtureDockWorkspace(), defaults: dA),
+                               spotify: EdgeDockFixtures.spotify(FixtureSpotifyBackend(.stopped)), songs: SpotifySongs(folder: nil))
+        let store = AgentBots(pool: pool(), folder: root.appendingPathComponent("dock"))
+        let tutor = store.create(name: "Tutor", role: "", model: "sonnet")!
+        m.agentBots = store
+        final class Count { var n = 0 }
+        let fired = Count()
+        let sub = m.objectWillChange.sink { _ in fired.n += 1 }
+        let picked = L(shape: .bear, colour: .pink, eyes: .wink, accessory: .bow)
+        store.setLook(picked, bot: tutor.id)
+        let end = Date().addingTimeInterval(1)
+        while fired.n == 0 && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        sub.cancel()
+        check("r16r1: a look saved in the sheet redraws the dock, and its moon reads the new picture",
+              fired.n > 0 && m.agentBot(tutor.id)?.avatar == picked && m.agentBot(nil) == nil)
+        let edge = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("EdgeAgents.swift"), encoding: .utf8)) ?? ""
+        check("r16r1: the dock's view reads no agents outside its model", !edge.isEmpty && !edge.contains("AgentBots.shared"))
+
+        // 3. An "Asked" card finds its agent by the saved id only.
+        let renamed = store.create(name: "Physics", role: "", model: "sonnet")!
+        let card = AgentCard(kind: "agent", title: "Asked Physics", subtitle: "", detail: "", agentID: renamed.id)
+        _ = store.update(renamed.id, name: "Physics tutor", role: "", model: "sonnet")
+        let twin = store.create(name: "Physics", role: "", model: "sonnet")!
+        let oldCard = try? JSONDecoder().decode(AgentCard.self, from: Data(#"{"id":"\#(UUID().uuidString)","kind":"agent","title":"Asked Physics","subtitle":"","detail":""}"#.utf8))
+        check("r16r1: an 'Asked' card keeps its agent after a rename, and a new agent with the old name doesn't take it",
+              AgentCardView.askedBot(card, in: store.bots)?.id == renamed.id && twin.id != renamed.id)
+        check("r16r1: an older card with no id decodes and shows the plain symbol (no name match)",
+              oldCard != nil && oldCard?.agentID == nil && AgentCardView.askedBot(oldCard!, in: store.bots) == nil)
+        let cardBack = (try? JSONEncoder().encode(card)).flatMap { try? JSONDecoder().decode(AgentCard.self, from: $0) }
+        let msgJSON = #"{"id":"\#(UUID().uuidString)","role":"agent","text":"Done.","date":0,"cards":[{"id":"\#(UUID().uuidString)","kind":"agent","title":"Asked Physics","subtitle":"","detail":"","agentID":"\#(renamed.id.uuidString)"}]}"#
+        let msg = try? JSONDecoder().decode(AgentMessage.self, from: Data(msgJSON.utf8))
+        check("r16r1: a card's agent id is saved and loads again, also inside a chat message",
+              cardBack == card && cardBack?.agentID == renamed.id && msg?.cards?.first?.agentID == renamed.id)
+        check("r16r1: an id on another kind of card shows no agent",
+              AgentCardView.askedBot(AgentCard(kind: "note", title: "x", subtitle: "", detail: "", agentID: twin.id), in: store.bots) == nil)
+
+        // 4. The group icon: a "+n" badge past two members, a ring that is there at every size.
+        check("r16r1: the group icon counts the members after the first two",
+              AgentGroupMarks.extra(1) == nil && AgentGroupMarks.extra(2) == nil && AgentGroupMarks.extra(3) == "+1" && AgentGroupMarks.extra(6) == "+4")
+        check("r16r1: the cut-out ring is at least 1.5 pt at roster size", AgentGroupMarks.ring(28) >= 1.5 && AgentGroupMarks.ring(44) > AgentGroupMarks.ring(28))
+        let badge = AgentGroupMarks.badgeRect("+1", size: 28)
+        check("r16r1: the badge sits in the icon's top right corner, wider than tall",
+              badge.minX >= 28 * 0.45 && badge.maxX <= 28 + AgentGroupMarks.ring(28) && badge.minY <= 0 && badge.maxY <= 14 && badge.width >= badge.height)
+
+        // 5. Merlin's fixed default; a saved look still wins; the default is never stored.
+        let merlin = store.defaultBot
+        check("r16r1: the default agent shows its fixed look, not one from its id",
+              merlin?.name == AgentBot.defaultName && merlin?.look == nil && merlin?.avatar == L.merlin
+              && L.standard(id: UUID(), name: AgentBot.defaultName) == L.merlin && L.standard(id: tutor.id, name: tutor.name) == L.derived(from: tutor.id))
+        if let merlin {
+            store.setLook(L.merlin, bot: merlin.id)
+            check("r16r1: saving Merlin's default stores nothing", store.defaultBot?.look == nil)
+            store.setLook(picked, bot: merlin.id)
+            check("r16r1: a look saved for Merlin wins over its default", store.defaultBot?.avatar == picked)
+        }
+
+        // 6. The look scan covers AgentBots.swift too: only its stored look, decode and setLook touch the look.
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let botsText = (try? String(contentsOf: dir.appendingPathComponent("AgentBots.swift"), encoding: .utf8)) ?? ""
+        let real = lookReads(botsText)
+        check("r16r1: AgentBots.swift reads the look only in its stored property, decode and setLook",
+              !botsText.isEmpty && real.leaks.isEmpty && real.allowed >= 6)
+        let bad = lookReads("""
+            static func promptLook(bot: AgentBot) -> String { "Your look: " + bot.avatar.shape.rawValue }
+            let shown = bots[0].look
+            // a comment about the look is fine
+            func setLook(_ look: AgentAvatarLook, bot: UUID) -> Bool {
+                bots[i].look = look
+            }
+            let after = AgentAvatarLook.plain
+            """)
+        check("r16r1: the scan catches a prompt that reads the look, outside setLook", bad.leaks.count == 3 && bad.allowed == 3)
+        // Every prompt builder gives the same text with or without a look.
+        var plainBot = AgentBot(id: UUID(), name: "Tutor", role: "explains physics", model: "sonnet", created: Date())
+        let noLook = AgentBots.prompt(task: "explain forces", bot: plainBot, chat: [], others: [plainBot])
+        plainBot.look = picked
+        check("r16r1: the prompt is the same with a look", AgentBots.prompt(task: "explain forces", bot: plainBot, chat: [], others: [plainBot]) == noLook)
     }
 }
 

@@ -733,6 +733,14 @@ final class EdgePanelModel: ObservableObject {
         didSet { agentForward = agentSource?.agentChanges.receive(on: DispatchQueue.main).sink { [weak self] in self?.objectWillChange.send() } }
     }
     private var agentForward: AnyCancellable?
+    /// The chat agents (`AgentBots.shared`; the app sets it once they exist). A change to the list redraws the dock, so a
+    /// moon's picture follows a look saved in the sheet (round 16, repair 1).
+    var agentBots: AgentBots? {
+        didSet { botsForward = agentBots?.$bots.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() } }
+    }
+    private var botsForward: AnyCancellable?
+    /// The chat agent that runs a job (nil: a quick-loop job, or no agents yet).
+    func agentBot(_ id: UUID?) -> AgentBot? { id.flatMap { id in agentBots?.bots.first { $0.id == id } } }
     var agentJobs: [AgentJobView] { agentSource?.agentJobs ?? [] }
     var agentHistory: [AgentJobView] { agentSource?.agentHistory ?? [] }
     var agentOrbs: [AgentJobView] { DockAgents.orbs(jobs: agentJobs, history: agentHistory) }

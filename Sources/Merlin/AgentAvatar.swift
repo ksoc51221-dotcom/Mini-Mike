@@ -8,7 +8,18 @@ import SwiftUI
 /// The four choices of an agent's picture. Saved as strings in agents.json (`AgentBot.look`); an unknown string loads as
 /// that part of the default.
 struct AgentAvatarLook: Codable, Equatable, Hashable {
-    enum Shape: String, CaseIterable, Codable { case round, square, pill, ghost, cat, bear, hex }
+    enum Shape: String, CaseIterable, Codable {
+        // Order matters: `derived` picks by index, so a new case takes an old one's place, never a new place.
+        case round, square, pill, peak, cat, bear, hex
+
+        /// Earlier names of a shape, still read from older agents.json files (round 16, repair 1 renamed the 4th shape).
+        static let oldNames: [String: Shape] = ["ghost": .peak]
+        /// A saved string: today's name, or an earlier one.
+        init?(saved: String) {
+            guard let s = Shape(rawValue: saved) ?? Self.oldNames[saved] else { return nil }
+            self = s
+        }
+    }
     enum Colour: String, CaseIterable, Codable { case lime, mint, teal, blue, violet, pink, coral, amber }
     enum Eyes: String, CaseIterable, Codable { case dots, bright, sleepy, happy, wide, wink }
     enum Accessory: String, CaseIterable, Codable { case none, sprout, antenna, crown, glasses, bow, headphones }
@@ -36,7 +47,7 @@ struct AgentAvatarLook: Codable, Equatable, Hashable {
 
     /// Each known string kept; each missing or unknown one taken from `fallback`.
     init(raw: Raw, fallback: AgentAvatarLook) {
-        shape = raw.shape.flatMap(Shape.init(rawValue:)) ?? fallback.shape
+        shape = raw.shape.flatMap(Shape.init(saved:)) ?? fallback.shape
         colour = raw.colour.flatMap(Colour.init(rawValue:)) ?? fallback.colour
         eyes = raw.eyes.flatMap(Eyes.init(rawValue:)) ?? fallback.eyes
         accessory = raw.accessory.flatMap(Accessory.init(rawValue:)) ?? fallback.accessory
@@ -47,6 +58,15 @@ struct AgentAvatarLook: Codable, Equatable, Hashable {
     }
 
     static let plain = AgentAvatarLook(shape: .round, colour: .lime, eyes: .dots, accessory: .none)
+
+    /// The default "Merlin" agent's fixed look (repair 1): round, in the accent family, bright eyes, a small sprout. So a
+    /// fresh install never opens on a random colour. A look Merlin saves in the sheet still wins.
+    static let merlin = AgentAvatarLook(shape: .round, colour: .lime, eyes: .bright, accessory: .sprout)
+
+    /// The default of an agent with no saved look: the fixed one for the default agent, else the steady one from its id.
+    static func standard(id: UUID, name: String) -> AgentAvatarLook {
+        name == AgentBot.defaultName ? merlin : derived(from: id)
+    }
 
     /// The steady default of an agent: from the 16 bytes of its id (FNV-1a, then mixed), never `hashValue` (which
     /// changes each launch). Each part reads its own bits.
@@ -120,8 +140,8 @@ extension AgentAvatarLook.Colour {
 }
 
 extension AgentBot {
-    /// The picture this agent shows: the one Merlin saved in its sheet, else the steady default from its id.
-    var avatar: AgentAvatarLook { look ?? .derived(from: id) }
+    /// The picture this agent shows: the one Merlin saved in its sheet, else its default (`standard`).
+    var avatar: AgentAvatarLook { look ?? .standard(id: id, name: name) }
 }
 
 // MARK: Drawing
@@ -155,7 +175,7 @@ enum AgentAvatarDrawing {
         case .round: return Face(x: 0.5, y: 0.52, gap: 0.19, crown: 0.01, half: 0.49)
         case .square: return Face(x: 0.5, y: 0.50, gap: 0.20, crown: 0.03, half: 0.47)
         case .pill: return Face(x: 0.5, y: 0.40, gap: 0.15, crown: 0.0, half: 0.37, eye: 0.078)
-        case .ghost: return Face(x: 0.5, y: 0.42, gap: 0.17, crown: 0.0, half: 0.43)
+        case .peak: return Face(x: 0.5, y: 0.62, gap: 0.17, crown: 0.06, half: 0.45)
         case .cat: return Face(x: 0.5, y: 0.62, gap: 0.18, crown: 0.24, half: 0.46)
         case .bear: return Face(x: 0.5, y: 0.62, gap: 0.17, crown: 0.17, half: 0.42)
         case .hex: return Face(x: 0.5, y: 0.52, gap: 0.19, crown: 0.06, half: 0.49)
@@ -165,7 +185,7 @@ enum AgentAvatarDrawing {
     /// Where the bow tie sits: low on the body, inside its outline (fraction of the box).
     static func bottomOf(_ shape: AgentAvatarLook.Shape) -> CGFloat {
         switch shape {
-        case .ghost: return 0.70
+        case .peak: return 0.84
         case .pill: return 0.78
         case .round, .bear: return 0.84
         default: return 0.83
@@ -199,17 +219,13 @@ enum AgentAvatarDrawing {
             return Path(roundedRect: b.insetBy(dx: s * 0.03, dy: s * 0.03), cornerRadius: s * 0.30, style: .continuous)
         case .pill:
             return Path(roundedRect: CGRect(x: cx - s * 0.37, y: b.minY, width: s * 0.74, height: s), cornerRadius: s * 0.37, style: .circular)
-        case .ghost:
-            // Two soft feet (a plain friendly ghost, not a game character's three-bump skirt).
-            let w = s * 0.86, l = cx - w / 2, bump = w / 4
-            let top = UnevenRoundedRectangle(topLeadingRadius: w / 2, bottomLeadingRadius: 0, bottomTrailingRadius: 0,
-                                             topTrailingRadius: w / 2, style: .circular)
-                .path(in: CGRect(x: l, y: b.minY, width: w, height: s - 0.8 * bump))
-            var feet = Path()
-            for i in 0..<2 {
-                feet.addEllipse(in: CGRect(x: l + CGFloat(i) * 2 * bump, y: b.maxY - 1.6 * bump, width: 2 * bump, height: 1.6 * bump))
-            }
-            return top.union(feet)
+        case .peak:
+            // A soft triangle on a flat base (a rice-ball outline): wide, steady, unlike every other shape in the set.
+            // The corner points sit outside the box; the large round corners bring the outline back inside it (top
+            // about 0.05, sides about 0.04), so the shape fills its box as the others do.
+            let pts = [CGPoint(x: cx, y: b.minY - s * 0.28), CGPoint(x: b.maxX + s * 0.14, y: b.maxY - s * 0.03),
+                       CGPoint(x: b.minX - s * 0.14, y: b.maxY - s * 0.03)]
+            return rounded(pts, radius: s * 0.28)
         case .cat:
             let head = Path(roundedRect: CGRect(x: b.minX + s * 0.04, y: b.minY + s * 0.22, width: s * 0.92, height: s * 0.78),
                             cornerRadius: s * 0.36, style: .continuous)

@@ -142,7 +142,7 @@ struct EdgeAgentHub: View {
         ZStack(alignment: .topLeading) {
             ForEach(Array(sats.enumerated()), id: \.element.id) { i, job in
                 let at = EdgePanelLayout.agentSatelliteCentre(i, of: sats.count)
-                EdgeAgentSatellite(job: job, bot: job.botID.flatMap { id in AgentBots.shared?.bots.first { $0.id == id } }, palette: p) {
+                EdgeAgentSatellite(job: job, bot: model.agentBot(job.botID), palette: p) {
                     model.tapAgents(select: job.botID)
                 }
                     .position(x: at.x, y: at.y)

@@ -80,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CommandRunner.shared = commands
         // Merlin's agents as chatbots (the Agents window); their tasks run in the pool.
         AgentBots.shared = AgentBots(pool: agents)
+        edge.model.agentBots = AgentBots.shared // the dock's moons show each agent's current picture
         if let bots = AgentBots.shared { AgentScheduler.startLive(bots: bots) } // routines: a 30 s clock (normal launch only)
         DockAgents.openWindow = { AgentsWindow.open() } // the dock's Agents orb and its moons open the Agents window
         if MerlinUITest.isOn() { DispatchQueue.main.async { AgentsWindow.open() } } // a UI-test copy opens it once at launch

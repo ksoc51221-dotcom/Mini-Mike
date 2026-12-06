@@ -11,19 +11,73 @@ struct AgentGroupDraft: Identifiable {
 }
 
 /// The first two members' marks, overlapping on a diagonal (the group's mark in the sidebar and the chat header).
-/// Round 16: two pictures read at this size; a third made a cluttered pile.
+/// Round 16: two pictures read at this size; a third made a cluttered pile. Repair 1: the front mark is cut out of the
+/// back one by a thin ring (it shows whatever is behind: the window, a hovered or a selected row), and a small "+n"
+/// badge, cut out the same way, counts the members not shown.
 struct AgentGroupMarks: View {
     let bots: [AgentBot]
     var size: CGFloat = 28
     var jobs: [UUID: AgentJobView] = [:]
 
+    /// The badge for the members after the first two ("+1", "+4"); nil for two or fewer.
+    static func extra(_ count: Int) -> String? { count > 2 ? "+\(count - 2)" : nil }
+    /// The cut-out ring's width.
+    static func ring(_ size: CGFloat) -> CGFloat { max(1.5, size * 0.06) }
+
+    /// The badge's capsule in the icon's square (top right), sized for its text.
+    static func badgeRect(_ text: String, size: CGFloat) -> CGRect {
+        let font = badgeFont(size)
+        let w = font * (0.6 * CGFloat(text.count) + 0.7), h = font * 1.35
+        return CGRect(x: size - w + ring(size) * 0.5, y: -ring(size) * 0.5, width: w, height: h)
+    }
+    static func badgeFont(_ size: CGFloat) -> CGFloat { max(8, size * 0.27) }
+
+    /// Each mark with the cut-outs above it taken away (plain path maths, no blend modes: it draws the same on screen,
+    /// off screen and in any row colour).
+    private struct Cut: Shape {
+        var holes: [Path]
+        func path(in rect: CGRect) -> Path {
+            guard var hole = holes.first else { return Path(rect) }
+            for h in holes.dropFirst() { hole = hole.union(h) }
+            return Path(rect.insetBy(dx: -rect.width, dy: -rect.height)).subtracting(hole)
+        }
+    }
+
     var body: some View {
         let shown = Array(bots.prefix(2))
         let small = size * 0.7
+        let step = size - small
+        let ring = Self.ring(size)
+        let extra = Self.extra(bots.count)
+        let badge = extra.map { Self.badgeRect($0, size: size) }
+        // The holes, in the icon's square: a disc a little larger than the front body; the badge and its ring.
+        let front: Path? = shown.count > 1 ? {
+            let box = AgentAvatarDrawing.box(shown[1].avatar, side: small)
+            let d = box.width + 2 * ring
+            return Path(ellipseIn: CGRect(x: step + box.midX - d / 2, y: step + box.midY - d / 2, width: d, height: d))
+        }() : nil
+        let badgeHole: Path? = badge.map { r in
+            let o = r.insetBy(dx: -ring, dy: -ring)
+            return Path(roundedRect: o, cornerRadius: o.height / 2)
+        }
         ZStack(alignment: .topLeading) {
             ForEach(Array(shown.enumerated()), id: \.element.id) { i, b in
+                let off = CGFloat(i) * step
+                // A hole is given in the icon's square; the mark's own square starts at (off, off).
+                let holes = (i == 0 ? [front, badgeHole] : [badgeHole]).compactMap { $0 }
+                    .map { $0.offsetBy(dx: -off, dy: -off) }
                 AgentMark(bot: b, job: jobs[b.id], size: small, live: true)
-                    .offset(x: CGFloat(i) * (size - small), y: CGFloat(i) * (size - small))
+                    .mask(Cut(holes: holes))
+                    .offset(x: off, y: off)
+            }
+            if let extra, let badge {
+                Text(extra)
+                    .font(Font.geist(Self.badgeFont(size), .semibold)).monospacedDigit().tracking(-0.2)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .foregroundStyle(Ink.onSurface)
+                    .frame(width: badge.width, height: badge.height)
+                    .background(Ink.container, in: Capsule())
+                    .offset(x: badge.minX, y: badge.minY)
             }
         }
         .frame(width: size, height: size, alignment: .topLeading)
