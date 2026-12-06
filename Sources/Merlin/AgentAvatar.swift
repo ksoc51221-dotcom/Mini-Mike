@@ -119,18 +119,36 @@ extension AgentAvatarLook.Colour {
         }
     }
 
-    private func hsb(_ s: Double, _ b: Double) -> NSColor {
-        NSColor(colorSpace: .sRGB, hue: CGFloat(hue), saturation: CGFloat(s), brightness: CGFloat(b), alpha: 1)
+    /// Round 17: each colour is a light pair (the body's top and bottom) and an ink. The same values in both themes.
+    var pair: (top: UInt32, bottom: UInt32, ink: UInt32) {
+        switch self {
+        case .lime: return (0xDDF285, 0xA6D23C, 0x1F2A12)
+        case .mint: return (0x93EDC4, 0x3CC68A, 0x10291F)
+        case .teal: return (0x86E4EA, 0x27B1BF, 0x0E2629)
+        case .blue: return (0x9BBCFF, 0x4E78EE, 0x141E3A)
+        case .violet: return (0xC6AAFF, 0x8A5BEF, 0x22153D)
+        case .pink: return (0xFFB0D7, 0xE558A4, 0x3A1328)
+        case .coral: return (0xFFB59E, 0xEF6548, 0x3A1710)
+        case .amber: return (0xFFD887, 0xEEA22C, 0x3A2508)
+        }
     }
-    /// The body: bright on dark; a touch deeper on light (the deep rim gives the edge there).
-    func fill(dark: Bool) -> NSColor { dark ? hsb(0.58, 0.96) : hsb(0.70, 0.96) }
-    /// Accessory fills: the body colour mixed with white, so an accessory reads on the body and on the window.
-    func tint(dark: Bool) -> NSColor {
-        let f = fill(dark: dark)
-        return f.blended(withFraction: dark ? 0.50 : 0.55, of: .white) ?? f
+    static func srgb(_ v: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
     }
-    /// The rim, the eyes and the small solid parts: a near-black of the same hue (both themes).
-    var deep: NSColor { hsb(0.80, 0.24) }
+    /// The top of the body's light (the gradient's first stop).
+    var top: NSColor { Self.srgb(pair.top) }
+    /// The bottom of the body's light (the gradient's last stop).
+    var bottom: NSColor { Self.srgb(pair.bottom) }
+    /// The body as one flat colour (half way down its light), where a gradient does not fit. The same in both themes.
+    func fill(dark: Bool) -> NSColor {
+        let t = pair.top, b = pair.bottom
+        func mid(_ shift: UInt32) -> CGFloat { CGFloat(((t >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 510 }
+        return NSColor(srgbRed: mid(16), green: mid(8), blue: mid(0), alpha: 1)
+    }
+    /// Accessory parts in the body's own colour (the antenna ball, the ear cups): the top of the light.
+    func tint(dark: Bool) -> NSColor { top }
+    /// The ink: the eyes, the inner rim and the accessory lines. A near-black of the body's hue (both themes).
+    var deep: NSColor { Self.srgb(pair.ink) }
     /// Text and marks in this colour (a name, a step line, a chip): 4.5:1 on the window in both themes.
     /// Made once for each colour, so the same agent always gives the same colour value.
     var text: NSColor { Self.texts[self] ?? .labelColor }
@@ -186,140 +204,227 @@ struct AgentAvatar: View {
     }
 }
 
+/// Round 17: soft, lit bodies of equal mass with large glossy eyes and no dark outline. The tile is 100 units wide
+/// (one unit is S / 100); the body's depth comes from a two-stop gradient, a soft top-left light and a thin inner rim.
 enum AgentAvatarDrawing {
+    /// The top-left light on every body: white at this opacity.
+    static let highlightOpacity: Double = 0.16
+
+    /// What a picture of side S draws. Fine detail goes below 36 pt, so a list of agents stays clean.
+    struct Detail: Equatable {
+        /// Accessory ink lines, the glasses' bridge and lens fill, the done cheeks (36 pt and up).
+        var lines: Bool
+        /// The headphones' band (48 pt and up).
+        var band: Bool
+        /// The soft shadow under the body (48 pt and up, light mode only).
+        var shadow: Bool
+        /// Wide eyes drawn as bright ones (white eyes turn to noise at list size).
+        var wideAsBright: Bool
+        /// Eye centres on whole points, so they stay sharp.
+        var snap: Bool
+        /// The inner rim's width in points.
+        var rim: CGFloat
+    }
+    static func detail(side S: CGFloat) -> Detail {
+        Detail(lines: S >= 36, band: S >= 48, shadow: S >= 48, wideAsBright: S < 36, snap: S < 36,
+               rim: max(2.2 * S / 100, S < 30 ? 0.75 : 1))
+    }
+
+    /// The body's box in units: every body fills about this square (centre 50, 55); ears and accessories use the top.
+    static let unitBox = CGRect(x: 12, y: 17, width: 76, height: 76)
+
+    /// Eye height in units, for each shape.
+    static func eyeLine(_ shape: AgentAvatarLook.Shape) -> CGFloat {
+        switch shape {
+        case .round, .square: return 55
+        case .pill: return 52
+        case .peak: return 62
+        case .cat: return 60
+        case .bear: return 58
+        case .hex: return 56
+        }
+    }
+    /// The top of the head at its middle, in units (the accessories sit on it).
+    static func headTop(_ shape: AgentAvatarLook.Shape) -> CGFloat {
+        switch shape {
+        case .round: return 16
+        case .square: return 17
+        case .pill: return 14
+        case .peak: return 18
+        case .cat: return 26
+        case .bear: return 20
+        case .hex: return 18.5
+        }
+    }
+    /// Half the head's width at eye height, in units (the ear cups sit there).
+    static func halfAtEyes(_ shape: AgentAvatarLook.Shape) -> CGFloat {
+        switch shape {
+        case .round: return 39
+        case .square, .cat: return 38
+        case .pill: return 33
+        case .peak: return 34
+        case .bear: return 37
+        case .hex: return 35.5
+        }
+    }
+
     /// Where the face sits in the body's box (fractions of its side), the half gap between the eyes, the top of the head
-    /// at its middle (for the accessories), and the half width of the head at eye height (for the headphones).
-    struct Face { let x, y, gap, crown, half: CGFloat; var eye: CGFloat = 0.085 }
+    /// at its middle (for the accessories), the half width of the head at eye height, and the eye's half width.
+    struct Face { let x, y, gap, crown, half: CGFloat; var eye: CGFloat = 6.2 / 76 }
 
     static func face(_ shape: AgentAvatarLook.Shape) -> Face {
-        switch shape {
-        case .round: return Face(x: 0.5, y: 0.52, gap: 0.19, crown: 0.01, half: 0.49)
-        case .square: return Face(x: 0.5, y: 0.50, gap: 0.20, crown: 0.03, half: 0.47)
-        case .pill: return Face(x: 0.5, y: 0.40, gap: 0.15, crown: 0.0, half: 0.37, eye: 0.078)
-        case .peak: return Face(x: 0.5, y: 0.62, gap: 0.17, crown: 0.06, half: 0.45)
-        case .cat: return Face(x: 0.5, y: 0.62, gap: 0.18, crown: 0.24, half: 0.46)
-        case .bear: return Face(x: 0.5, y: 0.62, gap: 0.17, crown: 0.17, half: 0.42)
-        case .hex: return Face(x: 0.5, y: 0.52, gap: 0.19, crown: 0.06, half: 0.49)
-        }
+        let b = unitBox
+        return Face(x: 0.5, y: (eyeLine(shape) - b.minY) / b.width, gap: 12 / b.width,
+                    crown: (headTop(shape) - b.minY) / b.width, half: halfAtEyes(shape) / b.width)
     }
 
-    /// Where the bow tie sits: low on the body, inside its outline (fraction of the box).
-    static func bottomOf(_ shape: AgentAvatarLook.Shape) -> CGFloat {
-        switch shape {
-        case .peak: return 0.84
-        case .pill: return 0.78
-        case .round, .bear: return 0.84
-        default: return 0.83
-        }
-    }
-
-    /// The waiting ring: a circle round the body's box with a small gap (its centre follows the body, which sits lower
-    /// under an accessory on top). It may pass the picture's frame by a few hundredths at the bottom (nothing clips it).
+    /// The waiting ring: a circle round the body's box with a small gap. It may pass the picture's frame by a few
+    /// hundredths at the bottom (nothing clips it); ears and accessories may cross it (it sits behind the body).
     static func ring(_ look: AgentAvatarLook, side S: CGFloat) -> CGRect {
-        let b = box(look, side: S), d = b.width * 1.2
+        let b = box(look, side: S), d = b.width * 1.24
         return CGRect(x: b.midX - d / 2, y: b.midY - d / 2, width: d, height: d)
     }
     static func ringLine(side S: CGFloat) -> CGFloat { max(1.2, S * 0.04) }
 
-    /// An accessory that sits above the head (the body moves down to make room).
+    /// An accessory that sits above the head.
     static func onTop(_ a: AgentAvatarLook.Accessory) -> Bool { [.sprout, .antenna, .crown, .headphones].contains(a) }
 
-    /// The body's box inside a square of side `S`.
+    /// The body's box inside a square of side `S`: the same for every look (no accessory shrinks or moves the body).
     static func box(_ look: AgentAvatarLook, side S: CGFloat) -> CGRect {
-        let s = S * 0.74
-        let y = onTop(look.accessory) ? S - s - S * 0.03 : (S - s) / 2 + S * 0.02
-        return CGRect(x: (S - s) / 2, y: y, width: s, height: s)
+        let k = S / 100, u = unitBox
+        return CGRect(x: u.minX * k, y: u.minY * k, width: u.width * k, height: u.height * k)
     }
 
-    static func body(_ shape: AgentAvatarLook.Shape, in b: CGRect) -> Path {
-        let s = b.width, cx = b.midX
+    /// The body's outline in units (one path: ears and head joined, so the rim and the light have no seams).
+    static func unitBody(_ shape: AgentAvatarLook.Shape) -> Path {
         switch shape {
         case .round:
-            return Path(ellipseIn: b.insetBy(dx: s * 0.01, dy: s * 0.01))
+            return Path(ellipseIn: CGRect(x: 11, y: 16, width: 78, height: 78))
         case .square:
-            return Path(roundedRect: b.insetBy(dx: s * 0.03, dy: s * 0.03), cornerRadius: s * 0.30, style: .continuous)
+            return Path(roundedRect: CGRect(x: 12, y: 17, width: 76, height: 76), cornerRadius: 27, style: .continuous)
         case .pill:
-            return Path(roundedRect: CGRect(x: cx - s * 0.37, y: b.minY, width: s * 0.74, height: s), cornerRadius: s * 0.37, style: .circular)
+            return Path(roundedRect: CGRect(x: 17, y: 14, width: 66, height: 80), cornerRadius: 33, style: .circular)
         case .peak:
-            // A soft triangle on a flat base (a rice-ball outline): wide, steady, unlike every other shape in the set.
-            // The corner points sit outside the box; the large round corners bring the outline back inside it (top
-            // about 0.05, sides about 0.04), so the shape fills its box as the others do.
-            let pts = [CGPoint(x: cx, y: b.minY - s * 0.28), CGPoint(x: b.maxX + s * 0.14, y: b.maxY - s * 0.03),
-                       CGPoint(x: b.minX - s * 0.14, y: b.maxY - s * 0.03)]
-            return rounded(pts, radius: s * 0.28)
+            // A gumdrop: a narrow round top, a wide soft base.
+            var p = Path()
+            p.move(to: CGPoint(x: 50, y: 18))
+            p.addCurve(to: CGPoint(x: 87, y: 72), control1: CGPoint(x: 69, y: 18), control2: CGPoint(x: 82, y: 48))
+            p.addCurve(to: CGPoint(x: 50, y: 94), control1: CGPoint(x: 90, y: 89), control2: CGPoint(x: 79, y: 94))
+            p.addCurve(to: CGPoint(x: 13, y: 72), control1: CGPoint(x: 21, y: 94), control2: CGPoint(x: 10, y: 89))
+            p.addCurve(to: CGPoint(x: 50, y: 18), control1: CGPoint(x: 18, y: 48), control2: CGPoint(x: 31, y: 18))
+            p.closeSubpath()
+            return p
         case .cat:
-            let head = Path(roundedRect: CGRect(x: b.minX + s * 0.04, y: b.minY + s * 0.22, width: s * 0.92, height: s * 0.78),
-                            cornerRadius: s * 0.36, style: .continuous)
+            let head = Path(roundedRect: CGRect(x: 12, y: 26, width: 76, height: 68), cornerRadius: 28, style: .continuous)
             func ear(_ m: CGFloat) -> Path {
-                let pts = [CGPoint(x: cx - m * s * 0.42, y: b.minY + s * 0.50), CGPoint(x: cx - m * s * 0.36, y: b.minY + s * 0.01),
-                           CGPoint(x: cx - m * s * 0.04, y: b.minY + s * 0.30)]
-                return rounded(pts, radius: s * 0.06)
+                // Short ears with round tips.
+                var p = Path()
+                p.move(to: CGPoint(x: 50 - m * 35, y: 50))
+                p.addLine(to: CGPoint(x: 50 - m * 31, y: 16))
+                p.addQuadCurve(to: CGPoint(x: 50 - m * 23, y: 14), control: CGPoint(x: 50 - m * 29, y: 10))
+                p.addLine(to: CGPoint(x: 50 - m * 2, y: 32))
+                p.closeSubpath()
+                return p
             }
             return head.union(ear(1)).union(ear(-1))
         case .bear:
-            let head = Path(ellipseIn: CGRect(x: cx - s * 0.42, y: b.minY + s * 0.16, width: s * 0.84, height: s * 0.84))
-            let r = s * 0.15
             var ears = Path()
-            ears.addEllipse(in: CGRect(x: cx - s * 0.33 - r, y: b.minY + s * 0.21 - r, width: 2 * r, height: 2 * r))
-            ears.addEllipse(in: CGRect(x: cx + s * 0.33 - r, y: b.minY + s * 0.21 - r, width: 2 * r, height: 2 * r))
-            return head.union(ears)
+            ears.addEllipse(in: CGRect(x: 12, y: 15, width: 24, height: 24))
+            ears.addEllipse(in: CGRect(x: 64, y: 15, width: 24, height: 24))
+            return Path(ellipseIn: CGRect(x: 13, y: 20, width: 74, height: 74)).union(ears)
         case .hex:
-            // Flat top and bottom, points left and right; corners rounded.
-            let h = s * 0.90, top = b.midY - h / 2, bottom = b.midY + h / 2
-            let pts = [CGPoint(x: b.minX + s * 0.25, y: top), CGPoint(x: b.maxX - s * 0.25, y: top), CGPoint(x: b.maxX, y: b.midY),
-                       CGPoint(x: b.maxX - s * 0.25, y: bottom), CGPoint(x: b.minX + s * 0.25, y: bottom), CGPoint(x: b.minX, y: b.midY)]
-            return rounded(pts, radius: s * 0.13)
+            // A hexagon with soft corners (a pebble with a hint of six sides).
+            var p = Path()
+            p.move(to: CGPoint(x: 37.9, y: 22))
+            p.addQuadCurve(to: CGPoint(x: 62.1, y: 22), control: CGPoint(x: 50, y: 15))
+            p.addLine(to: CGPoint(x: 73.4, y: 28.5))
+            p.addQuadCurve(to: CGPoint(x: 85.5, y: 49.4), control: CGPoint(x: 85.5, y: 35.5))
+            p.addLine(to: CGPoint(x: 85.5, y: 62.6))
+            p.addQuadCurve(to: CGPoint(x: 73.4, y: 83.5), control: CGPoint(x: 85.5, y: 76.5))
+            p.addLine(to: CGPoint(x: 62.1, y: 90))
+            p.addQuadCurve(to: CGPoint(x: 37.9, y: 90), control: CGPoint(x: 50, y: 97))
+            p.addLine(to: CGPoint(x: 26.6, y: 83.5))
+            p.addQuadCurve(to: CGPoint(x: 14.5, y: 62.6), control: CGPoint(x: 14.5, y: 76.5))
+            p.addLine(to: CGPoint(x: 14.5, y: 49.4))
+            p.addQuadCurve(to: CGPoint(x: 26.6, y: 28.5), control: CGPoint(x: 14.5, y: 35.5))
+            p.closeSubpath()
+            return p
         }
     }
 
-    /// A closed polygon with round corners.
-    static func rounded(_ pts: [CGPoint], radius: CGFloat) -> Path {
-        var p = Path()
-        let n = pts.count
-        let start = CGPoint(x: (pts[n - 1].x + pts[0].x) / 2, y: (pts[n - 1].y + pts[0].y) / 2)
-        p.move(to: start)
-        for i in 0..<n { p.addArc(tangent1End: pts[i], tangent2End: pts[(i + 1) % n], radius: radius) }
-        p.closeSubpath()
-        return p
+    /// The body's outline, placed so that `unitBox` fills `b`.
+    static func body(_ shape: AgentAvatarLook.Shape, in b: CGRect) -> Path {
+        let u = unitBox, k = b.width / u.width
+        return unitBody(shape).applying(CGAffineTransform(a: k, b: 0, c: 0, d: k, tx: b.minX - u.minX * k, ty: b.minY - u.minY * k))
     }
 
     static func draw(_ look: AgentAvatarLook, in ctx: inout GraphicsContext, side S: CGFloat, dark: Bool, pose: AgentAvatarPose = .rest) {
-        let fill = Color(nsColor: look.colour.fill(dark: dark))
-        let tint = Color(nsColor: look.colour.tint(dark: dark))
-        let deep = Color(nsColor: look.colour.deep)
-        let lw = max(1, S * 0.036 + 0.2)
+        let k = S / 100
+        let d = detail(side: S)
+        let colour = look.colour
+        let ink = Color(nsColor: colour.deep)
         let b = box(look, side: S)
         let s = b.width
-        let f = face(look.shape)
         let shape = body(look.shape, in: b)
-        let line = StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round)
-        ctx.fill(shape, with: .color(fill))
-        ctx.stroke(shape, with: .color(deep), style: line)
+        // 1. Dark: a faint white hairline just outside the body. Light, 48 pt and up: a soft shadow under it.
+        if dark {
+            var hair = ctx
+            hair.clip(to: shape, options: .inverse)
+            hair.stroke(shape, with: .color(.white.opacity(0.16)), lineWidth: 2 * max(k, 0.5))
+        } else if d.shadow {
+            var shade = ctx
+            shade.addFilter(.blur(radius: 1.6 * k))
+            shade.fill(Path(ellipseIn: CGRect(x: 20 * k, y: 93 * k, width: 60 * k, height: 6 * k)), with: .color(.black.opacity(0.14)))
+        }
+        // 2. The body: a vertical gradient from the top of the light to its bottom.
+        let light = Gradient(colors: [Color(nsColor: colour.top), Color(nsColor: colour.bottom)])
+        ctx.fill(shape, with: .linearGradient(light, startPoint: CGPoint(x: 50 * k, y: 10 * k), endPoint: CGPoint(x: 50 * k, y: 95 * k)))
+        var inside = ctx
+        inside.clip(to: shape)
+        // 3. The top-left light: a soft oval that fades out at its edge, just under the top of the head.
+        var glow = inside
+        glow.translateBy(x: 40 * k, y: (headTop(look.shape) + 11) * k)
+        glow.scaleBy(x: 1, y: 10.4 / 24)
+        let gr = 24 * k
+        let white = Color.white.opacity(highlightOpacity)
+        let fade = Gradient(stops: [.init(color: white, location: 0), .init(color: white, location: 0.55), .init(color: white.opacity(0), location: 1)])
+        glow.fill(Path(ellipseIn: CGRect(x: -gr, y: -gr, width: 2 * gr, height: 2 * gr)),
+                  with: .radialGradient(fade, center: .zero, startRadius: 0, endRadius: gr))
+        // 4. The inner rim: the ink at 22 %, just inside the edge (it gives the edge on a light window).
+        inside.stroke(shape, with: .color(ink.opacity(0.22)), lineWidth: 2 * d.rim)
+
+        // The face.
+        let f = face(look.shape)
         let c = CGPoint(x: b.minX + f.x * s, y: b.minY + f.y * s)
-        let r = f.eye * s
-        let wideR = r * 1.55
-        if pose.cheeks {
-            // The done face: two soft cheeks under the eyes (a second cue, for agents whose own eyes are already happy).
-            // Rose on most bodies; on the warm pink and coral bodies (where rose vanishes) a soft shade of the body's own deep colour.
-            let warm = look.colour == .pink || look.colour == .coral
-            let cheek = warm ? deep.opacity(0.3) : Color(red: 1, green: 0.42, blue: 0.48).opacity(dark ? 0.55 : 0.5)
-            let w = r * 2.0, h = r * 1.15, y = c.y + r * 1.75
-            for m in [-1.0, 1.0] as [CGFloat] {
-                let x = c.x + m * (f.gap * s + r * 0.55)
+        var left = CGPoint(x: c.x - f.gap * s, y: c.y), right = CGPoint(x: c.x + f.gap * s, y: c.y)
+        if d.snap {
+            left = CGPoint(x: left.x.rounded(), y: left.y.rounded())
+            right = CGPoint(x: right.x.rounded(), y: right.y.rounded())
+        }
+        if pose.cheeks && (d.lines || look.eyes == .happy) {
+            // The done face: two soft cheeks under the eyes. Below 36 pt only for eyes that are already happy (else
+            // the happy eyes alone show it). Rose on most bodies; on pink and coral (where rose vanishes) the ink.
+            let warm = colour == .pink || colour == .coral
+            let cheek = warm ? ink.opacity(0.3) : Color(red: 1, green: 0.42, blue: 0.48).opacity(dark ? 0.55 : 0.5)
+            let w = 11 * k, h = 6 * k
+            for (p, m) in [(left, -1.0), (right, 1.0)] as [(CGPoint, CGFloat)] {
+                let x = p.x + m * 6 * k, y = p.y + 11 * k
                 ctx.fill(Path(ellipseIn: CGRect(x: x - w / 2, y: y - h / 2, width: w, height: h)), with: .color(cheek))
             }
         }
-        eyes(pose.happy ? .happy : look.eyes, in: &ctx, left: CGPoint(x: c.x - f.gap * s, y: c.y), right: CGPoint(x: c.x + f.gap * s, y: c.y),
-             r: r, wideR: wideR, line: lw, deep: deep, shift: CGSize(width: pose.dx * s, height: pose.dy * s), lid: pose.lid)
-        // Lines that stand out of the body (a stem, the band) are light on dark, where the deep colour would vanish.
-        accessory(look, in: &ctx, box: b, face: f, eyeY: c.y, eyeGap: f.gap * s, r: r, wideR: wideR, line: line,
-                  tint: tint, deep: deep, outside: dark ? tint : deep)
+        var style = pose.happy ? AgentAvatarLook.Eyes.happy : look.eyes
+        if style == .wide && d.wideAsBright { style = .bright }
+        // Below 36 pt the eyes behind glasses draw a fifth smaller, so each lens keeps a clear ring round its eye.
+        let eyeK = look.accessory == .glasses && !d.lines ? k * 0.8 : k
+        eyes(style, in: &ctx, left: left, right: right, k: eyeK, ink: ink,
+             shift: CGSize(width: pose.dx * s, height: pose.dy * s), lid: pose.lid)
+        accessory(look, in: &ctx, side: S, dark: dark, left: left, right: right, detail: d)
     }
 
-    /// The two eyes (also drawn alone, larger, on the sheet's Eyes chips).
+    /// The two eyes (also drawn alone, larger, on the sheet's Eyes chips). `k`: points per unit.
     /// `shift` moves the eyes (wide eyes: only the pupils, so they stay inside their whites); `lid` 1 shuts them (a blink).
-    static func eyes(_ style: AgentAvatarLook.Eyes, in ctx: inout GraphicsContext, left: CGPoint, right: CGPoint, r: CGFloat,
-                     wideR: CGFloat, line: CGFloat, deep: Color, shift: CGSize = .zero, lid: CGFloat = 0) {
+    static func eyes(_ style: AgentAvatarLook.Eyes, in ctx: inout GraphicsContext, left: CGPoint, right: CGPoint, k: CGFloat,
+                     ink: Color, shift: CGSize = .zero, lid: CGFloat = 0) {
         for (i, base) in [left, right].enumerated() {
             let p = style == .wide ? base : CGPoint(x: base.x + shift.width, y: base.y + shift.height)
             var g = ctx
@@ -328,116 +433,153 @@ enum AgentAvatarDrawing {
                 g.scaleBy(x: 1, y: max(0.12, 1 - lid))
                 g.translateBy(x: -p.x, y: -p.y)
             }
-            let ctx = g
-            func dot(_ p: CGPoint) { ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)), with: .color(deep)) }
-            func arc(_ p: CGPoint) {
-                let R = r * 1.25
+            func oval(_ q: CGPoint, _ rx: CGFloat, _ ry: CGFloat) -> Path {
+                Path(ellipseIn: CGRect(x: q.x - rx, y: q.y - ry, width: 2 * rx, height: 2 * ry))
+            }
+            func spot(_ q: CGPoint, _ r: CGFloat, in h: GraphicsContext) { h.fill(oval(q, r, r), with: .color(.white)) }
+            // The glossy oval: ink, with a white spot at its top left (the same side as the body's light).
+            func glossy(_ m: CGFloat) {
+                g.fill(oval(p, 6.2 * k * m, 8.6 * k * m), with: .color(ink))
+                spot(CGPoint(x: p.x - 2 * k * m, y: p.y - 3.4 * k * m), 2.5 * k * m, in: g)
+            }
+            func arc() {
+                let w = 6.2 * k
                 var a = Path()
-                a.move(to: CGPoint(x: p.x - R, y: p.y + R * 0.45))
-                a.addCurve(to: CGPoint(x: p.x + R, y: p.y + R * 0.45), control1: CGPoint(x: p.x - R, y: p.y - R * 0.95),
-                           control2: CGPoint(x: p.x + R, y: p.y - R * 0.95))
-                ctx.stroke(a, with: .color(deep), style: StrokeStyle(lineWidth: max(1, r * 0.95), lineCap: .round))
+                a.move(to: CGPoint(x: p.x - w, y: p.y + 2.5 * k))
+                a.addCurve(to: CGPoint(x: p.x + w, y: p.y + 2.5 * k), control1: CGPoint(x: p.x - w, y: p.y - 6.5 * k),
+                           control2: CGPoint(x: p.x + w, y: p.y - 6.5 * k))
+                g.stroke(a, with: .color(ink), style: StrokeStyle(lineWidth: max(0.9, 4.5 * k), lineCap: .round))
             }
             switch style {
-            case .dots: dot(p)
+            case .dots:
+                glossy(1)
             case .bright:
-                let w = r * 1.7, h = r * 2.5
-                ctx.fill(Path(ellipseIn: CGRect(x: p.x - w / 2, y: p.y - h / 2, width: w, height: h)), with: .color(deep))
-                let g = r * 0.5
-                ctx.fill(Path(ellipseIn: CGRect(x: p.x + r * 0.05, y: p.y - h / 2 + r * 0.35, width: g, height: g)), with: .color(.white))
+                glossy(1.15)
+                spot(CGPoint(x: p.x - 2.6 * k, y: p.y + 4.8 * k), max(0.45, 1.2 * k), in: g)
             case .sleepy:
-                // The lower half of a disc under a flat lid.
-                let R = r * 1.25, y = p.y - r * 0.15
-                var half = Path()
-                half.move(to: CGPoint(x: p.x - R, y: y))
-                half.addCurve(to: CGPoint(x: p.x + R, y: y), control1: CGPoint(x: p.x - R, y: y + R * 1.33),
-                              control2: CGPoint(x: p.x + R, y: y + R * 1.33))
-                half.closeSubpath()
-                ctx.fill(half, with: .color(deep))
-                var lid = Path()
-                lid.move(to: CGPoint(x: p.x - R * 1.12, y: y)); lid.addLine(to: CGPoint(x: p.x + R * 1.12, y: y))
-                ctx.stroke(lid, with: .color(deep), style: StrokeStyle(lineWidth: max(1, r * 0.6), lineCap: .round))
-            case .happy: arc(p)
+                // The oval under a flat lid: its top 40 % is cut away.
+                let rx = 6.2 * k, ry = 8.6 * k, cut = p.y - ry + 0.8 * ry
+                var h = g
+                h.clip(to: Path(CGRect(x: p.x - rx - k, y: cut, width: 2 * rx + 2 * k, height: 2 * ry)))
+                h.fill(oval(p, rx, ry), with: .color(ink))
+                spot(CGPoint(x: p.x - 2 * k, y: cut + 2.6 * k), 1.8 * k, in: h)
+                var line = Path()
+                line.move(to: CGPoint(x: p.x - rx * 1.1, y: cut)); line.addLine(to: CGPoint(x: p.x + rx * 1.1, y: cut))
+                g.stroke(line, with: .color(ink), style: StrokeStyle(lineWidth: max(0.8, 1.8 * k), lineCap: .round))
+            case .happy:
+                arc()
             case .wide:
-                let white = Path(ellipseIn: CGRect(x: p.x - wideR, y: p.y - wideR, width: 2 * wideR, height: 2 * wideR))
-                ctx.fill(white, with: .color(.white))
-                ctx.stroke(white, with: .color(deep), lineWidth: max(0.9, line * 0.85))
-                let pr = r * 0.82, q = CGPoint(x: p.x + shift.width * 0.8, y: p.y + shift.height * 0.8)
-                ctx.fill(Path(ellipseIn: CGRect(x: q.x - pr, y: q.y - pr + r * 0.18, width: 2 * pr, height: 2 * pr)), with: .color(deep))
-            case .wink: i == 0 ? dot(p) : arc(p)
+                let sclera = oval(p, 9 * k, 9 * k)
+                g.fill(sclera, with: .color(.white))
+                g.stroke(sclera, with: .color(ink.opacity(0.35)), lineWidth: max(0.6, 1.2 * k))
+                let q = CGPoint(x: p.x + shift.width * 0.6, y: p.y + shift.height * 0.6 + 0.8 * k)
+                g.fill(oval(q, 5.5 * k, 5.5 * k), with: .color(ink))
+                spot(CGPoint(x: q.x - 1.8 * k, y: q.y - 2 * k), 1.9 * k, in: g)
+            case .wink:
+                if i == 0 { glossy(1) } else { arc() }
             }
         }
     }
 
-    static func accessory(_ look: AgentAvatarLook, in ctx: inout GraphicsContext, box b: CGRect, face f: Face, eyeY: CGFloat,
-                          eyeGap: CGFloat, r: CGFloat, wideR: CGFloat, line: StrokeStyle, tint: Color, deep: Color, outside: Color) {
-        let s = b.width, cx = b.minX + f.x * s
-        let top = b.minY + f.crown * s
-        let lw = line.lineWidth
-        func filled(_ p: Path) { ctx.fill(p, with: .color(tint)); ctx.stroke(p, with: .color(deep), style: line) }
+    /// Fixed accessory colours (their own, friendly; the same on every body).
+    static let leafDark = Color(red: 0x7B / 255, green: 0xCB / 255, blue: 0x4A / 255)
+    static let leafLight = Color(red: 0x9B / 255, green: 0xDD / 255, blue: 0x5E / 255)
+    static let gold = Color(red: 0xFF / 255, green: 0xCE / 255, blue: 0x4A / 255)
+    static let goldSmall = Color(red: 0xF0 / 255, green: 0xB4 / 255, blue: 0x29 / 255)
+    static let goldLine = Color(red: 0x6B / 255, green: 0x4A / 255, blue: 0)
+    static let bowPink = Color(red: 0xFF / 255, green: 0x8F / 255, blue: 0xB8 / 255)
+
+    /// The accessory, built in units and drawn at side S. Below 36 pt the ink lines go and only the fills stay.
+    static func accessory(_ look: AgentAvatarLook, in ctx: inout GraphicsContext, side S: CGFloat, dark: Bool,
+                          left: CGPoint, right: CGPoint, detail d: Detail) {
+        let k = S / 100
+        let colour = look.colour
+        let ink = Color(nsColor: colour.deep)
+        let top = Color(nsColor: colour.top)
+        // A part that stands off the body on a light window at list size: the deeper bottom colour, so it still reads.
+        let own = d.lines || dark ? top : Color(nsColor: colour.bottom)
+        // A line that stands out of the body: the ink on light; on dark the body's top colour (the ink would vanish).
+        let stem = dark ? top : ink
+        let t = headTop(look.shape), eyeY = eyeLine(look.shape)
+        func place(_ p: Path, dx: CGFloat = 0, dy: CGFloat) -> Path {
+            p.applying(CGAffineTransform(translationX: dx, y: dy).concatenating(CGAffineTransform(scaleX: k, y: k)))
+        }
+        func part(_ p: Path, _ fill: Color, line: Color? = nil, width: CGFloat = 1.6) {
+            ctx.fill(p, with: .color(fill))
+            if d.lines { ctx.stroke(p, with: .color(line ?? ink), style: StrokeStyle(lineWidth: width * k, lineJoin: .round)) }
+        }
+        func stroke(_ p: Path, _ colour: Color, _ width: CGFloat) {
+            ctx.stroke(p, with: .color(colour), style: StrokeStyle(lineWidth: max(0.8, width * k), lineCap: .round))
+        }
         switch look.accessory {
         case .none:
             break
         case .sprout:
-            var stem = Path()
-            stem.move(to: CGPoint(x: cx, y: top + s * 0.03)); stem.addLine(to: CGPoint(x: cx, y: top - s * 0.13))
-            ctx.stroke(stem, with: .color(outside), style: line)
+            let dy = t - 16
+            var line = Path()
+            line.move(to: CGPoint(x: 50, y: 17)); line.addLine(to: CGPoint(x: 50, y: 8))
+            stroke(place(line, dy: dy), stem, 3.2)
             for m in [-1.0, 1.0] as [CGFloat] {
-                var leaf = ctx
-                leaf.translateBy(x: cx + m * s * 0.115, y: top - s * 0.15)
-                leaf.rotate(by: .degrees(Double(m) * 24))
-                let p = Path(ellipseIn: CGRect(x: -s * 0.115, y: -s * 0.06, width: s * 0.23, height: s * 0.12))
-                leaf.fill(p, with: .color(tint)); leaf.stroke(p, with: .color(deep), style: line)
+                var leaf = Path()
+                leaf.move(to: CGPoint(x: 50, y: 9))
+                leaf.addCurve(to: CGPoint(x: 50 + m * 15, y: 9), control1: CGPoint(x: 50 + m * 6, y: 2), control2: CGPoint(x: 50 + m * 14, y: 4))
+                leaf.addCurve(to: CGPoint(x: 50, y: 9), control1: CGPoint(x: 50 + m * 10, y: 12), control2: CGPoint(x: 50 + m * 4, y: 12))
+                leaf.closeSubpath()
+                part(place(leaf, dy: dy), m < 0 ? leafDark : leafLight)
             }
         case .antenna:
-            var stem = Path()
-            stem.move(to: CGPoint(x: cx, y: top + s * 0.02)); stem.addLine(to: CGPoint(x: cx, y: top - s * 0.14))
-            ctx.stroke(stem, with: .color(outside), style: line)
-            let br = s * 0.07
-            filled(Path(ellipseIn: CGRect(x: cx - br, y: top - s * 0.17 - br, width: 2 * br, height: 2 * br)))
+            let dy = t - 14
+            var line = Path()
+            line.move(to: CGPoint(x: 50, y: 15)); line.addLine(to: CGPoint(x: 50, y: 6))
+            stroke(place(line, dy: dy), stem, 2.4)
+            part(place(Path(ellipseIn: CGRect(x: 45.8, y: 0.8, width: 8.4, height: 8.4)), dy: dy), own)
         case .crown:
-            let base = top + s * 0.05, peak = top - s * 0.17, valley = top - s * 0.06, half = s * 0.18
             var p = Path()
-            p.move(to: CGPoint(x: cx - half, y: base))
-            p.addLine(to: CGPoint(x: cx - half - s * 0.01, y: peak + s * 0.02))
-            p.addLine(to: CGPoint(x: cx - half * 0.5, y: valley))
-            p.addLine(to: CGPoint(x: cx, y: peak - s * 0.01))
-            p.addLine(to: CGPoint(x: cx + half * 0.5, y: valley))
-            p.addLine(to: CGPoint(x: cx + half + s * 0.01, y: peak + s * 0.02))
-            p.addLine(to: CGPoint(x: cx + half, y: base))
-            p.closeSubpath()
-            filled(p)
+            p.move(to: CGPoint(x: 37, y: 21)); p.addLine(to: CGPoint(x: 35, y: 8)); p.addLine(to: CGPoint(x: 43, y: 14))
+            p.addLine(to: CGPoint(x: 50, y: 5)); p.addLine(to: CGPoint(x: 57, y: 14)); p.addLine(to: CGPoint(x: 65, y: 8))
+            p.addLine(to: CGPoint(x: 63, y: 21)); p.closeSubpath()
+            // Tilted a little (−8°) round the middle of its base.
+            let tilt = CGAffineTransform(translationX: -50, y: -16).concatenating(CGAffineTransform(rotationAngle: -8 * .pi / 180))
+                .concatenating(CGAffineTransform(translationX: 50, y: 16))
+            part(place(p.applying(tilt), dy: t - 18), d.lines || dark ? gold : goldSmall, line: goldLine)
         case .glasses:
-            let lr = max(r * 2.05, (look.eyes == .wide ? wideR : r * 1.3) + r * 0.65)
-            let w = max(1, lw * 0.95)
-            for x in [cx - eyeGap, cx + eyeGap] {
-                ctx.stroke(Path(ellipseIn: CGRect(x: x - lr, y: eyeY - lr, width: 2 * lr, height: 2 * lr)), with: .color(deep), lineWidth: w)
+            // Round lenses that frame the eyes (they do not hide them). Below 36 pt: frames only.
+            let r = 11 * k, w = max(0.8, 2.4 * k)
+            for e in [left, right] {
+                let lens = Path(ellipseIn: CGRect(x: e.x - r, y: e.y - r, width: 2 * r, height: 2 * r))
+                if d.lines { ctx.fill(lens, with: .color(.white.opacity(0.22))) }
+                ctx.stroke(lens, with: .color(ink), lineWidth: w)
             }
-            var bridge = Path()
-            bridge.move(to: CGPoint(x: cx - eyeGap + lr, y: eyeY - lr * 0.15))
-            bridge.addLine(to: CGPoint(x: cx + eyeGap - lr, y: eyeY - lr * 0.15))
-            ctx.stroke(bridge, with: .color(deep), style: StrokeStyle(lineWidth: w, lineCap: .round))
+            if d.lines {
+                var bridge = Path()
+                bridge.move(to: CGPoint(x: left.x + r, y: left.y - 1 * k))
+                bridge.addQuadCurve(to: CGPoint(x: right.x - r, y: right.y - 1 * k), control: CGPoint(x: (left.x + right.x) / 2, y: left.y - 3.5 * k))
+                ctx.stroke(bridge, with: .color(ink), style: StrokeStyle(lineWidth: w, lineCap: .round))
+            }
         case .bow:
-            // A bow tie at the bottom of the body (clear of ears and of anything on the head).
-            // Solid, so at list size it reads as a tie (an outlined one read as a grin).
-            let y = b.minY + bottomOf(look.shape) * s, wx = s * 0.19, wy = s * 0.10
+            // A small hair bow at the top right of the head.
+            var p = Path()
             for m in [-1.0, 1.0] as [CGFloat] {
-                let wing = rounded([CGPoint(x: cx, y: y), CGPoint(x: cx + m * wx, y: y - wy), CGPoint(x: cx + m * wx, y: y + wy)], radius: s * 0.03)
-                ctx.fill(wing, with: .color(deep)); ctx.stroke(wing, with: .color(deep), style: line)
+                p.move(to: .zero); p.addLine(to: CGPoint(x: m * 11, y: -7))
+                p.addQuadCurve(to: CGPoint(x: m * 11, y: 7), control: CGPoint(x: m * 14, y: 0)); p.closeSubpath()
             }
-            let k = s * 0.045
-            let knot = Path(roundedRect: CGRect(x: cx - k, y: y - k, width: 2 * k, height: 2 * k), cornerRadius: k * 0.6, style: .continuous)
-            ctx.fill(knot, with: .color(tint)); ctx.stroke(knot, with: .color(deep), lineWidth: max(0.8, lw * 0.7))
+            p.addEllipse(in: CGRect(x: -3, y: -3, width: 6, height: 6))
+            let at = look.shape == .peak ? CGPoint(x: 69, y: 40) : CGPoint(x: 74, y: 30)
+            let turn = CGAffineTransform(rotationAngle: 18 * .pi / 180).concatenating(CGAffineTransform(translationX: at.x, y: at.y))
+            part(place(p.applying(turn), dy: 0), bowPink)
         case .headphones:
-            let half = f.half * s
-            var band = Path()
-            band.move(to: CGPoint(x: cx - half, y: eyeY - s * 0.02))
-            band.addCurve(to: CGPoint(x: cx + half, y: eyeY - s * 0.02),
-                          control1: CGPoint(x: cx - half, y: top - s * 0.24), control2: CGPoint(x: cx + half, y: top - s * 0.24))
-            ctx.stroke(band, with: .color(outside), style: StrokeStyle(lineWidth: lw * 1.5, lineCap: .round))
-            let w = s * 0.15, h = s * 0.28
-            for x in [cx - half, cx + half] {
-                filled(Path(roundedRect: CGRect(x: x - w / 2, y: eyeY - h * 0.35, width: w, height: h), cornerRadius: w * 0.45, style: .continuous))
+            let half = halfAtEyes(look.shape)
+            if d.band {
+                // The band over the head: its middle a little above the top of the head.
+                let cy = (t - 3 - 0.25 * eyeY) / 0.75
+                var band = Path()
+                band.move(to: CGPoint(x: 50 - half + 1, y: eyeY))
+                band.addCurve(to: CGPoint(x: 50 + half - 1, y: eyeY), control1: CGPoint(x: 50 - half + 1, y: cy), control2: CGPoint(x: 50 + half - 1, y: cy))
+                stroke(place(band, dy: 0), stem, 4)
+            }
+            for m in [-1.0, 1.0] as [CGFloat] {
+                let cup = Path(roundedRect: CGRect(x: 50 + m * half - 6, y: eyeY - 9, width: 12, height: 20), cornerRadius: 6, style: .continuous)
+                part(place(cup, dy: 0), own, width: 2)
             }
         }
     }
@@ -812,8 +954,8 @@ struct AgentLookEditor: View {
                     AgentAvatar(look: look.with(\.shape, v).with(\.accessory, .none), size: 26)
                 } pick: { look.shape = $0 }
                 row(AgentAvatarLook.Colour.allCases, selected: look.colour, label: { Self.label("Colour", $0.title) }) { v in
-                    Circle().fill(Color(nsColor: v.fill(dark: scheme == .dark)))
-                        .overlay(Circle().strokeBorder(Color(nsColor: v.deep).opacity(scheme == .dark ? 0 : 0.85), lineWidth: 1))
+                    Circle().fill(LinearGradient(colors: [Color(nsColor: v.top), Color(nsColor: v.bottom)], startPoint: .top, endPoint: .bottom))
+                        .overlay(Circle().strokeBorder(scheme == .dark ? Color.white.opacity(0.16) : Color(nsColor: v.deep).opacity(0.22), lineWidth: 1))
                         .frame(width: 18, height: 18)
                 } pick: { look.colour = $0 }
                 row(AgentAvatarLook.Eyes.allCases, selected: look.eyes, label: { Self.label("Eyes", $0.title) }) { v in
@@ -874,11 +1016,13 @@ private struct AgentEyesChip: View {
             let rect = CGRect(x: (sz.width - side) / 2, y: (sz.height - side) / 2, width: side, height: side)
             let patch = Path(roundedRect: rect, cornerRadius: 7, style: .continuous)
             let deep = Color(nsColor: look.colour.deep)
-            ctx.fill(patch, with: .color(Color(nsColor: look.colour.fill(dark: dark))))
-            ctx.stroke(patch, with: .color(deep), lineWidth: 1)
-            let r: CGFloat = 2.1, gap: CGFloat = 5
+            let light = Gradient(colors: [Color(nsColor: look.colour.top), Color(nsColor: look.colour.bottom)])
+            ctx.fill(patch, with: .linearGradient(light, startPoint: CGPoint(x: rect.midX, y: rect.minY), endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
+            ctx.stroke(patch, with: .color(dark ? Color.white.opacity(0.16) : deep.opacity(0.22)), lineWidth: 1)
+            // The eyes at 42 pt scale, so every style (Wide included) shows in full.
+            let gap: CGFloat = 5.2
             AgentAvatarDrawing.eyes(eyes, in: &ctx, left: CGPoint(x: rect.midX - gap, y: rect.midY), right: CGPoint(x: rect.midX + gap, y: rect.midY),
-                                    r: r, wideR: r * 1.55, line: 1, deep: deep)
+                                    k: 0.42, ink: deep)
         }
         .frame(width: 26, height: 26)
     }

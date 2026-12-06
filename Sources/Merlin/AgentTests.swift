@@ -578,6 +578,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S2Checks(check) }
         MainActor.assumeIsolated { agentR16R1Checks(check) }
         MainActor.assumeIsolated { agentR16R2aChecks(check) }
+        MainActor.assumeIsolated { agentR17AvatarDrawChecks(check) }
         MainActor.assumeIsolated { agentR16S3Checks(check) }
         MainActor.assumeIsolated { agentR16R3aChecks(check) }
         MainActor.assumeIsolated { agentR16S4Checks(check) }

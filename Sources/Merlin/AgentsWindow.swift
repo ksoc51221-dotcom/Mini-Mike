@@ -1957,6 +1957,8 @@ extension AgentsWindow {
         let view = ThemedRoot {
             VStack(alignment: .leading, spacing: 14) {
                 line(shapes, size: 28); line(eyes, size: 28); line(acc, size: 28); line(tints, size: 28)
+                // Round 17: the roster's other size (32 pt).
+                line(shapes, size: 32); line(eyes, size: 32); line(acc, size: 32)
                 HStack(spacing: 6) { ForEach(Array((shapes + acc.suffix(3)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
                 HStack(spacing: 6) { ForEach(Array((eyes + acc.prefix(4)).enumerated()), id: \.offset) { _, l in enlarged(l) } }
                 line(shapes, size: 96); line(acc, size: 96); line(eyes, size: 96)
@@ -1966,7 +1968,7 @@ extension AgentsWindow {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Ink.surface)
         }
-        snap(view, size: NSSize(width: 900, height: 960), dark: dark, to: out)
+        snap(view, size: NSSize(width: 900, height: 1110), dark: dark, to: out)
     }
 
     /// Round 16, slice 2: each state's still frame (Reduce Motion and pictures), one row per state, at 96 pt and at
