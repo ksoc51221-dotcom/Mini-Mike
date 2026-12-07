@@ -8853,37 +8853,66 @@ extension FeatureTests {
         let atSam = rBots.create(name: "＠Sam", role: "x", model: "haiku")
         check("r17c2 resolve: exact first, then without the @", atSam != nil && rBots.resolve("＠Sam")?.id == atSam?.id
               && rBots.resolve("@Helper")?.id == helper.id)
-        // Repair C2-1: a hand-off run's routine access carries Merlin's rules; a typed run's does not.
-        check("r17c2 routine access: a hand-off run to another agent carries Merlin's rules; a typed run none",
-              toHelper?.tools?.schedules?.starterRules == ["Never text anyone"] && typedHelper?.tools?.schedules?.starterRules == []
-              && toMerlin?.tools?.schedules?.starterRules == [])
-        var made = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
-        made.creator = strict.id
-        toStrict?.tools?.schedules?.stamp(&made)
-        check("r17c2 routine: a routine made in that run keeps Merlin's rule with its creator's (frozen)",
-              Set(made.creatorRules ?? []) == ["Never text anyone", "Be brief"] && made.creatorRulesUnchecked == nil)
-        var typedMade = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
-        typedMade.creator = strict.id
-        typedStrict?.tools?.schedules?.stamp(&typedMade)
-        check("r17c2 routine: one made in a typed chat is unchanged", typedMade.creatorRules == nil && typedMade.creatorRulesUnchecked == nil)
-        _ = rBots.schedules.add(made)
-        let later = run { _ = rBots.runRoutine(made, data: nil, catchUp: false) }
-        check("r17c2 routine: its later run keeps Merlin's rule", later?.tools?.rules.contains("Never text anyone") == true)
-        _ = rBots.schedules.cancel(made.id)
-        let plain = AgentSchedule(botID: strict.id, task: "x", when: .daily(hour: 19, minute: 0), created: Date())
-        let round = (try? JSONEncoder().encode(plain)).flatMap { try? JSONDecoder().decode(AgentSchedule.self, from: $0) }
-        check("r17c2 routine: an old routine decodes the same", round?.creatorRules == nil && round?.creatorRulesUnchecked == nil && round?.task == "x")
-        // Repair C2-6: the starter's unchecked flag reaches the run and a routine made in it.
+        // Repair C2-6: the starter's unchecked flag reaches the hand-off run.
         var h = AgentBots.Handoff(words: "plan", marks: AgentMarks())
         h.starterUnchecked = true
         let uncheckedRun = run { _ = rBots.dispatch("plan my week", to: helper.id, origin: .user, handoff: h) }
-        var uMade = AgentSchedule(botID: helper.id, task: "x", when: .daily(hour: 19, minute: 0), created: Date())
-        uncheckedRun?.tools?.schedules?.stamp(&uMade)
-        check("r17c2 starterUnchecked: the run asks before risky steps and its routine keeps the flag",
-              uncheckedRun?.tools?.rulesUnchecked == true && uMade.creatorRulesUnchecked == true)
-        // Repair C2-3: no pure seam (`AgentLoop.run` needs the CLI); the reset now sits below the isRunning guard (source).
-        let loopSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentLoop.swift"), encoding: .utf8)) ?? ""
-        let guardAt = loopSrc.range(of: "guard !isRunning else")?.lowerBound, resetAt = loopSrc.range(of: "stopReason = nil")?.lowerBound
-        check("r17c2 stop: the Stop reset runs only after the isRunning guard", guardAt != nil && resetAt != nil && guardAt! < resetAt!)
+        check("r17c2 starterUnchecked: the hand-off run asks before risky steps", uncheckedRun?.tools?.rulesUnchecked == true)
+        // (The C2-3 source check of AgentLoop.swift is dropped: it needs the source on disk, and `run` has no seam without the CLI.)
+
+        // Repair C3: a routine made in a hand-off run records only its starter; each run reads the lists separately.
+        check("r17c3 create: a name that differs only by a leading @ or ＠ is refused",
+              rBots.create(name: "@Helper", role: "x", model: "haiku") == nil && rBots.create(name: "＠Strict", role: "x", model: "haiku") == nil)
+        let merlin6 = (1...6).map { "Merlin rule \($0)" }, helper6 = (1...6).map { "Helper rule \($0)" }
+        _ = rBots.setRules(merlin6.joined(separator: "\n"), bot: merlin.id)
+        _ = rBots.setRules(helper6.joined(separator: "\n"), bot: helper.id)
+        let viaHelper = run { _ = AgentBots.handoffRun("plan my week", agent: "Helper", words: "plan my week", marks: AgentMarks(), bots: rBots, pool: rPool) }
+        check("r17c3 access: a hand-off run to another agent records Merlin as its starter; a typed run and a hand-off to Merlin none",
+              viaHelper?.tools?.schedules?.starter == merlin.id && typedHelper?.tools?.schedules?.starter == nil && toMerlin?.tools?.schedules?.starter == nil)
+        var made = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
+        made.creator = helper.id
+        viaHelper?.tools?.schedules?.stamp(&made)
+        var typedMade = AgentSchedule(botID: strict.id, task: "check my week", when: .daily(hour: 19, minute: 0), created: Date())
+        typedMade.creator = helper.id
+        typedHelper?.tools?.schedules?.stamp(&typedMade)
+        check("r17c3 routine: it records the starter and copies no rules; a typed chat's routine is unchanged",
+              made.starter == merlin.id && made.creatorRules == nil && made.creatorRulesUnchecked == nil
+              && typedMade.starter == nil && typedMade.creatorRules == nil)
+        _ = rBots.schedules.add(made)
+        func stored() -> AgentSchedule? { rBots.schedules.schedules.first { $0.id == made.id } }
+        let first = run { _ = rBots.runRoutine(stored() ?? made, data: nil, catchUp: false) }
+        let got = Set(first?.tools?.rules ?? [])
+        check("r17c3 (a) 6 + 6: all 12 rules reach the run, with the target's: \(got.count)",
+              got.isSuperset(of: Set(merlin6 + helper6 + ["Be brief"])))
+        _ = rBots.setRules((merlin6 + ["Merlin rule 7"]).joined(separator: "\n"), bot: merlin.id)
+        _ = rBots.setRules((helper6 + ["Helper rule 7"]).joined(separator: "\n"), bot: helper.id)
+        let second = run { _ = rBots.runRoutine(stored() ?? made, data: nil, catchUp: false) }
+        check("r17c3 (c) a rule added later to the creator or to Merlin reaches the next run",
+              second?.tools?.rules.contains("Merlin rule 7") == true && second?.tools?.rules.contains("Helper rule 7") == true)
+        _ = rBots.delete(helper.id)
+        let third = run { _ = rBots.runRoutine(stored() ?? made, data: nil, catchUp: false) }
+        let after = Set(third?.tools?.rules ?? [])
+        check("r17c3 (b) the creator deleted: its rules frozen, Merlin's still read, the starter kept",
+              stored()?.starter == merlin.id && stored()?.creatorRules?.contains("Helper rule 7") == true
+              && after.isSuperset(of: Set(merlin6 + ["Merlin rule 7", "Helper rule 7", "Be brief"])))
+        var lostMerlin = merlin
+        lostMerlin.rulesUnchecked = true
+        let s0 = stored() ?? made
+        check("r17c3 (b) unchecked: the starter's lost-rules state is read now; a gone starter falls back to the default agent, or asks",
+              AgentBots.routineStarter(s0, bots: [lostMerlin], fallback: lostMerlin)?.unchecked == true
+              && AgentBots.routineStarter(s0, bots: [], fallback: lostMerlin)?.unchecked == true
+              && AgentBots.routineStarter(s0, bots: [], fallback: nil).map { $0.rules.isEmpty && $0.unchecked } == true
+              && AgentBots.routineStarter(typedMade, bots: [lostMerlin], fallback: lostMerlin) == nil)
+        // (d) Old files: a routine from before C2, and one cc65533 stamped (merged rules frozen in creatorRules, no starter).
+        let oldJSON = (try? JSONEncoder().encode(typedMade)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let oldBack = try? JSONDecoder().decode(AgentSchedule.self, from: Data(oldJSON.utf8))
+        var c2 = typedMade
+        c2.creatorRules = ["Never text anyone", "Be brief"]
+        c2.creatorRulesUnchecked = true
+        let c2Back = (try? JSONEncoder().encode(c2)).flatMap { try? JSONDecoder().decode(AgentSchedule.self, from: $0) }
+        check("r17c3 (d) old files decode the same (no starter key, no starter)",
+              !oldJSON.contains("starter") && oldBack?.starter == nil && oldBack?.creatorRules == nil && oldBack?.task == typedMade.task
+              && c2Back?.creatorRules == ["Never text anyone", "Be brief"] && c2Back?.creatorRulesUnchecked == true && c2Back?.starter == nil)
+        _ = rBots.schedules.cancel(made.id)
     }
 }

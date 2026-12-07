@@ -141,6 +141,10 @@ struct AgentSchedule: Codable, Identifiable, Equatable {
     /// Repair 4, finding 2: the deleted creator was in the lost-rules state: each risky step of a run asks. It stays
     /// until the routine is cancelled (no sheet can clear it). Nil: no.
     var creatorRulesUnchecked: Bool? = nil
+    /// Repair C3: the routine was made in a Tab + Q hand-off run, started through this agent (Merlin). Each run reads that
+    /// agent's rules and lost-rules state NOW, as its own list (never merged into `creatorRules`). Nil: older files, and
+    /// every routine made in a typed chat. `freezeCreator` never touches it.
+    var starter: UUID? = nil
     /// Repair 4, finding 6: event checks that could not read their source, in a row (nil: none). Each one waits the
     /// back-off before the next check; the third puts one line in the agent's chat; a good read clears it.
     var readFails: Int? = nil
@@ -489,18 +493,13 @@ struct AgentScheduleAccess {
     var nameOf: (UUID) -> String? = { _ in nil }
     var now: () -> Date = { Date() }
     var calendar: Calendar = .autoupdatingCurrent
-    /// Repair C2-1: in a Tab + Q hand-off run to an agent that is not Merlin, Merlin's rules (`Handoff.starterRules`) and
-    /// the creating agent's own rules; a routine made in that run keeps both, frozen (`stamp`). Empty: unchanged.
-    var starterRules: [String] = []
-    var starterUnchecked = false
-    var creatorOwnRules: [String] = []
-    var creatorOwnUnchecked = false
+    /// Repair C3: in a Tab + Q hand-off run to an agent that is not Merlin, the agent the run was started through. A
+    /// routine made in that run records it (`stamp`); its runs read that agent's rules then. Nil: a typed chat, unchanged.
+    var starter: UUID? = nil
 
-    /// Repair C2-1: a NEW routine made in this run carries the starter's rules with the creator's (a typed chat: unchanged).
+    /// Repair C3: a NEW routine made in this run records the starter (its rules are read at each run, not copied here).
     func stamp(_ s: inout AgentSchedule) {
-        guard !starterRules.isEmpty || starterUnchecked else { return }
-        s.creatorRules = AgentRules.merged([starterRules, creatorOwnRules])
-        s.creatorRulesUnchecked = (starterUnchecked || creatorOwnUnchecked) ? true : nil
+        if let starter { s.starter = starter }
     }
     /// The yes/no before a routine is made (tests set a fake).
     var confirm: (AgentQuestion) -> Bool = { AgentDialog.ask($0) }

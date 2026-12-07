@@ -508,6 +508,8 @@ final class AgentBots: ObservableObject {
         /// rules (the rules the quick loop ran under), so the model's pick can never shop for a rule-free agent.
         var starterRules: [String] = []
         var starterUnchecked = false
+        /// Repair C3: that default agent, so a routine made in the run records it (its rules are read at each run).
+        var starterID: UUID? = nil
     }
 
     /// The quick loop's `start_agent` (main.swift): the task goes to the agent the loop named (else "Merlin") as an ATTENDED user
@@ -528,6 +530,7 @@ final class AgentBots: ObservableObject {
             if let starter = bots.defaultBot, starter.id != b.id {
                 h.starterRules = starter.rules ?? []
                 h.starterUnchecked = starter.rulesUnchecked == true
+                h.starterID = starter.id
             }
             let r = bots.dispatch(task, to: b.id, origin: .user, handoff: h)
             // Repair C2-2: the suffix only when the job started (a cap or a busy agent's line stays as it is).
@@ -540,6 +543,15 @@ final class AgentBots: ObservableObject {
         o.userWords = words
         o.startMarks = marks
         return (nil, pool.start(task, name: nil, botID: nil, options: o))
+    }
+
+    /// Repair C3: the starter of a routine made in a hand-off run, read NOW: its rules and lost-rules state. A starter that
+    /// is gone falls back to the default agent's current rules; with no default agent either, every risky step asks.
+    /// Nil: no starter (a typed chat's routine, an older file).
+    static func routineStarter(_ s: AgentSchedule?, bots: [AgentBot], fallback: AgentBot?) -> (rules: [String], unchecked: Bool)? {
+        guard let sid = s?.starter else { return nil }
+        guard let who = bots.first(where: { $0.id == sid }) ?? fallback else { return ([], true) }
+        return (who.rules ?? [], who.rulesUnchecked == true)
     }
 
     /// Round 17, slice C: the agent a name means (exact, any case), else the default agent "Merlin". Reads only.
@@ -617,15 +629,19 @@ final class AgentBots: ObservableObject {
             ?? Self.promptChat(chatShown).filter { $0.privateData == true }.map(\.text)
         let chatPrivate = !flaggedTexts.isEmpty
         // Repair 2, R1: the rules follow the work: an asked agent runs under its caller's (whole chain's) rules too; a
-        // routine under the rules of the agent whose chat made it, read now; a Tab + Q hand-off under Merlin's rules too
-        // when it went to another agent (Repair C1-1: `Handoff.starterRules`).
+        // routine under the rules of the agent whose chat made it, read now (a frozen copy once it is deleted); a Tab + Q
+        // hand-off under Merlin's rules too when it went to another agent (Repair C1-1), and a routine made in such a run
+        // under Merlin's rules read at each run (Repair C3: `AgentSchedule.starter`).
         let routineSched = schedule.flatMap { sid in schedules.schedules.first { $0.id == sid } }
         let creatorRules: [String] = routineSched.map { s in s.creatorRules ?? rules(s.creator ?? s.botID) } ?? []
         // Repair 4, finding 2: the lost-rules state goes with the rules (a frozen copy, or the creator's now).
         let creatorUnchecked: Bool = routineSched.map { s in
             s.creatorRules != nil ? s.creatorRulesUnchecked == true : bots.first { $0.id == (s.creator ?? s.botID) }?.rulesUnchecked == true
         } ?? false
-        let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, handoff?.starterRules ?? [], b.rules ?? []])
+        // Repair C3: a routine made in a hand-off run: the starter's rules read now, as their own list (each list keeps its
+        // own 10-line limit, so none is cut).
+        let starterNow = Self.routineStarter(routineSched, bots: bots, fallback: defaultBot)
+        let runRules = AgentRules.merged([ask?.rules ?? [], creatorRules, handoff?.starterRules ?? [], starterNow?.rules ?? [], b.rules ?? []])
         let prompt = Self.prompt(task: ask != nil ? AgentEvents.inline(task) : task, bot: b, chat: chatShown, facts: facts(id), data: data,
                                  unattended: origin.isUnattended ? (ask.map { "a question the agent \($0.from) asked" } ?? routine ?? "a task another agent handed over") : nil,
                                  others: mayAsk ? bots.filter { $0.id != id && !(ask?.chain.contains($0.id) ?? false) } : [],
@@ -666,7 +682,7 @@ final class AgentBots: ObservableObject {
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer
         // Repair 3, finding 4: lost rules Merlin has not checked: every risky step asks.
         opts.rulesUnchecked = b.rulesUnchecked == true || ask?.rulesUnchecked == true || creatorUnchecked
-            || handoff?.starterUnchecked == true
+            || handoff?.starterUnchecked == true || starterNow?.unchecked == true
         // The tool only in an attended run, and only for a task Merlin's typed words of this run name.
         if attended {
             opts.taughtLookup = { [weak self] name in
@@ -688,12 +704,9 @@ final class AgentBots: ObservableObject {
         // it, and the routine tools, to a user run only.
         opts.remember = { [weak self] fact in self?.remember(fact, bot: id) ?? "Not saved: the agent is gone." }
         opts.schedules = scheduleAccess(for: id)
-        // Repair C2-1: a routine made in a hand-off run keeps Merlin's rules (the run's starter rules), frozen with this agent's.
-        if let handoff, var access = opts.schedules, !handoff.starterRules.isEmpty || handoff.starterUnchecked {
-            access.starterRules = handoff.starterRules
-            access.starterUnchecked = handoff.starterUnchecked
-            access.creatorOwnRules = b.rules ?? []
-            access.creatorOwnUnchecked = b.rulesUnchecked == true
+        // Repair C3: a routine made in a hand-off run records the starter (Merlin); each of its runs reads Merlin's rules then.
+        if let sid = handoff?.starterID, var access = opts.schedules {
+            access.starter = sid
             opts.schedules = access
         }
         final class Ref { var ended = false; var slept = false; var job: UUID? }
