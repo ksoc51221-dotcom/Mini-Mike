@@ -46,7 +46,9 @@ enum AgentRequest {
     /// Where spoken words go, in the order the app checks them (`main.swift`): a fixed rule, a calendar card, the agent
     /// loop (a task), a quick answer (a short fact question), or a chat.
     /// Round 18 (W1): `wide`: spoken words no list reads that are not talk go to the same loop with the wide profile.
-    enum Path: String { case rule, calendar, note, agent, quick, chat, wide }
+    /// Round 18 (F2): `decide`: the lists can't tell act from talk: one short route-model call (`SpokenRoute`) decides
+    /// (main.swift `voiceCommand`, then `decided`).
+    enum Path: String { case rule, calendar, note, agent, quick, chat, wide, decide }
 
     /// `chatOpen`: a chat is open (`dock.hasOpenChat`): a quick answer is skipped and words about the chat's answer stay there.
     static func path(_ spoken: String, context: ActionContext, sheets: [String] = [], agents: AgentBots? = nil,
@@ -57,11 +59,37 @@ enum AgentRequest {
         case .ask:
             if VoiceNote.parse(text) != nil { return .note }
             if looksLikeRequest(text, context: context) || agents?.route(text) != nil { return .agent }
-            if goesWide(text, chatOpen: chatOpen, context: context) { return .wide }
-            return !chatOpen && looksLikeQuickQuestion(text) ? .quick : .chat
+            switch verdict(text, chatOpen: chatOpen, context: context) {
+            case .act: return .wide
+            case .talk: return talkPath(text, chatOpen: chatOpen)
+            case .undecided: return .decide
+            }
         case .video: return .chat
         default: return .rule
         }
+    }
+
+    /// Talk: a quick answer for a short fact question with no chat open, otherwise a chat.
+    static func talkPath(_ text: String, chatOpen: Bool) -> Path {
+        !chatOpen && looksLikeQuickQuestion(text) ? .quick : .chat
+    }
+
+    /// F2: the route model's label for `.decide` words → the path. Nil (an error, a timeout, a junk answer, the day
+    /// limit) is the fallback: no chat open → act (the wide loop; its own gates and caps still apply); a chat open →
+    /// the words stay in the chat. The label never opens a gate: the tools ask and check as always.
+    static func decided(_ text: String, label: RouteLabel?, chatOpen: Bool) -> Path {
+        switch label {
+        case .act?: return .wide
+        case .talk?: return talkPath(text, chatOpen: chatOpen)
+        case nil: return chatOpen ? .chat : .wide
+        }
+    }
+
+    /// Tests and the review: the whole spoken route with a route-model stand-in (`label` is called only for `.decide`).
+    static func spokenPath(_ spoken: String, context: ActionContext, chatOpen: Bool = false,
+                           label: (String) -> RouteLabel?) -> Path {
+        let p = path(spoken, context: context, chatOpen: chatOpen)
+        return p == .decide ? decided(CommandCenter.cleaned(spoken), label: label(CommandCenter.cleaned(spoken)), chatOpen: chatOpen) : p
     }
 
     /// A short fact question ("who won the World Cup in 2022", "how tall is Everest"): a quick answer in seconds.
@@ -82,16 +110,13 @@ enum AgentRequest {
     /// W1r (R4): verbs after "can you" that still ask a fact ("can you name the capital of Peru").
     static let quickVerbs: Set<String> = ["name", "calculate", "solve", "work"]
 
-    // MARK: Round 18 (W1): the wide route (spoken words only; local word checks, no model call)
+    // MARK: Round 18 (F2): the spoken route's sure lists (local word checks, no model call)
+    //
+    // The lists decide only SURE cases: an order form with a Mac thing acts; a wh-question, a knowledge question or a
+    // talk verb with no Mac thing is talk. Everything else (statements, want-forms, complaints, a lone order verb) is
+    // `.undecided` and goes to the route model (`SpokenRoute`). There are no more guessing lists (no statement starts,
+    // no want-form verb lists).
 
-    /// W1r (R2): words that open a statement, not an order ("I think …", "my brother says …", "the graph is …"): talk.
-    /// The want-forms ("I need you to …", "I want you to …", "I'd like you to …") are cut by `core` first, so they stay orders.
-    static let statementStarts: Set<String> = ["i", "i'm", "im", "i've", "ive", "i'd", "i'll", "my", "the", "this", "that", "it",
-                                               "it's", "its", "there", "there's", "theres", "we", "we're", "you", "you're", "youre",
-                                               "so", "well", "yeah", "yep", "nope", "because", "but", "and", "also", "actually",
-                                               "maybe", "hmm", "um", "uh", "he", "she", "they", "he's", "she's", "they're", "his",
-                                               "her", "their", "our", "a", "an", "just", "oh", "sure", "alright", "fine", "anyway",
-                                               "honestly", "basically", "if", "when", "then"]
     /// W1r (R2): maths and wording verbs (never a Mac task): "solve 2x plus 3 equals 7", "name three causes of the war".
     static let mathVerbs: Set<String> = ["solve", "calculate", "simplify", "differentiate", "integrate", "factorise", "factorize",
                                          "expand", "evaluate", "prove", "name", "spell", "rephrase", "paraphrase", "proofread"]
@@ -102,38 +127,6 @@ enum AgentRequest {
         "increase", "decrease", "dim", "brighten", "minimize", "minimise", "maximize", "maximise", "quit", "launch",
         "hear", "see", "listen", "watch", "view"])
 
-    /// Round 18, W1r2: the want-forms of an order ("I need a timer for ten minutes", "I want to hear some jazz").
-    static let wantLeads: [[String]] = [["i", "need"], ["i", "want"], ["i'd", "like"], ["id", "like"], ["i", "would", "like"],
-                                        ["i", "wanna"], ["i", "gotta"], ["i", "have", "to"], ["i've", "got", "to"],
-                                        ["ive", "got", "to"], ["i", "got", "to"]]
-    /// After "I want to …": a mind or talk verb, or a rest, keeps the words talk ("I'd like to know why …").
-    static let mindVerbs: Set<String> = ["know", "understand", "learn", "ask", "talk", "tell", "say", "think", "sleep", "rest",
-                                         "relax", "cry", "feel", "be", "study", "revise", "practise", "practice", "chat"]
-    /// After "I need a …": a feeling or study help keeps the words talk ("I need a break", "I need some help").
-    static let feelingWords: Set<String> = ["break", "rest", "nap", "hug", "holiday", "vacation", "sleep", "help", "advice",
-                                            "hint", "explanation", "friend", "minute", "moment"]
-
-    /// True: a want-form that gives an order (a Mac thing, a tool's noun or an order verb follows); false: a want-form
-    /// that is talk (a mind verb, a feeling, study help); nil: not a want-form.
-    static func wantOrder(_ words: [String]) -> Bool? {
-        for lead in wantLeads where words.starts(with: lead) {
-            var rest = Array(words.dropFirst(lead.count))
-            guard let next = rest.first else { return false }
-            func thing(_ w: [String]) -> Bool { w.contains { macThings.contains($0) || toolNouns.contains($0) } }
-            if lead.last == "to" || next == "to" {
-                if lead.last != "to" { rest.removeFirst() }
-                guard let verb = rest.first, !mindVerbs.contains(verb) else { return false }
-                return orderVerbs.contains(verb) || thing(rest)
-            }
-            if ["a", "an", "some", "my", "the"].contains(next) || next.contains(where: \.isNumber) {
-                if thing(rest) { return true }
-                if rest.contains(where: feelingWords.contains) { return false }
-                return false
-            }
-            return false // "I need help with question 4"
-        }
-        return nil
-    }
     /// W1r (R3): nouns a Mac tool works on (with a chat open, an order needs one of these, an app or a routine to go wide).
     static let toolNouns: Set<String> = ["screenshot", "screen", "window", "windows", "app", "apps", "website", "site", "url",
                                          "link", "file", "youtube", "google", "browser", "safari", "chrome", "finder", "volume"]
@@ -152,17 +145,17 @@ enum AgentRequest {
                                          "timer", "timers", "alarm", "dock", "downloads", "desktop", "documents", "files",
                                          "folder", "trash", "bin", "spotify", "song", "music", "playing", "email", "emails",
                                          "inbox", "messages", "tabs", "chats", "merlin"]
-    /// Words about the open chat's answer ("make it shorter", "give an example"): with a chat open they stay in it.
-    static let chatWords: Set<String> = ["it", "this", "that", "these", "those", "simpler", "shorter", "longer", "example",
-                                         "examples", "again", "answer", "above"]
 
-    /// True: the words are plain talk (a knowledge question, explain / teach / translate / define, a greeting), for a
-    /// chat or a quick answer. A question about this Mac or Merlin's own things ("what's my battery level", "is my wifi
-    /// on", "what's on my calendar") is not talk.
-    static func isTalk(_ text: String, chatOpen: Bool = false) -> Bool {
+    enum Verdict: Equatable { case act, talk, undecided }
+
+    /// F2: the sure part of the spoken route (after the rules, the calendar card, the note and `looksLikeRequest`).
+    static func verdict(_ text: String, chatOpen: Bool = false, context: ActionContext = ActionContext()) -> Verdict {
         let all = ActionCommand.normalize(text).split(separator: " ").map(String.init)
         let words = core(text).split(separator: " ").map(String.init)
-        guard let first = words.first else { return true }
+        guard let first = words.first else { return .talk }
+        guard words.count <= maxWords else { return .talk } // long words: a chat, as before
+        let macThing = words.contains(where: macThings.contains)
+        let thing = macThing || words.contains(where: toolNouns.contains) || namesAppOrRoutine(words, context: context)
         let own = all.contains { ["my", "i", "me", "mine", "i'm"].contains($0) }
         // After a polite opener ("can you do this for me") only a wh-word makes a question: "do this" is a request.
         let opener = all.first != first
@@ -170,42 +163,32 @@ enum AgentRequest {
         let question = opener ? wh.contains(first)
             : (NoteCommand.questionWords.contains(first) || wh.contains(first) || first == "any" || text.hasSuffix("?"))
         let howTo = first == "how" && words.count > 1 && ["do", "can", "to", "would", "should", "does"].contains(words[1])
-        if question && !howTo && (own || words.contains("playing")) && words.contains(where: macThings.contains) { return false }
-        if question { return true }
-        if chatOpen && words.contains(where: chatWords.contains) { return true }
-        if talkVerbs.contains(first) { return true }
-        // W1r (R2): a statement is talk, unless it is an order in a want-form ("you should open Safari", "I would like you
-        // to open Safari"; "I need you to …" is cut by `core` already).
-        if first == "you", words.count > 2, ["should", "could", "can", "must"].contains(words[1]), orderVerbs.contains(words[2]) { return false }
-        if all.starts(with: ["i", "would", "like", "you", "to"]) { return false }
-        // Round 18, W1r2: "I need a timer for ten minutes" is an order; "I need a break" is talk.
-        if let order = wantOrder(words) { return !order }
-        if statementStarts.contains(first) { return true }
-        if mathVerbs.contains(first) { return true }
-        if first == "work", words.count > 1, words[1] == "out" { return true }
-        if first == "list", words.contains("of") { return true }
-        if first == "tell", words.count > 1, ["me", "us"].contains(words[1]) { return true }
-        // "show me how to …", "remind me what elasticity means": a how-to or a meaning is talk.
-        let joined = " " + words.joined(separator: " ") + " "
-        return [" how to ", " what it means ", " what that means ", " meaning of ", " me how ", " me what ", " me why "]
-            .contains { joined.contains($0) }
-    }
-
-    /// The spoken route's last step: words no list reads go to the wide loop unless they are talk. Empty words never.
-    /// W1r (R3): with a chat open, the words are most likely about its answer ("can you continue", "can you make it
-    /// shorter"): only an order form (a polite opener or an order verb first) AND a Mac thing (a Mac word, a tool's
-    /// noun, an app or a routine) send them wide.
-    static func goesWide(_ text: String, chatOpen: Bool = false, context: ActionContext = ActionContext()) -> Bool {
-        let words = core(text).split(separator: " ").map(String.init)
-        guard let first = words.first, words.count <= maxWords, !isTalk(text, chatOpen: chatOpen) else { return false }
-        guard chatOpen else { return true }
-        if wantOrder(words) == true { return true } // W1r2: a want-form order acts with a chat open too
-        let lead = ActionCommand.normalize(text).split(separator: " ").first.map(String.init) ?? ""
-        let opener = lead != first
-        // An order form, or a question about this Mac's state ("is my wifi on": `isTalk` let only those through).
-        let order = opener || orderVerbs.contains(first) || NoteCommand.questionWords.contains(lead) || lead.hasPrefix("what")
-        let thing = words.contains { macThings.contains($0) || toolNouns.contains($0) } || namesAppOrRoutine(words, context: context)
-        return order && thing
+        // Questions: about this Mac's own state → act; a how-to or no Mac thing → talk ("what's on my screen" is about
+        // what is shown: screen, window, app and file are not Mac things here); a Mac thing otherwise → the model.
+        if question {
+            if !howTo && (own || words.contains("playing")) && macThing { return .act }
+            return howTo || !macThing ? .talk : .undecided
+        }
+        // A chat is open and nothing names a Mac thing: the words are about its answer ("make it shorter", "go on").
+        if chatOpen && !thing { return .talk }
+        // Talk verbs, maths and wording verbs, "tell me", "work out", "list … of", a how-to or a meaning: talk when no
+        // Mac thing is named ("explain elasticity", "solve 2x plus 3 equals 7", "show me how to integrate").
+        if !thing {
+            if talkVerbs.contains(first) || mathVerbs.contains(first) { return .talk }
+            if first == "work", words.count > 1, words[1] == "out" { return .talk }
+            if first == "list", words.contains("of") { return .talk }
+            if first == "tell", words.count > 1, ["me", "us"].contains(words[1]) { return .talk }
+            let joined = " " + words.joined(separator: " ") + " "
+            if [" how to ", " what it means ", " what that means ", " meaning of ", " me how ", " me what ", " me why "]
+                .contains(where: joined.contains) { return .talk }
+        }
+        // A clear order form with a Mac thing: an order verb first (after any polite opener), "you should/could/can/must
+        // <order verb>", or "I would like you to <order verb>".
+        let youOrder = first == "you" && words.count > 2 && ["should", "could", "can", "must"].contains(words[1]) && orderVerbs.contains(words[2])
+        let likeYou = ["i", "would", "like", "you", "to"]
+        let wouldLike = all.starts(with: likeYou) && all.count > likeYou.count && orderVerbs.contains(all[likeYou.count])
+        if thing && (orderVerbs.contains(first) || youOrder || wouldLike) { return .act }
+        return .undecided
     }
 
     /// An app or routine of this Mac named in the words (one word or two run together: "google chrome").

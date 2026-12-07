@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingSpoken: String?
     /// Round 17: a request Merlin asked one follow-up question about (the next press may answer it).
     private var pendingTask: AgentRequest.Pending?
+    /// Round 18, F2: counts spoken presses, so a late route-model answer for an older press is dropped.
+    private var routeSeq = 0
     /// A point-to-ask picture is being taken.
     private var pointCapturing = false
     /// A spoken command came while pointing: the picture that comes next is not asked about (no chat opens).
@@ -200,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func voiceCommand(_ spoken: String) {
         let text = CommandCenter.cleaned(spoken)
         guard !text.isEmpty else { return }
+        routeSeq += 1 // F2: a route-model answer for an older press is dropped
         trigger.hide()
         let route = CommandCenter.route(text, sheets: Library.shared.sheets.map(\.name), actions: commands.actionContext)
         // Round 17: the answer to Merlin's one follow-up question goes with the request it asked about (only plain words:
@@ -268,18 +271,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.voice.say(line)
             }
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing
-                        && AgentRequest.goesWide(text, chatOpen: dock.hasOpenChat, context: commands.actionContext):
-            // Round 18 (W1): words no list reads that are not talk: the same loop, wide (Sonnet, more steps).
+                        && AgentRequest.verdict(text, chatOpen: dock.hasOpenChat, context: commands.actionContext) == .act:
+            // Round 18 (W1, F2): a sure order to this Mac that no rule reads: the same loop, wide (Sonnet, more steps).
             return runAgent(text, profile: .wide) { [weak self] line in
                 guard let self, !self.voice.isTalking else { return }
                 self.voice.say(line)
             }
-        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && !dock.hasOpenChat
-                        && AgentRequest.looksLikeQuickQuestion(text):
-            // A short fact question with no chat open: Haiku with web search answers in seconds, next to the mouse.
-            return quickAnswer(text)
+        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing
+                        && AgentRequest.verdict(text, chatOpen: dock.hasOpenChat, context: commands.actionContext) == .undecided:
+            // Round 18 (F2): the lists can't tell act from talk: one short Haiku call (`SpokenRoute`) decides. A newer
+            // press drops this answer; the chat, picture and pointing state are read again when it comes.
+            let seq = routeSeq
+            SpokenRoute.decide(text) { [weak self] label in
+                guard let self, seq == self.routeSeq else { return }
+                let free = self.pendingPicture == nil && !self.pointAsk.isActive && !self.pointCapturing
+                if free, AgentRequest.decided(text, label: label, chatOpen: self.dock.hasOpenChat) == .wide {
+                    return self.runAgent(text, profile: .wide) { [weak self] line in
+                        guard let self, !self.voice.isTalking else { return }
+                        self.voice.say(line)
+                    }
+                }
+                self.spokenTalk(text)
+            }
+            return
         case .calendar, .ask:
             break
+        }
+        spokenTalk(text, quickOK: route == .ask) // a calendar sentence never gets a quick answer (as before)
+    }
+
+    /// Spoken talk: a short fact question with no chat open gets a quick answer; otherwise the words go with a
+    /// point-to-ask picture, or to a chat (an open chat takes them as a follow-up).
+    private func spokenTalk(_ text: String, quickOK: Bool = true) {
+        if quickOK && pendingPicture == nil && !pointAsk.isActive && !pointCapturing && !dock.hasOpenChat
+            && AgentRequest.looksLikeQuickQuestion(text) {
+            // A short fact question with no chat open: Haiku with web search answers in seconds, next to the mouse.
+            return quickAnswer(text)
         }
         // Said while pointing: the words go with the point-to-ask picture, in a new chat.
         if let picture = pendingPicture {
