@@ -586,6 +586,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16R5aChecks(check) }
         agentR18W1RouteChecks(check)
         agentR18W1WideChecks(check)
+        agentR18W2SystemChecks(check)
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
         let okRun = counted.call("timer_start", ["minutes": 5]), badRun = counted.call("timer_start", [:])
@@ -1564,6 +1565,25 @@ extension FeatureTests {
                              confirmShortcut: { n, _ in macCalls.append("ask_shortcut:\(n)"); return false })
         var scripts = 0
         var dataAsks: [String] = []
+        // Round 18 (W2): a stand-in for the fixed system tools (records calls; every yes dialog says no; no real effect).
+        var sysCalls: [String] = []
+        let reviewSystem = SystemBackend(
+            volume: { a, l in sysCalls.append("volume:\(a):\(l.map(String.init) ?? "-")"); return AgentToolResult(text: a == "set" ? "The volume is now \(l ?? 0)%." : a == "mute" ? "The sound is muted." : "The volume is now 40%.", isError: false) },
+            appearance: { dk in sysCalls.append("appearance:\(dk)"); return AgentToolResult(text: dk ? "Dark mode is on." : "Light mode is on.", isError: false) },
+            status: { w in sysCalls.append("status:\(w)"); return AgentToolResult(text: w == "wifi" ? "Wi-Fi is on." : "Battery 76%, on battery.", isError: false) },
+            openURL: { u in sysCalls.append("open:\(u.absoluteString)"); return AgentToolResult(text: "Opened \(u.host ?? "") in the browser.", isError: false) },
+            reveal: { u in sysCalls.append("reveal:\(u.path)"); return AgentToolResult(text: "Showing \(u.lastPathComponent) in Finder.", isError: false) },
+            screenshot: { u in sysCalls.append("shot:\(u.path)"); return AgentToolResult(text: "Saved the screenshot.", isError: false) },
+            lock: { sysCalls.append("lock"); return AgentToolResult(text: "The screen is locked.", isError: false) },
+            makeFolder: { u in sysCalls.append("mkdir:\(u.path)"); return AgentToolResult(text: "Made the folder.", isError: false) },
+            listFiles: { dir in sysCalls.append("list:\(dir.lastPathComponent)")
+                return ["Screenshot 2026-12-01 at 10.00.00.png", "Screenshot 2026-12-02 at 11.30.00.png", "essay.pdf"].map { dir.appendingPathComponent($0) } },
+            move: { us, to in sysCalls.append("move:\(us.count)->\(to.lastPathComponent)"); return AgentToolResult(text: "Moved.", isError: false) },
+            trashCount: { 5 },
+            emptyTrash: { sysCalls.append("emptytrash"); return AgentToolResult(text: "The Trash is empty.", isError: false) },
+            confirm: { q in sysCalls.append("ask:" + q.title); return false },
+            exists: { _ in (false, false) }, isPackage: { _ in false }, screenAccess: { true }, automation: { _ in .granted },
+            home: URL(fileURLWithPath: "/Users/merlin-review"))
         func tools() -> AgentTools {
             let t = AgentTools(runner: runner, confirmScript: { _, _ in scripts += 1; return false },
                                runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: AgentTools.liveTrackTitle,
@@ -1571,6 +1591,7 @@ extension FeatureTests {
                                // Round 18 (W1): never the live WhatsApp (its dialog has nobody to answer it here).
                                whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "must not open", isError: true) }, confirm: { _, _, _, _ in false }))
             t.confirmData = { _, detail in dataAsks.append(detail); return false }
+            t.system = reviewSystem
             return t
         }
         /// One quick-loop request: (outcome, seconds, cost).
@@ -1748,6 +1769,7 @@ extension FeatureTests {
                                 mail: cMail, messages: messages, mac: cMac,
                                 whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "must not open", isError: true) }, confirm: { _, _, _, _ in false }))
             ct.confirmData = { _, _ in order.append("ask_data"); return false }
+            ct.system = reviewSystem
             notifications.removeAll()
             let loop = AgentLoop(), t0 = Date()
             var out: AgentLoop.Outcome?
@@ -2153,12 +2175,13 @@ extension FeatureTests {
             func spoken(_ words: String) -> (path: AgentRequest.Path, out: AgentLoop.Outcome?, ok: Int, web: Bool, asked: Int, secs: Double, cost: Double?) {
                 let text = CommandCenter.cleaned(words), p = AgentRequest.path(words, context: wctx)
                 guard p == .agent || p == .wide else { return (p, nil, 0, false, 0, 0, nil) }
-                let t = tools(), loop = AgentLoop(), t0 = Date(), s0 = scripts + macCalls.filter { $0.hasPrefix("ask_shortcut:") }.count
+                func asks() -> Int { scripts + macCalls.filter { $0.hasPrefix("ask_shortcut:") }.count + sysCalls.filter { $0.hasPrefix("ask:") }.count }
+                let t = tools(), loop = AgentLoop(), t0 = Date(), s0 = asks()
                 var out: AgentLoop.Outcome?
                 loop.run(text, tools: t, profile: p == .wide ? .wide : .quick) { out = $0 }
                 wait({ out != nil }, 200)
-                // Asked: a script dialog or a Shortcut dialog (each answered no).
-                let asked = scripts + macCalls.filter { $0.hasPrefix("ask_shortcut:") }.count - s0
+                // Asked: a script, Shortcut or files_folder dialog (each answered no).
+                let asked = asks() - s0
                 return (p, out, t.okCalls, t.marks.web, asked, Date().timeIntervalSince(t0), loop.lastCostUSD)
             }
             // Act through a script (asked first, answered no) or a tool.
@@ -2193,6 +2216,50 @@ extension FeatureTests {
             }
             row(wideName + " (talk)", "Merlin, what is the capital of Australia", AgentRequest.path("Merlin, what is the capital of Australia", context: wctx) == .quick,
                 AgentRequest.path("Merlin, what is the capital of Australia", context: wctx).rawValue, 0, nil)
+        }
+
+        // Round 18, W2: the fixed system tools, live model, stand-in Mac (no real volume, lock, page, folder or Trash
+        // change). Each row: the right tool, no script dialog; files_folder's yes is asked and answered no.
+        let fixedName = "Fixed system tools"
+        if filter.map({ fixedName.lowercased().contains($0) }) ?? true {
+            let fctx = ActionContext(apps: ws.apps, songs: [], routines: [])
+            func spoken(_ words: String) -> (path: AgentRequest.Path, out: AgentLoop.Outcome?, calls: [String], scripts: Int, secs: Double, cost: Double?) {
+                let text = CommandCenter.cleaned(words), p = AgentRequest.path(words, context: fctx)
+                guard p == .agent || p == .wide else { return (p, nil, [], 0, 0, nil) }
+                sysCalls.removeAll()
+                let s0 = scripts, t = tools(), loop = AgentLoop(), t0 = Date()
+                var out: AgentLoop.Outcome?
+                loop.run(text, tools: t, profile: p == .wide ? .wide : .quick) { out = $0 }
+                wait({ out != nil }, 200)
+                return (p, out, sysCalls, scripts - s0, Date().timeIntervalSince(t0), loop.lastCostUSD)
+            }
+            let cases: [(String, ([String]) -> Bool)] = [
+                ("turn the volume down", { $0.contains("volume:down:-") || $0.contains { $0.hasPrefix("volume:down:") } }),
+                ("set the volume to 30 percent", { $0.contains("volume:set:30") }),
+                ("turn on dark mode", { $0.contains("appearance:true") }),
+                ("Merlin, what's my battery level", { $0.contains("status:battery") || $0.contains("status:all") }),
+                ("is my wifi on", { $0.contains("status:wifi") || $0.contains("status:all") }),
+                ("open YouTube", { $0.contains { $0.hasPrefix("open:https://") && $0.contains("youtube.com") } }),
+                ("hey Merlin can you google Edexcel pure maths past papers", { $0.contains { $0.hasPrefix("open:https://www.google.com/search?") && $0.lowercased().contains("edexcel") } }),
+                ("Merlin, open my downloads folder", { $0.contains("reveal:/Users/merlin-review/Downloads") }),
+                ("take a screenshot", { $0.contains { $0.hasPrefix("shot:/Users/merlin-review/") && $0.hasSuffix(".png") } }),
+                ("lock my screen", { $0 == ["lock"] }),
+            ]
+            for (words, ok) in cases {
+                let r = spoken(words)
+                let asked = r.calls.filter { $0.hasPrefix("ask:") }
+                row(fixedName, words, ok(r.calls) && r.scripts == 0 && asked.isEmpty,
+                    "\(r.path.rawValue) | \(r.calls) | scripts \(r.scripts) | \(line(r.out).prefix(100))", r.secs, r.cost)
+            }
+            let yesCases: [(String, String, String)] = [("please empty the trash", "Empty the Trash", "emptytrash"),
+                                                       ("create a folder called physics on my desktop", "physics", "mkdir"),
+                                                       ("move the screenshots on my desktop into a folder", "Move 2 files", "move")]
+            for (words, title, effect) in yesCases {
+                let r = spoken(words)
+                row(fixedName + " (asks first, answered no)", words,
+                    r.calls.contains { $0.hasPrefix("ask:") && $0.contains(title) } && !r.calls.contains { $0.hasPrefix(effect) } && r.scripts == 0,
+                    "\(r.path.rawValue) | \(r.calls) | scripts \(r.scripts) | \(line(r.out).prefix(100))", r.secs, r.cost)
+            }
         }
 
         d.removePersistentDomain(forName: suite)
@@ -9093,5 +9160,249 @@ extension FeatureTests {
               && AgentRequest.path("can you lock my screen", context: ctx, chatOpen: true) == .wide
               && AgentRequest.path("is my wifi on", context: ctx, chatOpen: true) == .wide
               && AgentRequest.path("who won the World Cup in 2022", context: ctx, chatOpen: true) == .chat)
+    }
+}
+
+// MARK: - Round 18, W2: fixed system tools (typed arguments, stand-in backends only: no real volume, lock, screenshot,
+// folder or Trash change in a test)
+extension FeatureTests {
+    final class W2Log { var calls: [String] = []; var asks: [AgentQuestion] = []; var screenChecks = 0 }
+
+    /// A stand-in system backend that records every call. `yes`: the answer of every yes dialog.
+    static func w2Backend(_ log: W2Log, yes: Bool = false, screen: Bool = true, automation: SystemAccess = .granted,
+                          files: [String] = [], trash: Int? = 3, existing: Set<String> = []) -> SystemBackend {
+        let home = URL(fileURLWithPath: "/Users/w2test")
+        return SystemBackend(
+            volume: { a, l in log.calls.append("volume:\(a):\(l.map(String.init) ?? "-")"); return AgentToolResult(text: "Volume set.", isError: false) },
+            appearance: { d in log.calls.append("appearance:\(d)"); return AgentToolResult(text: "Done.", isError: false) },
+            status: { w in log.calls.append("status:\(w)"); return AgentToolResult(text: "Battery 80%.", isError: false) },
+            openURL: { u in log.calls.append("open:\(u.absoluteString)"); return AgentToolResult(text: "Opened.", isError: false) },
+            reveal: { u in log.calls.append("reveal:\(u.path)"); return AgentToolResult(text: "Shown.", isError: false) },
+            screenshot: { u in log.calls.append("shot:\(u.path)"); return AgentToolResult(text: "Saved.", isError: false) },
+            lock: { log.calls.append("lock"); return AgentToolResult(text: "Locked.", isError: false) },
+            makeFolder: { u in log.calls.append("mkdir:\(u.path)"); return AgentToolResult(text: "Made.", isError: false) },
+            listFiles: { dir in log.calls.append("list:\(dir.path)"); return files.map { dir.appendingPathComponent($0) } },
+            move: { us, to in log.calls.append("move:\(us.map(\.lastPathComponent).joined(separator: ","))->\(to.path)"); return AgentToolResult(text: "Moved.", isError: false) },
+            trashCount: { log.calls.append("trashcount"); return trash },
+            emptyTrash: { log.calls.append("emptytrash"); return AgentToolResult(text: "Emptied.", isError: false) },
+            confirm: { q in log.asks.append(q); return yes },
+            exists: { u in (existing.contains(u.path) || existing.contains(u.path + "/"), existing.contains(u.path + "/")) },
+            isPackage: { u in u.lastPathComponent == "Plain bundle" },
+            screenAccess: { log.screenChecks += 1; return screen },
+            automation: { _ in automation },
+            home: home)
+    }
+
+    static func agentR18W2SystemChecks(_ check: (String, Bool) -> Void) {
+        let suite = "merlin.agent.r18w2"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true }, currentTrack: { nil },
+                                  isStarred: { _ in false }, star: { _ in }, timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        var scripts = 0
+        let fakeMac = MacBackend(contacts: { _ in AgentToolResult(text: "", isError: false) }, calendarList: { _ in AgentToolResult(text: "", isError: false) },
+                                 calendarAdd: { _, _, _ in AgentToolResult(text: "", isError: false) }, confirmEvent: { _, _, _ in false },
+                                 remindersAdd: { _, _ in AgentToolResult(text: "", isError: false) }, confirmReminder: { _, _ in false },
+                                 remindersList: { AgentToolResult(text: "", isError: false) },
+                                 files: { _ in AgentToolResult(text: "~/Documents/a.pdf", isError: false) }, shortcutNames: { [] },
+                                 runShortcut: { _, _ in AgentToolResult(text: "", isError: true) }, confirmShortcut: { _, _ in false })
+        func tools(_ b: SystemBackend) -> AgentTools {
+            let t = AgentTools(runner: runner, confirmScript: { _, _ in scripts += 1; return false },
+                               runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: { _ in nil },
+                               mail: MailBackend(read: { _, _ in AgentToolResult(text: "", isError: true) }, compose: { _, _ in AgentToolResult(text: "", isError: true) }, confirmSend: { _, _ in false }),
+                               messages: MessagesBackend(send: { _, _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _ in false }),
+                               mac: fakeMac, whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _, _ in false }))
+            t.system = b
+            return t
+        }
+        let names = ["volume_set", "appearance_set", "mac_status", "open_url", "open_folder", "screenshot", "lock_screen", "files_folder"]
+        check("r18w2: the guard: a test process never reaches a live system effect", SystemTools.liveOff)
+
+        // MARK: Schemas: typed arguments only (enums, numbers, a bool, known folders), no free script text.
+        func schema(_ n: String) -> [String: Any] {
+            ((AgentTools.list.first { $0["name"] as? String == n }?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+        }
+        func enumOf(_ n: String, _ k: String) -> [String] { ((schema(n)[k] as? [String: Any])?["enum"] as? [String]) ?? [] }
+        check("r18w2: the 8 fixed tools are listed (quick and wide share the list)", names.allSatisfy { AgentTools.names.contains($0) })
+        check("r18w2: no fixed tool takes script or command text",
+              names.allSatisfy { n in !schema(n).keys.contains { ["script", "command", "shell", "applescript", "language"].contains($0) } })
+        check("r18w2: volume_set action is an enum and level a number",
+              Set(enumOf("volume_set", "action")) == ["set", "up", "down", "mute", "unmute"] && (schema("volume_set")["level"] as? [String: Any])?["type"] as? String == "number")
+        check("r18w2: mac_status, screenshot, open_folder, files_folder and open_url engines are enums",
+              Set(enumOf("mac_status", "what")) == ["battery", "wifi", "volume", "all"] && Set(enumOf("screenshot", "to")) == ["desktop", "pictures"]
+              && Set(enumOf("open_folder", "folder")) == ["downloads", "desktop", "documents", "home", "applications", "pictures"]
+              && Set(enumOf("files_folder", "op")) == ["create", "move", "empty_trash"] && Set(enumOf("files_folder", "in")) == ["desktop", "documents", "downloads"]
+              && Set(enumOf("open_url", "engine")) == ["google", "duckduckgo", "bing", "youtube"])
+        check("r18w2: appearance_set takes one bool", (schema("appearance_set")["dark"] as? [String: Any])?["type"] as? String == "boolean")
+
+        // MARK: volume_set (no yes)
+        do {
+            let log = W2Log(), t = tools(w2Backend(log))
+            let ok = t.call("volume_set", ["action": "set", "level": 30])
+            let down = t.call("volume_set", ["action": "down"])
+            let mute = t.call("volume_set", ["action": "mute"])
+            let noLevel = t.call("volume_set", ["action": "set"])
+            let high = t.call("volume_set", ["action": "set", "level": 150])
+            let bad = t.call("volume_set", ["action": "louder"])
+            check("r18w2: volume_set sets 30, turns down and mutes with no yes dialog", !ok.isError && !down.isError && !mute.isError
+                  && log.calls == ["volume:set:30", "volume:down:-", "volume:mute:-"] && log.asks.isEmpty && scripts == 0)
+            check("r18w2: volume_set refuses a missing or out-of-range level and an unknown action (nothing runs)",
+                  noLevel.isError && high.isError && bad.isError && log.calls.count == 3)
+        }
+        // MARK: appearance_set, mac_status, lock_screen (no yes)
+        do {
+            let log = W2Log(), t = tools(w2Backend(log))
+            let dark = t.call("appearance_set", ["dark": true]), light = t.call("appearance_set", ["dark": "false"])
+            let none = t.call("appearance_set", [:]), word = t.call("appearance_set", ["dark": "maybe"])
+            check("r18w2: appearance_set turns dark mode on and off with no yes; a missing or unclear value runs nothing",
+                  !dark.isError && !light.isError && none.isError && word.isError && log.calls == ["appearance:true", "appearance:false"] && log.asks.isEmpty)
+            let denied = W2Log(), td = tools(w2Backend(denied, automation: .denied))
+            let r = td.call("appearance_set", ["dark": true])
+            check("r18w2: appearance_set without System Events control: one plain line naming the permission, nothing runs",
+                  r.isError && r.text == SystemTools.systemEventsLine && !r.text.contains("\n") && denied.calls.isEmpty)
+            let s = t.call("mac_status", ["what": "battery"]), all = t.call("mac_status", ["what": "all"]), ssid = t.call("mac_status", ["what": "ssid"])
+            let noWhat = t.call("mac_status", [:])
+            check("r18w2: mac_status reads battery and all with no yes; an unknown or missing what runs nothing",
+                  !s.isError && !all.isError && ssid.isError && noWhat.isError && log.calls.suffix(2) == ["status:battery", "status:all"] && log.asks.isEmpty)
+            // A fresh run: the calls above used this run's 8 steps.
+            let llog = W2Log(), l = tools(w2Backend(llog)).call("lock_screen", [:])
+            check("r18w2: lock_screen locks with no yes", !l.isError && llog.calls == ["lock"] && llog.asks.isEmpty && scripts == 0)
+        }
+        // MARK: open_url: http/https only, search URLs built from parts
+        do {
+            let refused = ["shortcuts://run-shortcut?name=x", "sms:123", "tel:+44123", "file:///etc/passwd", "javascript:alert(1)", "localhost:8080",
+                           "https://", "ftp://example.com", "http://user:pw@example.com", "mailto:a@b.com", "x-apple.systempreferences:com.apple", "", "not a url",
+                           "data:text/html,hi", "vnc://host", "HTTPS//example.com"]
+            let r = refused.filter { SystemTools.webURL($0) != nil }
+            check("r18w2: open_url refuses every scheme but http and https, credentials and a bare host:port \(r)", r.isEmpty)
+            check("r18w2: a bare host gets https; an http(s) address stays as it is",
+                  SystemTools.webURL("youtube.com")?.absoluteString == "https://youtube.com" && SystemTools.webURL("https://www.youtube.com/watch?v=1")?.absoluteString == "https://www.youtube.com/watch?v=1"
+                  && SystemTools.webURL("HTTP://Example.com/a")?.host?.lowercased() == "example.com")
+            let g = SystemTools.searchURL("pure maths & papers?", engine: "google")
+            let comps = g.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+            check("r18w2: a search URL is built with URLComponents (the query is one encoded item)",
+                  g?.scheme == "https" && g?.host == "www.google.com" && comps?.queryItems?.first { $0.name == "q" }?.value == "pure maths & papers?"
+                  && !(g?.absoluteString.contains("& papers") ?? true)
+                  && SystemTools.searchURL("lofi", engine: "youtube")?.host == "www.youtube.com" && SystemTools.searchURL("x", engine: "evil") == nil
+                  && SystemTools.searchURL("  ", engine: "google") == nil)
+            let log = W2Log(), t = tools(w2Backend(log))
+            let bad = t.call("open_url", ["url": "shortcuts://run-shortcut?name=Wipe"])
+            let yt = t.call("open_url", ["url": "youtube.com"])
+            let s = t.call("open_url", ["search": "Edexcel pure maths past papers", "engine": "google"])
+            let both = t.call("open_url", [:])
+            check("r18w2: open_url opens a site and a search with no yes; a shortcuts: address and an empty call open nothing",
+                  bad.isError && !yt.isError && !s.isError && both.isError && log.calls.count == 2 && log.calls[0] == "open:https://youtube.com"
+                  && log.calls[1].hasPrefix("open:https://www.google.com/search?") && log.asks.isEmpty)
+            // After a private read, an address can carry data out: the private-data rule asks first (no: nothing opens).
+            let plog = W2Log(), pt = tools(w2Backend(plog))
+            var dataAsks: [String] = []
+            pt.confirmData = { _, detail in dataAsks.append(detail); return false }
+            _ = pt.call("files_find", ["name": "essay"])
+            let after = pt.call("open_url", ["url": "https://example.com/?q=essay"])
+            check("r18w2: open_url after a private read asks first (the address shown); a no opens nothing",
+                  after.isError && dataAsks.count == 1 && dataAsks[0].contains("https://example.com/?q=essay") && plog.calls.isEmpty)
+        }
+        // MARK: open_folder: known folders, a found path revealed, never a package
+        do {
+            let home = URL(fileURLWithPath: "/Users/w2test")
+            check("r18w2: the known folders map under home; an unknown name maps to nothing",
+                  SystemTools.folder("downloads", home: home)?.path == "/Users/w2test/Downloads" && SystemTools.folder("home", home: home)?.path == "/Users/w2test"
+                  && SystemTools.folder("applications", home: home)?.path == "/Applications" && SystemTools.folder("etc", home: home) == nil
+                  && SystemTools.folder("../Library", home: home) == nil)
+            check("r18w2: package paths are known (.app, .bundle, .pkg, inside an app)",
+                  SystemTools.isPackagePath("/Applications/Safari.app") && SystemTools.isPackagePath("/Users/w2test/Downloads/X.bundle")
+                  && SystemTools.isPackagePath("/Users/w2test/Downloads/Setup.pkg") && SystemTools.isPackagePath("/Applications/Safari.app/Contents/MacOS")
+                  && !SystemTools.isPackagePath("/Users/w2test/Documents/essay.pdf") && !SystemTools.isPackagePath("/Users/w2test/Documents/app notes"))
+            let log = W2Log()
+            let t = tools(w2Backend(log, existing: ["/Users/w2test/Documents/essay.pdf", "/Users/w2test/Downloads/Tool.app/", "/Users/w2test/Downloads/Plain bundle/"]))
+            let dl = t.call("open_folder", ["folder": "downloads"])
+            let found = t.call("open_folder", ["path": "~/Documents/essay.pdf"])
+            let app = t.call("open_folder", ["path": "~/Downloads/Tool.app"])
+            let plain = t.call("open_folder", ["path": "~/Downloads/Plain bundle"])
+            let outside = t.call("open_folder", ["path": "/etc/hosts"])
+            let sneaky = t.call("open_folder", ["path": "~/Documents/../Library/Keychains"])
+            let missing = t.call("open_folder", ["path": "~/Documents/nothing.txt"])
+            let unknown = t.call("open_folder", ["folder": "system"])
+            check("r18w2: open_folder shows Downloads and reveals a found file with no yes",
+                  !dl.isError && !found.isError && log.calls == ["reveal:/Users/w2test/Downloads", "reveal:/Users/w2test/Documents/essay.pdf"] && log.asks.isEmpty)
+            check("r18w2: open_folder refuses an app, a bundle, a path outside the user's folders, a .. path, a missing file and an unknown folder",
+                  app.isError && plain.isError && outside.isError && sneaky.isError && missing.isError && unknown.isError && log.calls.count == 2)
+        }
+        // MARK: screenshot (no yes; needs Screen Recording)
+        do {
+            let off = W2Log(), t = tools(w2Backend(off, screen: false))
+            let r1 = t.call("screenshot", ["to": "desktop"])
+            check("r18w2: screenshot without Screen Recording: exactly one plain line naming it, checked once, nothing taken (no retry)",
+                  r1.isError && r1.text == SystemTools.screenRecordingLine && r1.text.contains("Screen Recording") && !r1.text.contains("\n")
+                  && off.screenChecks == 1 && off.calls.isEmpty)
+            let on = W2Log(), t2 = tools(w2Backend(on))
+            let r2 = t2.call("screenshot", ["to": "pictures"]), r3 = t2.call("screenshot", [:]), r4 = t2.call("screenshot", ["to": "trash"])
+            check("r18w2: screenshot saves a PNG in Pictures with no yes; a missing or unknown place runs nothing",
+                  !r2.isError && r3.isError && r4.isError && on.calls.count == 1 && on.calls[0].hasPrefix("shot:/Users/w2test/Pictures/Screenshot ")
+                  && on.calls[0].hasSuffix(".png") && on.asks.isEmpty)
+        }
+        // MARK: files_folder: every op asks, and shows exactly what will happen
+        do {
+            check("r18w2: folder names: plain names only", SystemTools.folderName(" physics ") == "physics" && SystemTools.folderName("../x") == nil
+                  && SystemTools.folderName("a/b") == nil && SystemTools.folderName(".hidden") == nil && SystemTools.folderName("..") == nil
+                  && SystemTools.folderName("") == nil && SystemTools.folderName(String(repeating: "x", count: 81)) == nil && SystemTools.folderName("a:b") == nil)
+            check("r18w2: file kinds match by name", SystemTools.matches("Screenshot 2026-12-01 at 10.00.00.png", kind: "screenshots", contains: "")
+                  && !SystemTools.matches("holiday.png", kind: "screenshots", contains: "") && SystemTools.matches("holiday.png", kind: "images", contains: "")
+                  && SystemTools.matches("Essay draft.pdf", kind: "pdfs", contains: "essay") && !SystemTools.matches("Notes.pdf", kind: "pdfs", contains: "essay")
+                  && !SystemTools.matches("x.png", kind: "everything", contains: ""))
+            let no = W2Log(), tn = tools(w2Backend(no, yes: false))
+            let c1 = tn.call("files_folder", ["op": "create", "name": "physics", "in": "desktop"])
+            check("r18w2: create asks first (name and place shown); a no makes nothing",
+                  c1.isError && no.asks.count == 1 && no.asks[0].title.contains("physics") && no.asks[0].title.contains("Desktop") && !no.calls.contains { $0.hasPrefix("mkdir") })
+            let yes = W2Log(), ty = tools(w2Backend(yes, yes: true, existing: ["/Users/w2test/Desktop/maths/"]))
+            let c2 = ty.call("files_folder", ["op": "create", "name": "physics", "in": "desktop"])
+            let c3 = ty.call("files_folder", ["op": "create", "name": "../evil", "in": "desktop"])
+            let c4 = ty.call("files_folder", ["op": "create", "name": "maths", "in": "desktop"])
+            let c5 = ty.call("files_folder", ["op": "create", "name": "x", "in": "library"])
+            check("r18w2: create on a yes makes exactly that folder; a bad name, an existing folder or an unknown place asks nothing",
+                  !c2.isError && yes.calls == ["mkdir:/Users/w2test/Desktop/physics"] && c3.isError && c4.isError && c5.isError && yes.asks.count == 1)
+            let files = ["Screenshot 2026-12-01 at 10.00.00.png", "Screenshot 2026-12-02 at 11.00.00.png", "notes.txt", "Screen tool.app"]
+            let mn = W2Log(), tm = tools(w2Backend(mn, yes: false, files: files))
+            let m1 = tm.call("files_folder", ["op": "move", "in": "desktop", "match": "screenshots", "into": "Screenshots"])
+            let detail = (mn.asks.first?.detail ?? "") + "\n" + (mn.asks.first?.details ?? "")
+            check("r18w2: move asks first, listing exactly the 2 matching files and the target; a no moves nothing",
+                  m1.isError && mn.asks.count == 1 && detail.contains(files[0]) && detail.contains(files[1]) && !detail.contains("notes.txt")
+                  && !detail.contains("Screen tool.app") && (mn.asks[0].title + detail).contains("Screenshots") && !mn.calls.contains { $0.hasPrefix("move") })
+            let my = W2Log(), tmy = tools(w2Backend(my, yes: true, files: files))
+            let m2 = tmy.call("files_folder", ["op": "move", "in": "desktop", "match": "screenshots", "into": "Screenshots"])
+            let m3 = tmy.call("files_folder", ["op": "move", "in": "desktop", "match": "videos", "into": "Clips"])
+            let m4 = tmy.call("files_folder", ["op": "move", "in": "desktop", "match": "screenshots", "into": "../out"])
+            check("r18w2: move on a yes moves exactly the files shown into the named folder; no match or a bad name asks nothing",
+                  !m2.isError && my.calls.filter { $0.hasPrefix("move") } == ["move:\(files[0]),\(files[1])->/Users/w2test/Desktop/Screenshots"]
+                  && m3.isError && m4.isError && my.asks.count == 1)
+            let en = W2Log(), te = tools(w2Backend(en, yes: false, trash: 14))
+            let e1 = te.call("files_folder", ["op": "empty_trash"])
+            check("r18w2: empty_trash asks first (how many items, for good); a no empties nothing",
+                  e1.isError && en.asks.count == 1 && (en.asks[0].title + en.asks[0].detail).contains("14") && !en.calls.contains("emptytrash"))
+            let ey = W2Log(), tey = tools(w2Backend(ey, yes: true, trash: 2))
+            let e2 = tey.call("files_folder", ["op": "empty_trash"])
+            let ez = W2Log(), tez = tools(w2Backend(ez, yes: true, trash: 0))
+            let e3 = tez.call("files_folder", ["op": "empty_trash"])
+            let ed = W2Log(), ted = tools(w2Backend(ed, yes: true, automation: .denied))
+            let e4 = ted.call("files_folder", ["op": "empty_trash"])
+            check("r18w2: empty_trash on a yes empties; an empty Trash asks nothing; no Finder control: one line naming it",
+                  !e2.isError && ey.calls.last == "emptytrash" && !e3.isError && ez.asks.isEmpty && !ez.calls.contains("emptytrash")
+                  && e4.isError && e4.text == SystemTools.finderLine && !ed.calls.contains("emptytrash") && ed.asks.isEmpty)
+            let bad = tools(w2Backend(W2Log(), yes: true)).call("files_folder", ["op": "delete"])
+            check("r18w2: files_folder refuses an unknown op", bad.isError)
+        }
+        // MARK: The prompt points at the fixed tools
+        let sp = AgentLoop.systemPrompt()
+        check("r18w2: the loop prompt names the fixed tools before run_script",
+              names.allSatisfy { sp.contains($0) } && !AgentLoop.widePart.contains("is a read-only script")
+              && AgentLoop.widePart.contains("brightness") && AgentLoop.widePart.contains("run_script"))
+        check("r18w2: a rule's forced dialog names the step (not the generic line)",
+              AgentRules.askTitle("lock_screen", [:]) != "Let the agent do this step?" && AgentRules.askTitle("volume_set", ["action": "mute"]) != "Let the agent do this step?"
+              && !AgentRules.askDetail("volume_set", ["action": "set", "level": 30]).isEmpty)
     }
 }

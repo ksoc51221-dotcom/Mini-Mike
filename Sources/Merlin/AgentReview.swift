@@ -194,6 +194,14 @@ enum AgentRules {
         case "app_quit": return "Quit \(s("app"))?"
         case "routine_run": return "Run the routine \(s("name"))?"
         case "mail_draft": return "Write an email draft?"
+        case "volume_set": return "Change the volume?"
+        case "appearance_set": return "Switch between light and dark mode?"
+        case "mac_status": return "Read the Mac's battery, Wi-Fi or volume?"
+        case "open_url": return "Open this web address in your browser?"
+        case "open_folder": return "Show this in Finder?"
+        case "screenshot": return "Take a screenshot?"
+        case "lock_screen": return "Lock the screen?"
+        case "files_folder": return "Change folders or files?"
         default:
             if tool.hasPrefix(AgentTools.chromePrefix) { return tool.hasSuffix("navigate") || tool.hasSuffix("tabs_create_mcp") ? "Open this page in Chrome?" : "Do this step in Chrome?" }
             return "Let the agent do this step?"
@@ -217,6 +225,7 @@ enum AgentRules {
             return parts.joined(separator: "\n\n")
         }
         if tool == "ask_agent" { return s("task") ?? "" }
+        if SystemTools.names.contains(tool) { return SystemTools.describe(args) }
         for k in ["url", "query", "task", "text", "name", "to", "app", "note", "title"] {
             if let v = s(k) { return v }
         }

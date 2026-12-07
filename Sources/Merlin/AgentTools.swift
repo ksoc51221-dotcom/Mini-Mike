@@ -306,7 +306,7 @@ final class AgentTools {
     private func codeAsks(_ name: String, _ args: [String: Any]) -> Bool {
         switch name {
         case "message_send", "whatsapp_send", "run_script", "calendar_add", "reminders_add", "shortcut_run",
-             "schedule_task", "cancel_schedule", "app_quit": return true
+             "schedule_task", "cancel_schedule", "app_quit", "files_folder": return true
         case "mail_draft": return (args["send"] as? Bool) ?? ((args["send"] as? String) == "true")
         case "remember": return privateOnlyFromChat
         default: return Self.personalTools.contains(name) && usedWeb && !personalAfterWebOK
@@ -484,6 +484,9 @@ final class AgentTools {
     private var personalAfterWebOK = false
     /// The yes/no of the private-data rule: (title, detail) → yes?
     var confirmData: (String, String) -> Bool = { MacTools.confirm($0, $1, yes: "Allow") }
+    /// Round 18 (W2): the fixed system tools' backend (volume, appearance, status, web address, folders, screenshot,
+    /// lock, files). Tests set a stand-in.
+    var system: SystemBackend = .live
 
     init(runner: ActionRunner, confirmScript: @escaping (String, String) -> Bool,
          runScript: @escaping (String, String) -> AgentToolResult = AgentTools.liveRunScript,
@@ -558,6 +561,31 @@ final class AgentTools {
         tool("reminders_list", "List the user's open Apple Reminders."),
         tool("files_find", "Find files by name in the user's Documents, Desktop and Downloads. It gives names and places only.",
              ["name": ["type": "string", "description": "Words in the file name"]], required: ["name"]),
+        // Round 18 (W2): fixed system tools (typed arguments only; use them, never run_script, for these jobs).
+        tool("volume_set", "Change the Mac's sound volume: set a level, turn it up or down, mute or unmute. No yes needed.",
+             ["action": ["type": "string", "enum": SystemTools.volumeActions],
+              "level": ["type": "number", "description": "set: the volume 0 to 100 (needed). up or down: how much, 1 to 100 (default 10)."]], required: ["action"]),
+        tool("appearance_set", "Turn dark mode on (dark true) or off (dark false). No yes needed.",
+             ["dark": ["type": "boolean"]], required: ["dark"]),
+        tool("mac_status", "Read the Mac's state: the battery level and charging, whether Wi-Fi is on, the sound volume, or all three. Read only, no yes.",
+             ["what": ["type": "string", "enum": SystemTools.statusKinds]], required: ["what"]),
+        tool("open_url", "Open a website or a web search in the user's browser. Give url (http or https only, or a bare site such as youtube.com) OR search with an engine. No yes needed.",
+             ["url": ["type": "string", "description": "An http(s) address or a bare site name"],
+              "search": ["type": "string", "description": "Words to search for (instead of url)"],
+              "engine": ["type": "string", "enum": SystemTools.engines, "description": "For search (default google; youtube searches videos)"]]),
+        tool("open_folder", "Show a folder in Finder (folder), or show where a file that files_find found is (path, selected in Finder, never opened). Never an app or a bundle. No yes needed.",
+             ["folder": ["type": "string", "enum": SystemTools.folderNames],
+              "path": ["type": "string", "description": "A path files_find gave, in Documents, Desktop, Downloads or Pictures (instead of folder)"]]),
+        tool("screenshot", "Take a screenshot of the whole screen and save it as a PNG file on the Desktop (default) or in Pictures. No yes needed.",
+             ["to": ["type": "string", "enum": SystemTools.shotPlaces]], required: ["to"]),
+        tool("lock_screen", "Lock the Mac's screen now. No yes needed."),
+        tool("files_folder", "Folders and files, after the user's yes (Merlin shows exactly what will happen). op create: a new folder called name in a place (in). op move: move the files of one kind (match, optional name_contains) at the top of a place (in) into a folder there called into (made if needed; if the user names no folder, pick a short plain name such as Screenshots). op empty_trash: empty the Trash. Nothing is ever replaced or deleted except by empty_trash.",
+             ["op": ["type": "string", "enum": ["create", "move", "empty_trash"]],
+              "in": ["type": "string", "enum": SystemTools.filePlaces],
+              "name": ["type": "string", "description": "create: the new folder's name"],
+              "match": ["type": "string", "enum": SystemTools.fileKinds, "description": "move: which files"],
+              "name_contains": ["type": "string", "description": "move: optional words the file names must hold"],
+              "into": ["type": "string", "description": "move: the folder's name"]], required: ["op"]),
         tool("shortcut_run", "Run one of the user's Apple Shortcuts by its exact name. Merlin asks the user first.",
              ["name": ["type": "string"], "input": ["type": "string", "description": "Optional text input"]], required: ["name"]),
         tool("note_save", "Put text into one of the user's Merlin notes (a note with that name gets the text added at its end; otherwise a new note is made).",
@@ -851,6 +879,7 @@ final class AgentTools {
             // Round 17, slice C: an agent named from AGENTS takes it (the app resolves the name; unknown → Merlin).
             let who = str("agent")
             return AgentToolResult(text: onMain { startAgentTo.map { $0(task, who) } ?? start(task) }, isError: false)
+        case _ where SystemTools.names.contains(name): return systemTool(name, args)
         case "mail_read":
             let n = (args["count"] as? Double).map { Int($0) } ?? (args["count"] as? Int) ?? 5
             onMain { onStep?("Reading your inbox") }
@@ -860,6 +889,141 @@ final class AgentTools {
             return mailDraft(to: str("to"), subject: str("subject"), body: (args["body"] as? String) ?? "",
                              send: (args["send"] as? Bool) ?? (str("send") == "true"))
         default: return AgentToolResult(text: "No tool called \(name).", isError: true)
+        }
+    }
+
+    // MARK: Round 18 (W2): the fixed system tools
+
+    /// Typed arguments only. No yes for volume, appearance, status, a web address, a folder, a screenshot or the lock;
+    /// files_folder always asks first and shows exactly what will happen. A missing macOS permission: one line, no retry.
+    private func systemTool(_ name: String, _ args: [String: Any]) -> AgentToolResult {
+        func str(_ k: String) -> String { (args[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        func fail(_ t: String) -> AgentToolResult { AgentToolResult(text: t, isError: true) }
+        let sys = system
+        func run(_ status: String, _ work: () -> AgentToolResult) -> AgentToolResult {
+            onMain { onStep?(status) }
+            guard !cancelled else { return fail("This request was stopped.") }
+            return work()
+        }
+        switch name {
+        case "volume_set":
+            let action = str("action").lowercased(), level = SystemTools.number(args["level"])
+            if let no = SystemTools.volumeProblem(action, level) { return fail(no) }
+            return run("Changing the volume") { sys.volume(action, action == "set" || action == "up" || action == "down" ? level : nil) }
+        case "appearance_set":
+            guard let dark = SystemTools.bool(args["dark"]) else { return fail("appearance_set needs dark: true or false.") }
+            if sys.automation(SystemTools.systemEventsID) == .denied { return fail(SystemTools.systemEventsLine) }
+            return run(dark ? "Turning on dark mode" : "Turning on light mode") { sys.appearance(dark) }
+        case "mac_status":
+            let what = str("what").lowercased()
+            guard SystemTools.statusKinds.contains(what) else { return fail("what must be battery, wifi, volume or all.") }
+            return run("Reading the Mac's state") { sys.status(what) }
+        case "lock_screen":
+            return run("Locking the screen") { sys.lock() }
+        case "screenshot":
+            let to = str("to").lowercased()
+            guard SystemTools.shotPlaces.contains(to), let dir = SystemTools.folder(to, home: sys.home) else { return fail("to must be desktop or pictures.") }
+            guard sys.screenAccess() else { return fail(SystemTools.screenRecordingLine) }
+            return run("Taking a screenshot") { sys.screenshot(dir.appendingPathComponent(SystemTools.screenshotName(Date()))) }
+        case "open_url":
+            let raw = str("url"), words = str("search"), engine = str("engine").isEmpty ? "google" : str("engine")
+            let url: URL
+            if !raw.isEmpty {
+                guard let u = SystemTools.webURL(raw) else { return fail("open_url opens only http or https web addresses.") }
+                url = u
+            } else if !words.isEmpty {
+                guard let u = SystemTools.searchURL(words, engine: engine) else { return fail("search needs words (at most 300 characters) and engine google, duckduckgo, bing or youtube.") }
+                url = u
+            } else { return fail("open_url needs url or search.") }
+            // An address can carry private data out (the same rule as a web call after a private read).
+            if usedPersonal {
+                let r = confirmed({ confirmData("Let this task open a web page after reading your private data?",
+                                                "This task read your private data. Now it wants to open this address in your browser:\n\n\(url.absoluteString)\n\nA web address can carry your data out. Allow it only if it looks right.") },
+                                  no: "The user said no to opening this address.") { AgentToolResult(text: "", isError: false) }
+                if r.isError { return r }
+            }
+            return run("Opening \(url.host ?? "the page")") { sys.openURL(url) }
+        case "open_folder":
+            let f = str("folder").lowercased(), raw = str("path")
+            if !f.isEmpty {
+                guard let u = SystemTools.folder(f, home: sys.home) else { return fail("folder must be downloads, desktop, documents, home, applications or pictures.") }
+                return run("Showing \(SystemTools.label(f)) in Finder") { sys.reveal(u) }
+            }
+            guard !raw.isEmpty else { return fail("open_folder needs folder or path.") }
+            let expanded = raw == "~" ? sys.home.path : raw.hasPrefix("~/") ? sys.home.path + raw.dropFirst(1) : raw
+            guard expanded.hasPrefix("/") else { return fail("path must be a full path that files_find gave.") }
+            let u = URL(fileURLWithPath: expanded).standardizedFileURL, real = u.resolvingSymlinksInPath()
+            let roots = ["Documents", "Desktop", "Downloads", "Pictures"].map { sys.home.appendingPathComponent($0).path }
+            func inside(_ p: String) -> Bool { roots.contains { p == $0 || p.hasPrefix($0 + "/") } }
+            guard inside(u.path), inside(real.path) else { return fail("open_folder shows only paths in Documents, Desktop, Downloads or Pictures.") }
+            guard !SystemTools.isPackagePath(u.path), !SystemTools.isPackagePath(real.path), !sys.isPackage(u) else {
+                return fail("That is an app or a bundle: open_folder shows folders and files only and never opens an app.")
+            }
+            guard sys.exists(u).exists else { return fail("There is no file or folder at that path.") }
+            return run("Showing \(u.lastPathComponent) in Finder") { sys.reveal(u) }
+        default:
+            return filesFolder(args)
+        }
+    }
+
+    /// `files_folder`: create, move or empty_trash. Each asks first (the dialog names every file that moves).
+    private func filesFolder(_ args: [String: Any]) -> AgentToolResult {
+        func str(_ k: String) -> String { (args[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        func fail(_ t: String) -> AgentToolResult { AgentToolResult(text: t, isError: true) }
+        let sys = system
+        let op = str("op").lowercased(), place = str("in").lowercased()
+        func placeURL() -> URL? { SystemTools.filePlaces.contains(place) ? SystemTools.folder(place, home: sys.home) : nil }
+        switch op {
+        case "create":
+            guard let name = SystemTools.folderName(str("name")) else { return fail("name must be a plain folder name (no / or :, not starting with a dot, at most 80 characters).") }
+            guard let dir = placeURL() else { return fail("in must be desktop, documents or downloads.") }
+            let dest = dir.appendingPathComponent(name)
+            if sys.exists(dest).exists { return fail("Something called “\(name)” is already in \(SystemTools.label(place)).") }
+            let q = AgentQuestion(title: "Create the folder “\(name)” on your \(SystemTools.label(place))?",
+                                  detail: "A new empty folder: \(SystemTools.say(dest, home: sys.home))", yes: "Create", no: "Don't create")
+            return confirmed({ sys.confirm(q) }, no: "The user said don't create it.") {
+                onMain { onStep?("Creating the folder \(name)") }
+                return sys.makeFolder(dest)
+            }
+        case "move":
+            guard let dir = placeURL() else { return fail("in must be desktop, documents or downloads.") }
+            let kind = str("match").lowercased()
+            guard SystemTools.fileKinds.contains(kind) else { return fail("match must be one of: \(SystemTools.fileKinds.joined(separator: ", ")).") }
+            guard let into = SystemTools.folderName(str("into")) else { return fail("into must be a plain folder name (no / or :, not starting with a dot).") }
+            guard let listing = sys.listFiles(dir) else { return fail(SystemTools.filesLine(SystemTools.label(place))) }
+            let files = listing.filter { !SystemTools.isPackagePath($0.path) && $0.lastPathComponent != into
+                && SystemTools.matches($0.lastPathComponent, kind: kind, contains: str("name_contains")) }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            guard !files.isEmpty else { return fail("No \(kind) at the top of your \(SystemTools.label(place)) match. Nothing moved.") }
+            guard files.count <= SystemTools.maxMove else {
+                return fail("\(files.count) files match; at most \(SystemTools.maxMove) move in one step. Narrow it with name_contains.")
+            }
+            let dest = dir.appendingPathComponent(into), there = sys.exists(dest)
+            if there.exists && !there.isFolder { return fail("“\(into)” in \(SystemTools.label(place)) is a file, not a folder.") }
+            let names = files.map(\.lastPathComponent)
+            let n = files.count, s = n == 1 ? "" : "s"
+            let head = names.prefix(10).joined(separator: "\n") + (n > 10 ? "\n… and \(n - 10) more (Show details)" : "")
+            let q = AgentQuestion(title: "Move \(n) file\(s) on your \(SystemTools.label(place)) into the folder “\(into)”?",
+                                  detail: "Into \(SystemTools.say(dest, home: sys.home))\(there.exists ? "" : " (a new folder)"). A file of the same name there is never replaced.\n\n" + head,
+                                  details: names.joined(separator: "\n"), yes: "Move", no: "Don't move")
+            return confirmed({ sys.confirm(q) }, no: "The user said don't move them.") {
+                onMain { onStep?("Moving \(n) file\(s) into \(into)") }
+                return sys.move(files, dest)
+            }
+        case "empty_trash":
+            if sys.automation(SystemTools.finderID) == .denied { return fail(SystemTools.finderLine) }
+            let count = sys.trashCount()
+            if count == 0 { return AgentToolResult(text: "The Trash is already empty.", isError: false) }
+            let q = AgentQuestion(title: "Empty the Trash?",
+                                  detail: count.map { "This deletes the \($0) item\($0 == 1 ? "" : "s") in the Trash for good. It can't be undone." }
+                                      ?? "This deletes everything in the Trash for good. It can't be undone.",
+                                  yes: "Empty Trash", no: "Don't empty")
+            return confirmed({ sys.confirm(q) }, no: "The user said don't empty the Trash.") {
+                onMain { onStep?("Emptying the Trash") }
+                return sys.emptyTrash()
+            }
+        default:
+            return fail("op must be create, move or empty_trash.")
         }
     }
 

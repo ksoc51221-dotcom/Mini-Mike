@@ -527,6 +527,10 @@ final class AgentLoop {
         - Calendar: calendar_list, calendar_add (Merlin asks first). Apple Reminders (only when the REQUEST says Reminders \
         or the Reminders app, or a reminder is for a date more than 24 hours ahead, which reminder_start can't hold): \
         reminders_add, reminders_list. Files: files_find. Apple Shortcuts: shortcut_run (asks first).
+        - The Mac itself has fixed tools: use them, never run_script, for these jobs. volume_set (volume, mute), \
+        appearance_set (dark or light mode), mac_status (battery, Wi-Fi on or off, volume: a read), screenshot, lock_screen, \
+        open_url (a website, or a web search, in the browser), open_folder (Downloads, Desktop and other known folders, or \
+        a file files_find found), files_folder (make a folder, move files into a folder, empty the Trash; Merlin asks first).
         - A long task (research on the web, finding several sources, comparing options, a summary into a note): call \
         start_agent with the task in the user's words, then say that an agent started. Short tasks you do yourself.
         - A REQUEST with several steps ("read my newest email from my tutor, put the deadline in my calendar and remind me \
@@ -546,10 +550,11 @@ final class AgentLoop {
     WIDE REQUEST: these spoken words matched none of Merlin's fixed commands. Treat them as a task for this Mac unless \
     they are plain talk.
     - Act with the tools, in several steps when the task needs them.
-    - When no fixed tool fits (volume, mute, brightness, dark mode, Do Not Disturb or Focus, Bluetooth, Wi-Fi, battery, \
-    windows, switching apps, a screenshot, locking the screen, opening a web address or a folder, Finder folders and \
-    files, the Trash), use run_script (Merlin shows the user your summary and the script and runs it only on a yes) or \
-    shortcut_run. A question about the Mac's state (battery, Wi-Fi, volume) is a read-only script.
+    - Volume, mute, dark mode, battery, Wi-Fi state, a screenshot, locking the screen, a web address or search, a folder, \
+    making or moving folders and files, and the Trash have fixed tools: use them. When no tool fits (brightness, Do Not \
+    Disturb or Focus, Bluetooth, turning Wi-Fi on or off, windows, switching apps), use run_script (Merlin shows the \
+    user your summary and the script and runs it only on a yes) or shortcut_run.
+    - "Look up", "find out" or "what is": WebSearch, then say the answer. "Open", "go to" or "google": open_url.
     - A long job (research, several sources, a report): start_agent.
     - Never reply that you cannot do something while a tool or run_script can do it.
     - When a detail you need is missing ("can you do this for me"), use no tool and reply with ONE short question.
