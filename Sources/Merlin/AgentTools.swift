@@ -54,6 +54,7 @@ final class AgentTools {
                 && !(n == "search_my_history" && (searchHistory == nil || !mayAskAgents))
                 && !(n == "taught_task" && taughtLookup == nil)
                 && !(n == "suggest_change" && !maySuggest)
+                && !(SystemTools.attendedOnly.contains(n) && !mayActOnMac)
         }
     }
     /// Round 13, slice 2: asks another chat agent by name and waits for its answer: (name, task, this run's marks) →
@@ -103,6 +104,9 @@ final class AgentTools {
     /// False for an unattended run: no Chrome clicks or typing, whatever the switch says (`AgentLoop.run` reads it).
     /// Round 13, slice 3: a run that replays a taught task (the matched block or `taught_task`) gets none either.
     var mayActInChrome: Bool { origin.isUser && taughtRead.isEmpty }
+    /// Repair W2r, M2: a run Merlin starts himself now (Tab+Q, the Ask box, his own chat with an agent): a user run that
+    /// is not a `start_agent` hand-off. Only such a run gets the system tools that act on the Mac (`SystemTools.attendedOnly`).
+    var mayActOnMac: Bool { origin.isUser && !handoff }
 
     /// Sets the run's origin. An event run starts as if it read private data: a web call then asks (held).
     func applyOrigin(_ o: AgentOrigin) {
@@ -681,6 +685,10 @@ final class AgentTools {
             capped = true
             return AgentToolResult(text: "Step limit reached (\(maxSteps) tools). Stop now and tell the user what was done.", isError: true)
         }
+        // Repair W2r, L1: an address too long for the rule check to see whole is refused before it (no review, no key).
+        if name == "open_url", ((args["url"] as? String) ?? "").count > SystemTools.maxURL {
+            return AgentToolResult(text: "open_url takes addresses of at most \(SystemTools.maxURL) characters.", isError: true)
+        }
         // Round 13, slice 4: Merlin's rules, checked before anything of the step runs (no mark, no dialog first).
         guard ruleReviewed(name) else { return dispatch(name, args) }
         switch ruleCheck(name, args) {
@@ -900,6 +908,8 @@ final class AgentTools {
         func str(_ k: String) -> String { (args[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
         func fail(_ t: String) -> AgentToolResult { AgentToolResult(text: t, isError: true) }
         let sys = system
+        // Repair W2r, M2: refused here too, not only hidden (a hidden tool can still be called by name).
+        if SystemTools.attendedOnly.contains(name) && !mayActOnMac { return fail(SystemTools.attendedOnlyLine) }
         func run(_ status: String, _ work: () -> AgentToolResult) -> AgentToolResult {
             onMain { onStep?(status) }
             guard !cancelled else { return fail("This request was stopped.") }
@@ -924,7 +934,11 @@ final class AgentTools {
             let to = str("to").lowercased()
             guard SystemTools.shotPlaces.contains(to), let dir = SystemTools.folder(to, home: sys.home) else { return fail("to must be desktop or pictures.") }
             guard sys.screenAccess() else { return fail(SystemTools.screenRecordingLine) }
-            return run("Taking a screenshot") { sys.screenshot(dir.appendingPathComponent(SystemTools.screenshotName(Date()))) }
+            // Repair W2r, L3: never over another file; the picture may show private data, so the run is marked private.
+            let file = SystemTools.freeURL(dir.appendingPathComponent(SystemTools.screenshotName(Date()))) { sys.exists($0).exists }
+            let r = run("Taking a screenshot") { sys.screenshot(file) }
+            if !r.isError { usedPersonal = true; usedPersonalTool = true }
+            return r
         case "open_url":
             let raw = str("url"), words = str("search"), engine = str("engine").isEmpty ? "google" : str("engine")
             let url: URL
@@ -935,11 +949,23 @@ final class AgentTools {
                 guard let u = SystemTools.searchURL(words, engine: engine) else { return fail("search needs words (at most 300 characters) and engine google, duckduckgo, bing or youtube.") }
                 url = u
             } else { return fail("open_url needs url or search.") }
+            // Repair W2r, M3: an address on this Mac or the local network, or an address after a web read in this run
+            // (not a fixed-engine search, not a host the user's own words name), asks once, naming the host.
+            let host = url.host ?? ""
+            let local = SystemTools.isLocalHost(host)
+            let fromWeb = !raw.isEmpty && usedWeb && !SystemTools.hostInWords(host, ownWords)
             // An address can carry private data out (the same rule as a web call after a private read).
             if usedPersonal {
                 let r = confirmed({ confirmData("Let this task open a web page after reading your private data?",
                                                 "This task read your private data. Now it wants to open this address in your browser:\n\n\(url.absoluteString)\n\nA web address can carry your data out. Allow it only if it looks right.") },
                                   no: "The user said no to opening this address.") { AgentToolResult(text: "", isError: false) }
+                if r.isError { return r }
+            } else if local || fromWeb {
+                let why = local ? "This address is on your Mac or your local network, where a page could reach a device or a service of yours."
+                                : "This task read web pages, and this address may come from one of them, not from your words."
+                let q = AgentQuestion(title: "Open \(host) in your browser?", detail: why + " Open it only if you expect it.",
+                                      details: url.absoluteString, yes: "Open", no: "Don't open")
+                let r = confirmed({ sys.confirm(q) }, no: "The user said don't open \(host).") { AgentToolResult(text: "", isError: false) }
                 if r.isError { return r }
             }
             return run("Opening \(url.host ?? "the page")") { sys.openURL(url) }
@@ -999,6 +1025,9 @@ final class AgentTools {
                 return fail("\(files.count) files match; at most \(SystemTools.maxMove) move in one step. Narrow it with name_contains.")
             }
             let dest = dir.appendingPathComponent(into), there = sys.exists(dest)
+            // Repair W2r, L2: the real place (a symlink resolved) must stay inside the same folder the dialog names.
+            let realDir = dir.resolvingSymlinksInPath().path, realDest = dest.resolvingSymlinksInPath().path
+            guard realDest.hasPrefix(realDir + "/") else { return fail("“\(into)” is a link to a place outside your \(SystemTools.label(place)). Nothing moved.") }
             if there.exists && !there.isFolder { return fail("“\(into)” in \(SystemTools.label(place)) is a file, not a folder.") }
             let names = files.map(\.lastPathComponent)
             let n = files.count, s = n == 1 ? "" : "s"

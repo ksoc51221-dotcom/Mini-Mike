@@ -80,6 +80,13 @@ enum SystemTools {
         liveOff ? AgentToolResult(text: testLine, isError: true) : work()
     }
 
+    /// Repair W2r, M2: the tools that act on the Mac work only in a run Merlin starts himself now (a user run that is
+    /// not a hand-off): a routine, an event run, an asked agent or a `start_agent` job gets mac_status only.
+    static let attendedOnly: Set<String> = Set(names).subtracting(["mac_status"])
+    static let attendedOnlyLine = "This tool works only in a task you ask for yourself at the Mac, not in a routine, an event or an agent's own run."
+    /// The longest address open_url takes (the rule check and its verdict memory see all of it).
+    static let maxURL = 500
+
     static let screenRecordingLine = "Merlin needs Screen Recording permission: System Settings > Privacy & Security > Screen Recording."
     static let systemEventsLine = "Merlin needs permission to control System Events: System Settings > Privacy & Security > Automation."
     static let finderLine = "Merlin needs permission to control Finder: System Settings > Privacy & Security > Automation."
@@ -103,9 +110,11 @@ enum SystemTools {
 
     /// A number argument (a JSON number or its text), whole.
     static func number(_ v: Any?) -> Int? {
-        if let i = v as? Int { return i }
-        if let d = v as? Double, d.isFinite { return Int(d.rounded()) }
-        if let s = v as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+        // Repair W2r, M1: a value outside ±1,000,000 is refused before any conversion (Int(1e300) traps).
+        let limit = 1_000_000
+        if let i = v as? Int { return abs(i) <= limit ? i : nil }
+        if let d = v as? Double { return d.isFinite && abs(d) <= Double(limit) ? Int(d.rounded()) : nil }
+        if let s = v as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return abs(i) <= limit ? i : nil }
         return nil
     }
 
@@ -134,7 +143,7 @@ enum SystemTools {
     /// password, spaces and an empty host are refused. The scheme is read from the parsed parts, never from a prefix.
     static func webURL(_ raw: String) -> URL? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, s.count <= 2000, s.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        guard !s.isEmpty, s.count <= maxURL, s.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
         var text = s
         if s.range(of: "://") == nil {
             guard s.range(of: #"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(/.*)?$"#, options: .regularExpression) != nil else { return nil }
@@ -166,6 +175,45 @@ enum SystemTools {
         c.path = e.path
         c.percentEncodedQueryItems = [URLQueryItem(name: e.key, value: value)]
         return c.url
+    }
+
+    /// Repair W2r, M3 (a): a host on this Mac or the local network, or an IP literal: localhost, *.localhost, *.local,
+    /// a name with no dot, an IPv4 or IPv6 literal, a bare number (2130706433) or a hex part (0x7f.1).
+    static func isLocalHost(_ raw: String) -> Bool {
+        let h = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+        if h.isEmpty || h.contains(":") { return true }
+        if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || !h.contains(".") { return true }
+        let last = h.split(separator: ".").last.map(String.init) ?? h
+        return last.allSatisfy(\.isNumber) || h.split(separator: ".").contains { $0.hasPrefix("0x") }
+    }
+
+    /// Repair W2r, M3 (b): the whole host (without "www.") stands in the user's words as one name: "files.example.net"
+    /// in "open files.example.net/papers" yes; "example.net" there, or "youtube.com" in "open YouTube", no.
+    static func hostInWords(_ host: String, _ words: String) -> Bool {
+        var h = host.lowercased()
+        if h.hasPrefix("www.") { h = String(h.dropFirst(4)) }
+        guard !h.isEmpty else { return false }
+        return words.lowercased().range(of: "(?<![\\w.-])(www\\.)?" + NSRegularExpression.escapedPattern(for: h) + "(?![\\w-]|\\.[\\w-])",
+                                        options: .regularExpression) != nil
+    }
+
+    /// Repair W2r, L3: the file, or "name (2).ext", "name (3).ext", … the first that doesn't exist (never a replace).
+    static func freeURL(_ u: URL, _ exists: (URL) -> Bool) -> URL {
+        guard exists(u) else { return u }
+        let dir = u.deletingLastPathComponent(), ext = u.pathExtension, base = u.deletingPathExtension().lastPathComponent
+        for n in 2...999 {
+            let c = dir.appendingPathComponent("\(base) (\(n))" + (ext.isEmpty ? "" : "." + ext))
+            if !exists(c) { return c }
+        }
+        return dir.appendingPathComponent("\(base) \(UUID().uuidString)" + (ext.isEmpty ? "" : "." + ext))
+    }
+
+    /// Repair W2r, L4: the lock's line from what happened: the login call's result (0: locked; nil: no such call), and
+    /// the display-sleep fallback's (nil: not tried).
+    static func lockLine(call: Int32?, fallbackOK: Bool?) -> AgentToolResult {
+        if call == 0 { return AgentToolResult(text: "The screen is locked.", isError: false) }
+        if fallbackOK == true { return AgentToolResult(text: "The display is asleep; the Mac locks it if it asks for the password at once after sleep.", isError: false) }
+        return AgentToolResult(text: "The screen didn't lock.", isError: true)
     }
 
     /// A known folder by its name, or nil.
@@ -233,7 +281,7 @@ enum SystemTools {
 
     /// A rule's forced dialog: the step's own typed arguments.
     static func describe(_ args: [String: Any]) -> String {
-        AgentChrome.short(args.keys.sorted().map { "\($0): \(args[$0].map { "\($0)" } ?? "")" }.joined(separator: ", "), 300)
+        AgentChrome.short(args.keys.sorted().map { "\($0): \(args[$0].map { "\($0)" } ?? "")" }.joined(separator: ", "), maxURL + 200)
     }
 
     // MARK: Live (never in a test process: `guarded`)
@@ -354,12 +402,11 @@ enum SystemTools {
         if let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW),
            let sym = dlsym(h, "SACLockScreenImmediate") {
             let f = unsafeBitCast(sym, to: Lock.self)
-            _ = onMain { f() }
-            return AgentToolResult(text: "The screen is locked.", isError: false)
+            let code = onMain { f() }
+            if code == 0 { return lockLine(call: 0, fallbackOK: nil) }
+            return lockLine(call: code, fallbackOK: !MacTools.shell("/usr/bin/pmset", ["displaysleepnow"], timeout: 10).isError)
         }
-        let r = MacTools.shell("/usr/bin/pmset", ["displaysleepnow"], timeout: 10)
-        return r.isError ? AgentToolResult(text: "The screen didn't lock.", isError: true)
-                         : AgentToolResult(text: "The display is asleep (it locks if your Mac asks for the password at once).", isError: false)
+        return lockLine(call: nil, fallbackOK: !MacTools.shell("/usr/bin/pmset", ["displaysleepnow"], timeout: 10).isError)
     }
 
     static func liveMakeFolder(_ u: URL) -> AgentToolResult {
@@ -382,6 +429,9 @@ enum SystemTools {
 
     static func liveMove(_ files: [URL], _ into: URL) -> AgentToolResult {
         let fm = FileManager.default
+        // Repair W2r, L2: never through a symlinked folder, never a symlinked file.
+        func isLink(_ u: URL) -> Bool { (try? fm.attributesOfItem(atPath: u.path)[.type] as? FileAttributeType) == .typeSymbolicLink }
+        if isLink(into) { return AgentToolResult(text: "\(into.lastPathComponent) is a link to another place: Merlin moves files only into a real folder.", isError: true) }
         var dir: ObjCBool = false
         if fm.fileExists(atPath: into.path, isDirectory: &dir) {
             guard dir.boolValue else { return AgentToolResult(text: "\(into.lastPathComponent) is a file, not a folder.", isError: true) }
@@ -392,7 +442,7 @@ enum SystemTools {
         var moved = 0, kept = 0
         for f in files {
             let to = into.appendingPathComponent(f.lastPathComponent)
-            if fm.fileExists(atPath: to.path) { kept += 1; continue }
+            if isLink(f) || fm.fileExists(atPath: to.path) || (try? fm.attributesOfItem(atPath: to.path)) != nil { kept += 1; continue }
             if (try? fm.moveItem(at: f, to: to)) != nil { moved += 1 } else { kept += 1 }
         }
         return AgentToolResult(text: "Moved \(moved) file\(moved == 1 ? "" : "s") into \(into.lastPathComponent)."

@@ -128,6 +128,8 @@ enum AgentRules {
             else { v = String(describing: args[k] ?? "") }
             lines.append(k + ": " + String(v.prefix(800)))
         }
+        // Repair W2r, L1: an address's host on its own line (open_url's whole address fits under the cut above).
+        if tool == "open_url", let u = SystemTools.webURL((args["url"] as? String) ?? ""), let h = u.host { lines.append("host: " + h) }
         return lines.joined(separator: "\n")
     }
 

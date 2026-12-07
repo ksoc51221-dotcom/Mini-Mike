@@ -588,6 +588,7 @@ extension FeatureTests {
         agentR18W1WideChecks(check)
         agentR18W1rChecks(check)
         agentR18W2SystemChecks(check)
+        agentR18W2RepairChecks(check)
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
         let okRun = counted.call("timer_start", ["minutes": 5]), badRun = counted.call("timer_start", [:])
@@ -9488,3 +9489,182 @@ extension FeatureTests {
     }
 }
 
+
+// MARK: - Round 18, repair W2r: who gets the system tools, local and web-linked addresses, long addresses, symlinks,
+// screenshots that never replace, a true lock line, and numbers that can't trap. Stand-ins and a temp folder only.
+extension FeatureTests {
+    final class W2Reviewer: AgentReviewer {
+        var calls = 0
+        func review(system: String, prompt: String) -> AgentReviewReply { calls += 1; return AgentReviewReply(text: "ALLOW", costUSD: 0) }
+    }
+
+    static func agentR18W2RepairChecks(_ check: (String, Bool) -> Void) {
+        let suite = "merlin.agent.r18w2r"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true }, currentTrack: { nil },
+                                  isStarred: { _ in false }, star: { _ in }, timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        func tools(_ b: SystemBackend, request: String = "") -> AgentTools {
+            let t = AgentTools(runner: runner, confirmScript: { _, _ in false },
+                               runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: { _ in nil },
+                               mail: MailBackend(read: { _, _ in AgentToolResult(text: "", isError: true) }, compose: { _, _ in AgentToolResult(text: "", isError: true) }, confirmSend: { _, _ in false }),
+                               messages: MessagesBackend(send: { _, _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _ in false }),
+                               whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _, _ in false }))
+            t.system = b
+            t.request = request
+            t.confirmData = { _, _ in false }
+            return t
+        }
+        let hidden = ["volume_set", "appearance_set", "open_url", "open_folder", "screenshot", "lock_screen", "files_folder"]
+        let argsFor: [String: [String: Any]] = ["volume_set": ["action": "set", "level": 100], "appearance_set": ["dark": true],
+            "open_url": ["url": "https://example.com"], "open_folder": ["folder": "downloads"], "screenshot": ["to": "desktop"],
+            "lock_screen": [:], "files_folder": ["op": "empty_trash"]]
+
+        // MARK: M2: only a run Merlin starts himself now gets the tools that act on the Mac (mac_status stays).
+        let user = tools(w2Backend(W2Log()))
+        let userNames = Set(user.visibleList.compactMap { $0["name"] as? String })
+        check("r18w2r: a user run is offered all 8 system tools", SystemTools.names.allSatisfy { userNames.contains($0) })
+        let kinds: [(String, (AgentTools) -> Void)] = [("routine", { $0.applyOrigin(.schedule(UUID())) }), ("event run", { $0.applyOrigin(.event(UUID())) }),
+                                                       ("asked agent", { $0.applyOrigin(.agent(callerJobID: UUID(), depth: 1)) }),
+                                                       ("agent-started (hand-off)", { $0.handoff = true })]
+        for (kind, set) in kinds {
+            let log = W2Log(), t = tools(w2Backend(log, yes: true))
+            set(t)
+            let names = Set(t.visibleList.compactMap { $0["name"] as? String })
+            let results = hidden.map { t.call($0, argsFor[$0]!) }
+            check("r18w2r: a \(kind) is not offered the 7 acting tools (mac_status stays)", hidden.allSatisfy { !names.contains($0) } && names.contains("mac_status"))
+            check("r18w2r: a \(kind) calling them by name is refused with one plain line, nothing runs and nothing asks",
+                  results.allSatisfy { $0.isError && $0.text == SystemTools.attendedOnlyLine && !$0.text.contains("\n") } && log.calls.isEmpty && log.asks.isEmpty)
+        }
+
+        // MARK: M3 (a): local and IP-literal hosts ask once, naming the host (no refusal).
+        let locals = ["http://localhost:8080/admin", "http://router.localhost/", "http://printer.local/", "http://intranet/", "http://192.168.1.1/",
+                      "http://[::1]:3000/", "http://2130706433/"]
+        for u in locals {
+            let no = W2Log(), tn = tools(w2Backend(no, yes: false))
+            let r = tn.call("open_url", ["url": u])
+            let host = SystemTools.webURL(u)?.host ?? "?"
+            let yes = W2Log(), ty = tools(w2Backend(yes, yes: true))
+            let r2 = ty.call("open_url", ["url": u])
+            check("r18w2r: \(u) asks once naming the host; no opens nothing, yes opens it",
+                  r.isError && no.asks.count == 1 && no.asks[0].title.contains(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))) && no.calls.isEmpty
+                  && !r2.isError && yes.asks.count == 1 && yes.calls.count == 1)
+        }
+        let plain = W2Log(), tp = tools(w2Backend(plain, yes: false))
+        _ = tp.call("open_url", ["url": "https://www.bbc.co.uk/news"])
+        check("r18w2r: a normal address with no web read asks nothing", plain.asks.isEmpty && plain.calls.count == 1)
+
+        // MARK: M3 (b): after a web read, a raw address asks (host named, full address in details); a search does not.
+        do {
+            let log = W2Log(), t = tools(w2Backend(log, yes: false))
+            _ = t.webGate("WebSearch", ["query": "pure maths papers"])
+            let long = "https://files.example.net/papers/edexcel-pure-2024.pdf?ref=page"
+            let r = t.call("open_url", ["url": long])
+            let s = t.call("open_url", ["search": "Edexcel pure maths", "engine": "google"])
+            check("r18w2r: after a web read, an address asks once (host in the title, full address in details); a no opens nothing",
+                  r.isError && log.asks.count == 1 && log.asks[0].title.contains("files.example.net") && (log.asks[0].details ?? "").contains(long))
+            check("r18w2r: after a web read, a search with a fixed engine asks nothing", !s.isError && log.asks.count == 1 && log.calls.count == 1)
+            let said = W2Log(), ts = tools(w2Backend(said, yes: false), request: "look up maths papers then open files.example.net/papers")
+            _ = ts.webGate("WebSearch", ["query": "x"])
+            let r3 = ts.call("open_url", ["url": "https://files.example.net/papers"])
+            let r4 = ts.call("open_url", ["url": "https://files.example.net.evil.io/papers"])
+            check("r18w2r: a host the user's own words name needs no dialog; a longer look-alike host still asks",
+                  !r3.isError && said.calls.count == 1 && r4.isError && said.asks.count == 1)
+            check("r18w2r: host in words is whole-host only", SystemTools.hostInWords("files.example.net", "open files.example.net now")
+                  && !SystemTools.hostInWords("example.net", "open files.example.net now") && SystemTools.hostInWords("www.youtube.com", "open youtube.com")
+                  && !SystemTools.hostInWords("youtube.com", "open YouTube"))
+        }
+
+        // MARK: L1: long addresses: refused before any rule check; the rule check sees the host and the whole address.
+        do {
+            let rev = W2Reviewer(), log = W2Log(), t = tools(w2Backend(log))
+            t.rules = ["Never open shopping sites."]
+            t.reviewer = rev
+            let over = "https://example.com/" + String(repeating: "a", count: 600)
+            let r = t.call("open_url", ["url": over])
+            check("r18w2r: an address over \(SystemTools.maxURL) characters is refused before the rule check (no review, nothing opens)",
+                  r.isError && rev.calls == 0 && log.calls.isEmpty)
+            let a = "https://example.com/" + String(repeating: "b", count: 420) + "/one", b = "https://example.com/" + String(repeating: "b", count: 420) + "/two"
+            let desc = AgentRules.describe("open_url", ["url": a])
+            check("r18w2r: the rule check sees the host and the whole address; two addresses never share a verdict key",
+                  desc.contains("host: example.com") && desc.contains(a) && t.ruleKey("open_url", ["url": a]) != t.ruleKey("open_url", ["url": b])
+                  && AgentRules.askDetail("open_url", ["url": a]).contains("/one"))
+        }
+
+        // MARK: L2, the move cap, and the live list and move in a temp folder (the roots are the backend's home).
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("merlin-w2r-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("home"), desk = home.appendingPathComponent("Desktop"), outside = root.appendingPathComponent("outside")
+        try? fm.createDirectory(at: desk, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        for n in ["Screenshot 1.png", "Screenshot 2.png"] { fm.createFile(atPath: desk.appendingPathComponent(n).path, contents: Data("x".utf8)) }
+        fm.createFile(atPath: outside.appendingPathComponent("secret.png").path, contents: Data("s".utf8))
+        try? fm.createSymbolicLink(at: desk.appendingPathComponent("Screenshot link.png"), withDestinationURL: outside.appendingPathComponent("secret.png"))
+        try? fm.createSymbolicLink(at: desk.appendingPathComponent("Out"), withDestinationURL: outside)
+        func realBackend(_ log: W2Log, yes: Bool) -> SystemBackend {
+            var b = w2Backend(log, yes: yes)
+            b.home = home
+            b.exists = { u in var dir: ObjCBool = false; let e = fm.fileExists(atPath: u.path, isDirectory: &dir); return (e, e && dir.boolValue) }
+            b.listFiles = { SystemTools.liveList($0) }
+            return b
+        }
+        do {
+            let log = W2Log(), t = tools(realBackend(log, yes: true))
+            let r = t.call("files_folder", ["op": "move", "in": "desktop", "match": "screenshots", "into": "Out"])
+            check("r18w2r: a move into a symlink that leaves the user's folders is refused before the dialog (nothing moves)",
+                  r.isError && log.asks.isEmpty && !log.calls.contains { $0.hasPrefix("move") })
+            let listed = (SystemTools.liveList(desk) ?? []).map(\.lastPathComponent).sorted()
+            check("r18w2r: the live list skips a symlinked file and folders", listed == ["Screenshot 1.png", "Screenshot 2.png"])
+            let into = desk.appendingPathComponent("Shots")
+            try? fm.createDirectory(at: into, withIntermediateDirectories: false)
+            fm.createFile(atPath: into.appendingPathComponent("Screenshot 2.png").path, contents: Data("keep".utf8))
+            let mv = SystemTools.liveMove([desk.appendingPathComponent("Screenshot 1.png"), desk.appendingPathComponent("Screenshot 2.png"),
+                                           desk.appendingPathComponent("Screenshot link.png")], into)
+            let kept = (try? String(contentsOf: into.appendingPathComponent("Screenshot 2.png"), encoding: .utf8)) ?? ""
+            check("r18w2r: the live move never replaces a file and never moves a symlink",
+                  !mv.isError && kept == "keep" && fm.fileExists(atPath: into.appendingPathComponent("Screenshot 1.png").path)
+                  && fm.fileExists(atPath: desk.appendingPathComponent("Screenshot 2.png").path)
+                  && (try? fm.destinationOfSymbolicLink(atPath: desk.appendingPathComponent("Screenshot link.png").path)) != nil
+                  && fm.fileExists(atPath: outside.appendingPathComponent("secret.png").path))
+            let outMove = SystemTools.liveMove([desk.appendingPathComponent("Screenshot 2.png")], desk.appendingPathComponent("Out"))
+            check("r18w2r: the live move refuses a symlinked target folder", outMove.isError && !fm.fileExists(atPath: outside.appendingPathComponent("Screenshot 2.png").path))
+        }
+        do {
+            let many = (1...51).map { "Screenshot \($0).png" }
+            let log = W2Log(), t = tools(w2Backend(log, yes: true, files: many))
+            let r = t.call("files_folder", ["op": "move", "in": "desktop", "match": "screenshots", "into": "Shots"])
+            check("r18w2r: more than \(SystemTools.maxMove) matching files: refused, no dialog", r.isError && log.asks.isEmpty && r.text.contains("51"))
+        }
+
+        // MARK: L3: a screenshot never replaces a file, and it marks the run private.
+        do {
+            let log = W2Log()
+            var b = w2Backend(log)
+            b.exists = { u in (u.lastPathComponent.hasPrefix("Screenshot ") && !u.lastPathComponent.contains("(3)"), false) }
+            let t = tools(b)
+            let r = t.call("screenshot", ["to": "desktop"])
+            check("r18w2r: a screenshot takes the next free name (never replaces) and marks the run private",
+                  !r.isError && log.calls.count == 1 && log.calls[0].hasSuffix(" (3).png") && t.marks.personal)
+            check("r18w2r: free names count up", SystemTools.freeURL(URL(fileURLWithPath: "/x/a.png")) { $0.path != "/x/a (4).png" && $0.path != "/x/b.png" }.path == "/x/a (4).png"
+                  && SystemTools.freeURL(URL(fileURLWithPath: "/x/a.png")) { _ in false }.path == "/x/a.png")
+        }
+        // MARK: L4: the lock line tells only what happened.
+        check("r18w2r: the lock outcome: the call's 0 is locked; anything else falls back; a failed fallback says not locked",
+              SystemTools.lockLine(call: 0, fallbackOK: nil).text == "The screen is locked." && !SystemTools.lockLine(call: 0, fallbackOK: nil).isError
+              && SystemTools.lockLine(call: 5, fallbackOK: true).text.contains("display") && !SystemTools.lockLine(call: 5, fallbackOK: true).text.contains("is locked")
+              && SystemTools.lockLine(call: nil, fallbackOK: false).isError)
+
+        // MARK: M1 (last: on the old code this traps): huge numbers are refused, never converted.
+        check("r18w2r: numbers outside a sane range are refused (1e300, -1e300, a 21-digit text)",
+              SystemTools.number(1e300) == nil && SystemTools.number(-1e300) == nil && SystemTools.number("999999999999999999999") == nil
+              && SystemTools.number(Double.nan) == nil && SystemTools.number("1e300") == nil && SystemTools.number(30.0) == 30 && SystemTools.number("40") == 40)
+        let big = tools(w2Backend(W2Log())).call("volume_set", ["action": "set", "level": 1e300])
+        check("r18w2r: volume_set with level 1e300 is refused, no trap", big.isError)
+    }
+}
