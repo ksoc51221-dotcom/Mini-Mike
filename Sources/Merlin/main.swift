@@ -538,6 +538,7 @@ let arguments = CommandLine.arguments
 /// The word right after the flag at `arguments[i]`, if there is one.
 func argument(after i: Int) -> String? { arguments.indices.contains(i + 1) ? arguments[i + 1] : nil }
 if arguments.contains("--selftest") { SelfTest.claudeRoundTrip() }
+if let i = arguments.firstIndex(of: "--spotifyfocusprobe") { MainActor.assumeIsolated { LiveSpotifyFocus.runProbe(seconds: Double(argument(after: i) ?? "") ?? 3) } }
 // Headless: sends one request through the Library Assistant's real path (prompt, Haiku, parse) and prints what came back. Runs nothing.
 if let i = arguments.firstIndex(of: "--assistantcheck"), i + 1 < arguments.count {
     MainActor.assumeIsolated {

@@ -84,6 +84,35 @@ extension FeatureTests {
                   G.maxRepairs == 3 && G.checkpoints == [0.1, 0.5, 1.5])
             check("spotify focus: the guard listens for 2 s at most", G.window == 2)
 
+            // A third app after the give-back (seen live: Chrome back at +0.28 s, WhatsApp in front at +0.53 s and kept it).
+            check("spotify focus: a third app takes the front 0.25 s after the give-back -> the front goes back once more",
+                  G.step(fromApp, activated: .other, sinceRepair: 0.25, userInput: false, repairs: 1) == .reclaim(to: finder))
+            check("spotify focus: the app in front before comes back -> nothing more",
+                  G.step(fromApp, activated: .before, sinceRepair: 0.1, userInput: false, repairs: 1) == .none)
+            check("spotify focus: a third app 1.5 s after the give-back is the user's own switch -> nothing changes",
+                  G.step(fromApp, activated: .other, sinceRepair: 1.5, userInput: false, repairs: 1) == .none)
+            check("spotify focus: a third app before any give-back -> nothing changes",
+                  G.step(fromApp, activated: .other, sinceRepair: nil, userInput: false, repairs: 0) == .none)
+            check("spotify focus: a click or key after the give-back stops the reclaim; Spotify is still given back",
+                  G.step(fromApp, activated: .other, sinceRepair: 0.2, userInput: true, repairs: 1) == .none
+                  && G.step(fromApp, activated: .spotify, sinceRepair: nil, userInput: true, repairs: 0) == .giveBack(to: finder))
+            check("spotify focus: repairs stay bounded (the third repair is the last)",
+                  G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, repairs: 2) == .giveBack(to: finder)
+                  && G.step(fromApp, activated: .other, sinceRepair: 0.3, userInput: false, repairs: G.maxRepairs) == .none
+                  && G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, repairs: G.maxRepairs) == .none)
+            check("spotify focus: no app in front before -> a third app is left alone",
+                  G.step(G.Before(front: nil, spotifyWasFront: false), activated: .other, sinceRepair: 0.2, userInput: false,
+                         repairs: 1) == .none)
+            check("spotify focus: a click before the give-back is not user input; a click after it is",
+                  !G.userActed(sinceMark: 0.4, lastInputAgo: 0.45) && !G.userActed(sinceMark: 0.4, lastInputAgo: 0.38)
+                  && G.userActed(sinceMark: 0.4, lastInputAgo: 0.1))
+            check("spotify focus: the workspace open is used only when activate() failed, the app shows a window, and no input",
+                  G.shouldOpen(frontIsBefore: false, beforeHasWindow: true, stillGuarding: true, userInput: false)
+                  && !G.shouldOpen(frontIsBefore: true, beforeHasWindow: true, stillGuarding: true, userInput: false)
+                  && !G.shouldOpen(frontIsBefore: false, beforeHasWindow: false, stillGuarding: true, userInput: false)
+                  && !G.shouldOpen(frontIsBefore: false, beforeHasWindow: true, stillGuarding: false, userInput: false)
+                  && !G.shouldOpen(frontIsBefore: false, beforeHasWindow: true, stillGuarding: true, userInput: true))
+
             let player = FakeSpotify(), focus = FakeFocus()
             let guarded = SpotifyService(backend: player, loader: FakeLoader(image: nil), focus: focus)
             guarded.play("spotify:track:4uLU6hMCjMI75M1A2tKUQC")

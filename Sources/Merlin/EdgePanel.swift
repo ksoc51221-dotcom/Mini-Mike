@@ -1041,8 +1041,8 @@ final class EdgePanelModel: ObservableObject {
         case .notRunning, .denied: return false
         }
     }
-    /// "Open Spotify": the only control that may launch Spotify (through the workspace); with "Search Spotify for …" the
-    /// only two that may bring it to the front.
+    /// "Open Spotify": the only control that may launch Spotify (through the workspace) and the only one that may bring it
+    /// to the front ("Search Spotify for …" uses the Web API).
     func tapOpenSpotify() {
         spotify.releaseFocus() // the focus guard must not hide the Spotify the user asked for
         apps.open(DockApp(bundleID: LiveSpotifyBackend.bundleID, name: "Spotify"))

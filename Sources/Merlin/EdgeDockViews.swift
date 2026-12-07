@@ -1652,7 +1652,7 @@ private struct EdgeSongRow: View {
 /// The Spotify mini player, one layout in every state: a search row ("my songs" and the star filter; a query or the filter
 /// shows the saved songs in the record's place), the song's record in three
 /// waves (they move while it plays), the title and artist or a status line, previous / play-pause / next / stop / heart,
-/// and "Open Spotify", which with the list's "Search Spotify for …" row is the only control that may bring up Spotify.
+/// and "Open Spotify", the only control that may bring up Spotify (the "Search Spotify for …" row uses the Web API).
 struct EdgeSpotifyCard: View {
     @ObservedObject var model: EdgePanelModel
     @Environment(\.edgeGlassStyle) private var glassStyle
