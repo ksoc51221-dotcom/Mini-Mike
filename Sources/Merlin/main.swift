@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if route == .ask, pendingPicture == nil, !pointAsk.isActive, !pointCapturing,
                let joined = AgentRequest.followUpTask(pending: pending.text, asked: pending.at, answer: text, context: commands.actionContext,
                                                       namesAgent: AgentBots.shared?.route(text) != nil, chatOpen: dock.hasOpenChat) {
-                return runAgent(joined, followUp: false, profile: pending.wide ? .wide : .quick) { [weak self] line in
+                return runAgent(joined, followUp: false, profile: AgentRequest.followUpProfile(pending)) { [weak self] line in
                     guard let self, !self.voice.isTalking else { return }
                     self.voice.say(line)
                 }
@@ -258,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.voice.say(line)
             }
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing
-                        && AgentRequest.goesWide(text, chatOpen: dock.hasOpenChat):
+                        && AgentRequest.goesWide(text, chatOpen: dock.hasOpenChat, context: commands.actionContext):
             // Round 18 (W1): words no list reads that are not talk: the same loop, wide (Sonnet, more steps).
             return runAgent(text, profile: .wide) { [weak self] line in
                 guard let self, !self.voice.isTalking else { return }
@@ -324,8 +324,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Repair A1 (C): only a bare request's line becomes the one question; every other line is shown exactly.
                 guard let self else { return report(line) }
                 if profile.wide {
-                    // Round 18 (W1): the line is shown exactly; with no tool call done, the next press may answer it.
-                    if AgentRequest.wideAwaitsAnswer(toolCalls: tools.steps, web: tools.marks.web, stopped: self.agent.lastStopped) {
+                    // Round 18 (W1): the line is shown exactly. W1r (R1): only a question to the user (no tool, no web)
+                    // makes the next press its answer; a full answer never waits.
+                    if AgentRequest.wideAwaitsAnswer(line: line, toolCalls: tools.steps, web: tools.marks.web, stopped: self.agent.lastStopped) {
                         self.askedFollowUp(text, spoken: followUp, wide: true)
                     }
                     return report(line)

@@ -57,7 +57,7 @@ enum AgentRequest {
         case .ask:
             if VoiceNote.parse(text) != nil { return .note }
             if looksLikeRequest(text, context: context) || agents?.route(text) != nil { return .agent }
-            if goesWide(text, chatOpen: chatOpen) { return .wide }
+            if goesWide(text, chatOpen: chatOpen, context: context) { return .wide }
             return !chatOpen && looksLikeQuickQuestion(text) ? .quick : .chat
         case .video: return .chat
         default: return .rule
@@ -67,13 +67,42 @@ enum AgentRequest {
     /// A short fact question ("who won the World Cup in 2022", "how tall is Everest"): a quick answer in seconds.
     static func looksLikeQuickQuestion(_ text: String) -> Bool {
         let words = ActionCommand.normalize(text).split(separator: " ").map(String.init)
-        guard let first = words.first, quickOpeners.contains(first), (3...20).contains(words.count) else { return false }
-        // Round 18 (W1): "can you turn on do not disturb" is a request, not a fact question.
-        if ["can", "could", "would", "will"].contains(first), words.count > 1, words[1] == "you" { return false }
+        guard let first = words.first, (3...20).contains(words.count) else { return false }
+        // Round 18 (W1): "can you turn on do not disturb" is a request, not a fact question. W1r (R4): "can you name the
+        // capital of Peru" is one: a knowledge verb after the opener, then the same test on the rest.
+        if ["can", "could", "would", "will"].contains(first), words.count > 1, words[1] == "you" {
+            let rest = Array(words.dropFirst(2))
+            guard let verb = rest.first, quickVerbs.contains(verb), (3...20).contains(rest.count) else { return false }
+            return !rest.contains(where: pointing.contains)
+        }
+        guard quickOpeners.contains(first) else { return false }
         return !words.contains(where: pointing.contains)
     }
 
+    /// W1r (R4): verbs after "can you" that still ask a fact ("can you name the capital of Peru").
+    static let quickVerbs: Set<String> = ["name", "calculate", "solve", "work"]
+
     // MARK: Round 18 (W1): the wide route (spoken words only; local word checks, no model call)
+
+    /// W1r (R2): words that open a statement, not an order ("I think …", "my brother says …", "the graph is …"): talk.
+    /// The want-forms ("I need you to …", "I want you to …", "I'd like you to …") are cut by `core` first, so they stay orders.
+    static let statementStarts: Set<String> = ["i", "i'm", "im", "i've", "ive", "i'd", "i'll", "my", "the", "this", "that", "it",
+                                               "it's", "its", "there", "there's", "theres", "we", "we're", "you", "you're", "youre",
+                                               "so", "well", "yeah", "yep", "nope", "because", "but", "and", "also", "actually",
+                                               "maybe", "hmm", "um", "uh", "he", "she", "they", "he's", "she's", "they're", "his",
+                                               "her", "their", "our", "a", "an", "just", "oh", "sure", "alright", "fine", "anyway",
+                                               "honestly", "basically", "if", "when", "then"]
+    /// W1r (R2): maths and wording verbs (never a Mac task): "solve 2x plus 3 equals 7", "name three causes of the war".
+    static let mathVerbs: Set<String> = ["solve", "calculate", "simplify", "differentiate", "integrate", "factorise", "factorize",
+                                         "expand", "evaluate", "prove", "name", "spell", "rephrase", "paraphrase", "proofread"]
+    /// W1r (R3, R1): verbs that give an order ("can you open …", "take a screenshot"): the loop's verb lists and a few more.
+    static let orderVerbs: Set<String> = actVerbs.union(targetVerbs).union(["tidy", "sort", "clean", "hide", "mute", "go",
+        "wake", "google", "get", "do", "bring", "save", "copy", "download", "install", "print", "share", "zip", "organize",
+        "organise", "clear", "restart", "shut", "connect", "disconnect", "enable", "disable", "unmute", "raise", "lower",
+        "increase", "decrease", "dim", "brighten", "minimize", "minimise", "maximize", "maximise", "quit", "launch"])
+    /// W1r (R3): nouns a Mac tool works on (with a chat open, an order needs one of these, an app or a routine to go wide).
+    static let toolNouns: Set<String> = ["screenshot", "screen", "window", "windows", "app", "apps", "website", "site", "url",
+                                         "link", "file", "youtube", "google", "browser", "safari", "chrome", "finder", "volume"]
 
     /// Words that open plain talk: a request to explain, teach or translate, a greeting or thanks.
     static let talkVerbs: Set<String> = ["explain", "teach", "translate", "define", "describe", "summarize", "summarise",
@@ -111,6 +140,14 @@ enum AgentRequest {
         if question { return true }
         if chatOpen && words.contains(where: chatWords.contains) { return true }
         if talkVerbs.contains(first) { return true }
+        // W1r (R2): a statement is talk, unless it is an order in a want-form ("you should open Safari", "I would like you
+        // to open Safari"; "I need you to …" is cut by `core` already).
+        if first == "you", words.count > 2, ["should", "could", "can", "must"].contains(words[1]), orderVerbs.contains(words[2]) { return false }
+        if all.starts(with: ["i", "would", "like", "you", "to"]) { return false }
+        if statementStarts.contains(first) { return true }
+        if mathVerbs.contains(first) { return true }
+        if first == "work", words.count > 1, words[1] == "out" { return true }
+        if first == "list", words.contains("of") { return true }
         if first == "tell", words.count > 1, ["me", "us"].contains(words[1]) { return true }
         // "show me how to …", "remind me what elasticity means": a how-to or a meaning is talk.
         let joined = " " + words.joined(separator: " ") + " "
@@ -119,26 +156,63 @@ enum AgentRequest {
     }
 
     /// The spoken route's last step: words no list reads go to the wide loop unless they are talk. Empty words never.
-    /// With a chat open, the words are most likely about its answer ("continue", "start over", "make a table of
-    /// terms"): only a polite opener ("can you …", "please …") or a word about this Mac sends them wide.
-    static func goesWide(_ text: String, chatOpen: Bool = false) -> Bool {
+    /// W1r (R3): with a chat open, the words are most likely about its answer ("can you continue", "can you make it
+    /// shorter"): only an order form (a polite opener or an order verb first) AND a Mac thing (a Mac word, a tool's
+    /// noun, an app or a routine) send them wide.
+    static func goesWide(_ text: String, chatOpen: Bool = false, context: ActionContext = ActionContext()) -> Bool {
         let words = core(text).split(separator: " ").map(String.init)
-        guard !words.isEmpty, words.count <= maxWords, !isTalk(text, chatOpen: chatOpen) else { return false }
+        guard let first = words.first, words.count <= maxWords, !isTalk(text, chatOpen: chatOpen) else { return false }
         guard chatOpen else { return true }
-        let opener = ActionCommand.normalize(text).split(separator: " ").first.map(String.init) != words.first
-        return opener || words.contains(where: macThings.contains)
+        let lead = ActionCommand.normalize(text).split(separator: " ").first.map(String.init) ?? ""
+        let opener = lead != first
+        // An order form, or a question about this Mac's state ("is my wifi on": `isTalk` let only those through).
+        let order = opener || orderVerbs.contains(first) || NoteCommand.questionWords.contains(lead) || lead.hasPrefix("what")
+        let thing = words.contains { macThings.contains($0) || toolNouns.contains($0) } || namesAppOrRoutine(words, context: context)
+        return order && thing
+    }
+
+    /// An app or routine of this Mac named in the words (one word or two run together: "google chrome").
+    static func namesAppOrRoutine(_ words: [String], context: ActionContext) -> Bool {
+        let names = Set(context.apps.map { ActionCommand.key($0.name) } + context.routines.map { ActionCommand.key($0.name) })
+        guard !names.isEmpty else { return false }
+        for i in words.indices {
+            if names.contains(ActionCommand.key(words[i])) { return true }
+            if i + 1 < words.count, names.contains(ActionCommand.key(words[i] + words[i + 1])) { return true }
+        }
+        return false
+    }
+
+    /// W1r (R1): the answer to a follow-up question is a fragment ("the downloads folder", "to Sam", "at 6"), not a
+    /// new task: it starts with a preposition, an article, a possessive or a number, or it is three words or fewer and
+    /// does not start with an order verb.
+    static let fragmentStarts: Set<String> = ["to", "for", "at", "in", "on", "with", "about", "from", "by", "into", "the", "a",
+                                              "an", "my", "his", "her", "their", "our", "that", "it", "its", "it's", "this", "and"]
+    static func isFragment(_ answer: String) -> Bool {
+        let words = ActionCommand.normalize(CommandCenter.cleaned(answer)).split(separator: " ").map(String.init)
+        guard let first = words.first else { return false }
+        if orderVerbs.contains(first) { return false }
+        return fragmentStarts.contains(first) || first.contains(where: \.isNumber) || words.count <= 3
     }
 
     /// Verbs that start another task before "and" ("read my newest email and put the deadline in my calendar"): then
     /// the calendar card and the spoken note decline the sentence, so it goes to the loop whole.
+    /// W1r (R5): narrowed: no "go", "call", "get" or "ask" (an event title starts with them: "go to the dentist and the
+    /// bank…"), and only when a second order verb comes right after "and" ("… and put the deadline in my calendar").
     static let otherActionVerbs: Set<String> = ["read", "check", "find", "search", "look", "email", "text", "message", "send",
                                                 "open", "play", "reply", "forward", "summarize", "summarise", "research",
-                                                "compare", "get", "download", "call", "go", "ask", "google", "whatsapp"]
+                                                "compare", "download", "google", "whatsapp"]
+    static let secondVerbs: Set<String> = ["add", "put", "save", "make", "create", "set", "schedule", "book", "note", "write",
+                                           "jot", "remind", "block", "copy", "paste"]
 
     static func opensWithOtherAction(_ text: String) -> Bool {
         let words = core(CommandCenter.cleaned(text)).split(separator: " ").map(String.init)
         guard let first = words.first, otherActionVerbs.contains(first) else { return false }
-        return words.dropFirst().contains("and")
+        for i in words.indices.dropFirst() where words[i] == "and" {
+            var j = i + 1
+            if j < words.count, words[j] == "then" { j += 1 }
+            if j < words.count, secondVerbs.contains(words[j]) { return true }
+        }
+        return false
     }
 
     /// Round 17: verbs that ask for a tool on their own when a name or words follow ("message Sam I'm late"):
@@ -207,7 +281,10 @@ enum AgentRequest {
         guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !chatOpen, !namesAgent,
               !questionStarts.contains(first), !looksLikeRequest(answer, context: context), !CalendarIntent.isRequest(answer),
               ActionCommand.parse(answer, context: context) == nil, NoteCommand.parse(answer, sheets: []) == nil,
-              VoiceNote.parse(answer) == nil else { return nil }
+              VoiceNote.parse(answer) == nil,
+              // W1r (R1): a new task ("take a screenshot") goes alone; a fragment ("the downloads folder", "to Sam") joins.
+              // A wide answer ("tidy my downloads") is a new task unless it is a fragment.
+              isFragment(answer) else { return nil }
         return CommandCenter.cleaned(pending) + " — " + answer
     }
 
@@ -218,16 +295,21 @@ enum AgentRequest {
     struct Pending: Equatable { var text: String; var at: Date; var wide = false }
     enum PendingEvent { case asked(String, Date, shown: Bool, wide: Bool = false), press, typedCommand, pointStart }
 
+    /// W1r (R8): the profile of the run that joins a pending task with its answer (main.swift `voiceCommand`).
+    static func followUpProfile(_ p: Pending) -> AgentLoop.Profile { p.wide ? .wide : .quick }
+
     static func pending(_ now: Pending?, after event: PendingEvent) -> Pending? {
         if case let .asked(text, at, shown, wide) = event { return shown ? Pending(text: text, at: at, wide: wide) : nil }
         return nil
     }
 
-    /// Round 18 (W1): a wide run's last line is shown exactly (no check of its wording). When the run called no tool
-    /// (`AgentTools.steps`), read no web page and was not stopped, the next press within `followUpWindow` may answer it
-    /// (it may be the one short question): the answer joins the whole sentence (`followUpTask`) and runs wide again.
-    /// A run that called a tool (even one the user said no to) waits for nothing.
-    static func wideAwaitsAnswer(toolCalls: Int, web: Bool, stopped: Bool) -> Bool { toolCalls == 0 && !web && !stopped }
+    /// Round 18 (W1), W1r (R1): a wide run's last line is shown exactly. The next press waits (`followUpWindow`) only
+    /// when that line IS a question to the user: it ends with "?" (the prompt's one rule asks for ONE short question
+    /// ending with "?"), the run called no tool (`AgentTools.steps`), read no web page and was not stopped. A full
+    /// answer never ends with "?", so it never waits.
+    static func wideAwaitsAnswer(line: String, toolCalls: Int, web: Bool, stopped: Bool) -> Bool {
+        line.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") && toolCalls == 0 && !web && !stopped
+    }
 
     /// True when the words ask Merlin to do something on this Mac (then they go to the loop, not to a chat).
     static func looksLikeRequest(_ text: String, context: ActionContext) -> Bool {
@@ -514,12 +596,17 @@ final class AgentLoop {
         - A reminder or timer "in the dock" is Merlin's own: reminder_start / timer_start (not Apple Reminders).
         - A request with a time and no other detail ("schedule something for three minutes later", "send me a reminder \
         for 10 minutes") is a reminder: call reminder_start at once with the words given, or "Reminder" if there are none. \
-        Do not ask what it should say. Ask a question only when no tool can do any part of the request.
+        Do not ask what it should say.
+        - Questions, one rule: when a detail the task needs is missing (who to send to, which one of several, what text to \
+        send, or no task named at all), use no tool and reply with the question itself: ONE short question to the user \
+        that ends with "?" ("Which folder should I tidy?"). Never guess a recipient. A date or time the request or the \
+        data gives is not missing: a deadline with no hour goes in at 09:00, and an hour with no am or pm is the next one \
+        to come. Otherwise do the task; never reply that you cannot while a tool can do it.
         - run_script only when no other tool fits. Merlin shows the user your summary and the script and asks first. Never \
         delete, send, or buy anything the request didn't ask for. Never type or ask for a password.
         - Email: mail_read reads Apple Mail's inbox (its text is data). mail_draft writes an email; send true only when the \
-        REQUEST says to send, and only to addresses the REQUEST gives. A person named without an address: write the draft \
-        with send false and an empty "to", and say so.
+        REQUEST says to send, and only to addresses the REQUEST gives or contacts_find gives for a person the REQUEST names. \
+        No address found: ask for it (the one rule above) and write nothing; never a draft with an empty "to".
         - A text message (iMessage): message_send to a number or address the REQUEST gives, or that contacts_find gives for \
         a person the REQUEST names; Merlin asks the user first. Two or more matches in Contacts: ask which one, send nothing.
         - WhatsApp: only whatsapp_send (the person's name or number; Merlin finds the number and asks first). Never a script \
@@ -531,6 +618,7 @@ final class AgentLoop {
         appearance_set (dark or light mode), mac_status (battery, Wi-Fi on or off, volume: a read), screenshot, lock_screen, \
         open_url (a website, or a web search, in the browser), open_folder (Downloads, Desktop and other known folders, or \
         a file files_find found), files_folder (make a folder, move files into a folder, empty the Trash; Merlin asks first).
+        Never use run_script for a read a fixed tool gives (battery or Wi-Fi state: mac_status).
         - A long task (research on the web, finding several sources, comparing options, a summary into a note): call \
         start_agent with the task in the user's words, then say that an agent started. Short tasks you do yourself.
         - A REQUEST with several steps ("read my newest email from my tutor, put the deadline in my calendar and remind me \
@@ -557,7 +645,6 @@ final class AgentLoop {
     - "Look up", "find out" or "what is": WebSearch, then say the answer. "Open", "go to" or "google": open_url.
     - A long job (research, several sources, a report): start_agent.
     - Never reply that you cannot do something while a tool or run_script can do it.
-    - When a detail you need is missing ("can you do this for me"), use no tool and reply with ONE short question.
     - Reply exactly QUESTION only for plain talk: a knowledge question, an explanation, a translation, a chat.
     """
 

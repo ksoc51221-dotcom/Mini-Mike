@@ -586,6 +586,7 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16R5aChecks(check) }
         agentR18W1RouteChecks(check)
         agentR18W1WideChecks(check)
+        agentR18W1rChecks(check)
         agentR18W2SystemChecks(check)
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
@@ -9123,7 +9124,7 @@ extension FeatureTests {
               ai > 0 && a2 == b2 && a.contains("--settings") && a.contains("--strict-mcp-config") && !a.contains("--chrome"))
         check("r18w1: the wide prompt is the quick prompt plus the wide part",
               b[bi + 1].hasSuffix(AgentLoop.widePart) && !a[ai + 1].contains("WIDE REQUEST") && AgentLoop.widePart.contains("run_script")
-              && AgentLoop.widePart.contains("ONE short question") && AgentLoop.widePart.contains("QUESTION only"))
+              && AgentLoop.systemPrompt().contains("ONE short question") && AgentLoop.widePart.contains("QUESTION only"))
         let t0 = Date()
         let p = AgentRequest.pending(nil, after: .asked("can you do this for me", t0, shown: true, wide: true))
         check("r18w1: a wide question waits for the answer, marked wide", p?.wide == true && p?.text == "can you do this for me"
@@ -9137,9 +9138,10 @@ extension FeatureTests {
                                            now: t0.addingTimeInterval(95), context: ctx) == nil
               && AgentRequest.followUpTask(pending: "can you do this for me", asked: t0, answer: "open Safari",
                                            now: t0.addingTimeInterval(5), context: ctx) == nil)
+        let ask = "Which folder?"
         check("r18w1: a wide run waits for an answer only when it called no tool, read no page and wasn't stopped",
-              AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: false, stopped: false) && !AgentRequest.wideAwaitsAnswer(toolCalls: 1, web: false, stopped: false)
-              && !AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: true, stopped: false) && !AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: false, stopped: true))
+              AgentRequest.wideAwaitsAnswer(line: ask, toolCalls: 0, web: false, stopped: false) && !AgentRequest.wideAwaitsAnswer(line: ask, toolCalls: 1, web: false, stopped: false)
+              && !AgentRequest.wideAwaitsAnswer(line: ask, toolCalls: 0, web: true, stopped: false) && !AgentRequest.wideAwaitsAnswer(line: ask, toolCalls: 0, web: false, stopped: true))
         let declined = AgentTools(runner: ActionRunner(dock: DockAppStore(defaults: UserDefaults(suiteName: "merlin.r18w1")!, workspace: FakeAgentWorkspace()),
                                                        installed: { [] }, openApp: { _ in false }, quitApp: { _ in false }, confirm: { _ in false },
                                                        music: { _ in false }, currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
@@ -9149,7 +9151,7 @@ extension FeatureTests {
         let no = declined.call("run_script", ["language": "shell", "script": "echo hi", "summary": "Says hi"])
         check("r18w1: a script the user said no to counts as a call (the run then waits for no answer) and never runs",
               no.isError && declined.okCalls == 0 && declined.steps == 1
-              && !AgentRequest.wideAwaitsAnswer(toolCalls: declined.steps, web: declined.marks.web, stopped: false))
+              && !AgentRequest.wideAwaitsAnswer(line: ask, toolCalls: declined.steps, web: declined.marks.web, stopped: false))
         UserDefaults().removePersistentDomain(forName: "merlin.r18w1")
         let followUps = ["continue", "go on", "start over", "next question", "make a table of terms", "open the cheat sheet",
                          "make it shorter", "turn it into a quiz", "another example"]
@@ -9406,3 +9408,83 @@ extension FeatureTests {
               && !AgentRules.askDetail("volume_set", ["action": "set", "level": 30]).isEmpty)
     }
 }
+
+// MARK: - Round 18, W1r: repairs from the independent review (R1 to R5, R7, R8). Red on 6ce23ae with the compile stub
+// `R18W1rStub.swift` (only `wideAwaitsAnswer(line:…)` and `followUpProfile`, each with the old behaviour).
+extension FeatureTests {
+    static func agentR18W1rChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        func path(_ t: String, chat: Bool = false) -> String { AgentRequest.path(t, context: ctx, chatOpen: chat).rawValue }
+        let t0 = Date()
+        func join(_ pending: String, _ a: String) -> String? {
+            AgentRequest.followUpTask(pending: pending, asked: t0, answer: a, now: t0.addingTimeInterval(10), context: ctx)
+        }
+        // R1: a full answer never starts the wait; a new command never joins an old task; a fragment still joins.
+        check("r18w1r R1: a full answer with no tool call does not wait for the next press",
+              !AgentRequest.wideAwaitsAnswer(line: "Your Downloads folder is already tidy.", toolCalls: 0, web: false, stopped: false)
+              && !AgentRequest.wideAwaitsAnswer(line: "I can tidy it by type or by date.", toolCalls: 0, web: false, stopped: false)
+              && AgentRequest.wideAwaitsAnswer(line: "Which folder should I tidy? ", toolCalls: 0, web: false, stopped: false))
+        let newTasks = ["take a screenshot", "hide all my windows", "lock my screen", "tidy my desktop", "Merlin, wake me up at 8 tomorrow"]
+        let joinedNew = newTasks.filter { join("tidy my downloads", $0) != nil }
+        check("r18w1r R1: a new command after a wide question goes alone: \(joinedNew)", joinedNew.isEmpty)
+        check("r18w1r R1: a fragment still joins",
+              join("tidy my downloads", "the downloads folder") == "tidy my downloads — the downloads folder"
+              && join("send a message", "to Sam") == "send a message — to Sam" && join("can you do this for me", "Sam") != nil)
+        // R2: plain talk stays out of wide; want-forms still go wide.
+        let talk = ["I think supply curves are confusing", "I'm tired", "solve 2x plus 3 equals 7", "my brother says the test is easy",
+                    "the graph shows a surplus", "work out 15 percent of 80", "name three causes of the First World War",
+                    "list the stages of mitosis", "well that makes sense"]
+        let talkWide = talk.filter { path($0) == "wide" }
+        check("r18w1r R2: statements and maths stay out of the wide loop: \(talkWide)", talkWide.isEmpty)
+        let orders = ["I need you to tidy my downloads", "I want you to hide all my windows", "I'd like you to take a screenshot",
+                      "you should lock my screen", "I would like you to mute my Mac"]
+        let ordersNot = orders.filter { !["wide", "agent", "rule"].contains(path($0)) }
+        check("r18w1r R2: want-forms still act: \(ordersNot)", ordersNot.isEmpty)
+        check("r18w1r R2: Mac-state questions and 'my …' orders still act",
+              path("what's my battery level") == "wide" && path("is my wifi on") == "wide" && path("open my downloads folder") != "chat")
+        // R3: with a chat open, an order form AND a Mac thing are needed.
+        let stay = ["can you continue", "can you make it shorter", "I don't get the part about memory", "could you give another example",
+                    "please go on"]
+        let left = stay.filter { path($0, chat: true) != "chat" }
+        check("r18w1r R3: with a chat open, follow-ups stay in the chat: \(left)", left.isEmpty)
+        check("r18w1r R3: with a chat open, an order to the Mac still acts",
+              !["chat", "quick"].contains(path("can you open Safari", chat: true)) && path("take a screenshot", chat: true) == "wide"
+              && path("can you lock my screen", chat: true) == "wide")
+        // R4: "can you name …" is a quick answer again.
+        check("r18w1r R4: 'can you <knowledge question>' is a quick answer",
+              path("can you name the capital of Peru") == "quick" && AgentRequest.looksLikeQuickQuestion("could you calculate 15 times 23")
+              && !AgentRequest.looksLikeQuickQuestion("can you turn on do not disturb") && !AgentRequest.looksLikeQuickQuestion("can you name my files"))
+        // R5: a one-thing calendar or note sentence is still taken (the rule is the same as on 39fed87 apart from the decline);
+        // a sentence that does another task first is still declined.
+        let oneThing = ["go to the dentist and the bank tomorrow at 5, add it to my calendar",
+                        "call with Sam and Tom on Friday at 3, add it to my calendar",
+                        "get coffee with Mia and Leo tomorrow at 10, put it in my calendar",
+                        "play rehearsal and dinner on Saturday at 7, add it to my calendar",
+                        "ask Mr Lee about the essay and the mock on Monday at 2, add it to my calendar"]
+        let dropped = oneThing.filter { !CalendarIntent.looksLikeRequest($0) || AgentRequest.opensWithOtherAction($0) }
+        check("r18w1r R5: one-thing calendar sentences keep their card: \(dropped)", dropped.isEmpty)
+        check("r18w1r R5: a one-thing note keeps the note rule",
+              VoiceNote.parse("make a note of the shopping list and the bills") != nil)
+        check("r18w1r R5: a sentence that does another task first still goes to the loop",
+              !CalendarIntent.looksLikeRequest("read my newest email and put the deadline in my calendar")
+              && !CalendarIntent.looksLikeRequest("check my email and then add the meeting to my calendar")
+              && VoiceNote.parse("read my newest email and make a note of the deadline") == nil)
+        // R7: one rule for questions; no empty "to"; no script for a read a fixed tool gives.
+        let sp = AgentLoop.systemPrompt()
+        check("r18w1r R7: the prompt has one question rule, no empty-'to' draft and no script for mac_status reads",
+              sp.contains("ONE short question to the user") && sp.contains("that ends with \"?\"") && !sp.contains("Ask a question only when no tool can do any part")
+              && sp.contains("never a draft with an empty \"to\"") && !sp.contains("with send false and an empty")
+              && sp.contains("Never use run_script for a read a fixed tool gives") && !AgentLoop.widePart.contains("ONE short question"))
+        // R8: the join runs wide again, and main.swift really uses these steps.
+        check("r18w1r R8: a wide pending task joins with the wide profile",
+              AgentRequest.followUpProfile(AgentRequest.Pending(text: "x", at: t0, wide: true)) == .wide
+              && AgentRequest.followUpProfile(AgentRequest.Pending(text: "x", at: t0)) == .quick)
+        let mainSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("main.swift"), encoding: .utf8)) ?? ""
+        let wideCase = mainSrc.components(separatedBy: "AgentRequest.goesWide(text, chatOpen: dock.hasOpenChat, context: commands.actionContext)").dropFirst().first ?? ""
+        check("r18w1r R8: main.swift runs the wide case with .wide, joins with followUpProfile and waits only on a question line",
+              wideCase.prefix(400).contains("runAgent(text, profile: .wide)")
+              && mainSrc.contains("profile: AgentRequest.followUpProfile(pending)")
+              && mainSrc.contains("AgentRequest.wideAwaitsAnswer(line: line,"))
+    }
+}
+
