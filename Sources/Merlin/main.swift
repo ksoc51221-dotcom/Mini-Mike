@@ -33,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let agent = AgentLoop()
     /// Quick answers (a spoken fact question): their own loop, so a running command never blocks one.
     private let answerer = AgentLoop()
+    /// Round 18, W3: the spoken loops' own day meter (never the agents' `AgentSpend`).
+    private let spokenSpend = SpokenSpend()
     /// Merlin agents: up to 3 at once, a queue of 5, $1.00 a task and $3.00 a day. Each dialog names its agent.
     private(set) lazy var agents = AgentPool(
         makeTools: { [weak self] name in
@@ -300,6 +302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let mouse = NSEvent.mouseLocation, app = NSWorkspace.shared.frontmostApplication
         guard let runner = commands.actions else { return askSpoken(text, mouse: mouse, app: app) }
+        // Round 18, W3: today's spoken money. A wide task needs a full run's cap left; a short command a little. A refused
+        // run says so in one line and never moves to the agents' meter.
+        if case .refuse(let line) = SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today) { return report(line) }
         let tools = AgentTools(runner: runner, confirmScript: AgentTools.liveConfirmScript)
         tools.onStep = { line in report(line + "…") }
         tools.saveNote = AgentPool.liveSaveNote
@@ -319,6 +324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         report("Merlin is on it…") // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
+            if let self, !self.agent.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
+                self.spokenSpend.add(SpokenLimits.charge(cost: self.agent.lastCostUSD, stopped: self.agent.lastStopped, cap: profile.budgetUSD,
+                                                         estimate: self.agent.liveCostUSD, review: tools.reviewSpentUSD))
+            }
             switch outcome {
             case .done(let line):
                 // Repair A1 (C): only a bare request's line becomes the one question; every other line is shown exactly.
@@ -355,6 +364,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func quickAnswer(_ text: String) {
         let mouse = NSEvent.mouseLocation, app = NSWorkspace.shared.frontmostApplication
         guard let app, !answerer.isRunning, let runner = commands.actions else { return askSpoken(text, mouse: mouse, app: app) }
+        // Round 18, W3: with today's spoken money used, the question goes to a chat instead (not a spoken run).
+        guard SpokenLimits.gate(wide: false, spentToday: spokenSpend.today) == .run else { return askSpoken(text, mouse: mouse, app: app) }
         SelectionReader.read(app: app, mouse: mouse, allowCopy: false) { [weak self] found in
             guard let self else { return }
             if let found, !found.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -364,6 +375,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let tools = AgentTools(runner: runner, confirmScript: { _, _ in false })
             self.answerer.run(text, tools: tools, profile: .answer) { [weak self] outcome in
                 guard let self else { return }
+                self.spokenSpend.add(SpokenLimits.charge(cost: self.answerer.lastCostUSD, stopped: self.answerer.lastStopped, cap: nil,
+                                                         estimate: self.answerer.liveCostUSD, review: 0))
                 if case .done(let line) = outcome, !line.hasPrefix("Stopped:") {
                     let words = Double(line.split(separator: " ").count)
                     Toast.show(line, near: NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1), seconds: min(20, 3 + words / 3))

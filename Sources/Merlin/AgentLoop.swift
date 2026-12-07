@@ -99,7 +99,41 @@ enum AgentRequest {
     static let orderVerbs: Set<String> = actVerbs.union(targetVerbs).union(["tidy", "sort", "clean", "hide", "mute", "go",
         "wake", "google", "get", "do", "bring", "save", "copy", "download", "install", "print", "share", "zip", "organize",
         "organise", "clear", "restart", "shut", "connect", "disconnect", "enable", "disable", "unmute", "raise", "lower",
-        "increase", "decrease", "dim", "brighten", "minimize", "minimise", "maximize", "maximise", "quit", "launch"])
+        "increase", "decrease", "dim", "brighten", "minimize", "minimise", "maximize", "maximise", "quit", "launch",
+        "hear", "see", "listen", "watch", "view"])
+
+    /// Round 18, W1r2: the want-forms of an order ("I need a timer for ten minutes", "I want to hear some jazz").
+    static let wantLeads: [[String]] = [["i", "need"], ["i", "want"], ["i'd", "like"], ["id", "like"], ["i", "would", "like"],
+                                        ["i", "wanna"], ["i", "gotta"], ["i", "have", "to"], ["i've", "got", "to"],
+                                        ["ive", "got", "to"], ["i", "got", "to"]]
+    /// After "I want to …": a mind or talk verb, or a rest, keeps the words talk ("I'd like to know why …").
+    static let mindVerbs: Set<String> = ["know", "understand", "learn", "ask", "talk", "tell", "say", "think", "sleep", "rest",
+                                         "relax", "cry", "feel", "be", "study", "revise", "practise", "practice", "chat"]
+    /// After "I need a …": a feeling or study help keeps the words talk ("I need a break", "I need some help").
+    static let feelingWords: Set<String> = ["break", "rest", "nap", "hug", "holiday", "vacation", "sleep", "help", "advice",
+                                            "hint", "explanation", "friend", "minute", "moment"]
+
+    /// True: a want-form that gives an order (a Mac thing, a tool's noun or an order verb follows); false: a want-form
+    /// that is talk (a mind verb, a feeling, study help); nil: not a want-form.
+    static func wantOrder(_ words: [String]) -> Bool? {
+        for lead in wantLeads where words.starts(with: lead) {
+            var rest = Array(words.dropFirst(lead.count))
+            guard let next = rest.first else { return false }
+            func thing(_ w: [String]) -> Bool { w.contains { macThings.contains($0) || toolNouns.contains($0) } }
+            if lead.last == "to" || next == "to" {
+                if lead.last != "to" { rest.removeFirst() }
+                guard let verb = rest.first, !mindVerbs.contains(verb) else { return false }
+                return orderVerbs.contains(verb) || thing(rest)
+            }
+            if ["a", "an", "some", "my", "the"].contains(next) || next.contains(where: \.isNumber) {
+                if thing(rest) { return true }
+                if rest.contains(where: feelingWords.contains) { return false }
+                return false
+            }
+            return false // "I need help with question 4"
+        }
+        return nil
+    }
     /// W1r (R3): nouns a Mac tool works on (with a chat open, an order needs one of these, an app or a routine to go wide).
     static let toolNouns: Set<String> = ["screenshot", "screen", "window", "windows", "app", "apps", "website", "site", "url",
                                          "link", "file", "youtube", "google", "browser", "safari", "chrome", "finder", "volume"]
@@ -144,6 +178,8 @@ enum AgentRequest {
         // to open Safari"; "I need you to …" is cut by `core` already).
         if first == "you", words.count > 2, ["should", "could", "can", "must"].contains(words[1]), orderVerbs.contains(words[2]) { return false }
         if all.starts(with: ["i", "would", "like", "you", "to"]) { return false }
+        // Round 18, W1r2: "I need a timer for ten minutes" is an order; "I need a break" is talk.
+        if let order = wantOrder(words) { return !order }
         if statementStarts.contains(first) { return true }
         if mathVerbs.contains(first) { return true }
         if first == "work", words.count > 1, words[1] == "out" { return true }
@@ -163,6 +199,7 @@ enum AgentRequest {
         let words = core(text).split(separator: " ").map(String.init)
         guard let first = words.first, words.count <= maxWords, !isTalk(text, chatOpen: chatOpen) else { return false }
         guard chatOpen else { return true }
+        if wantOrder(words) == true { return true } // W1r2: a want-form order acts with a chat open too
         let lead = ActionCommand.normalize(text).split(separator: " ").first.map(String.init) ?? ""
         let opener = lead != first
         // An order form, or a question about this Mac's state ("is my wifi on": `isTalk` let only those through).
@@ -525,6 +562,11 @@ final class AgentLoop {
             p.model = ModelChoice.sonnet.rawValue
             p.steps = AgentTools.wideStepCap
             p.wide = true
+            // Round 18, W3: money is the wide run's limit ($0.25, `SpokenLimits`); the token and time stops sit above
+            // what 15 steps need (the token count holds the cache reads of every turn).
+            p.budgetUSD = SpokenLimits.wideRunUSD
+            p.tokenCap = SpokenLimits.wideTokenCap
+            p.timeLimit = SpokenLimits.wideTimeLimit
             return p
         }()
         static var worker: Profile {
@@ -828,6 +870,9 @@ final class AgentLoop {
         tools.chromeActs = profile.chrome && profile.worker && profile.merlinTools && chromeOn && actsOn
         guard !isRunning else { return finish(.failed("Merlin is still working on the last request.")) }
         stopReason = nil // Repair C2-3: after the guard, so a second request can't erase a running run's Stop
+        // Round 18, W3: a run that ends before it starts (no CLI, no tools) reports no money of an older run.
+        lastCostUSD = nil; lastStopped = false
+        liveLock.lock(); liveEstimate = 0; liveLock.unlock()
         guard let cli = ClaudeSession.claudePath else { return finish(.failed("Merlin needs Claude Code for this, and it isn't installed. Install it from claude.com/code, then try again.")) }
         isRunning = true
         self.tools = tools
@@ -867,8 +912,9 @@ final class AgentLoop {
                 let extra = (self?.extraSpent ?? 0) + tools.reviewSpentUSD
                 self?.liveLock.unlock()
                 // The agents this run asked spent part of its cap: their spend and its own together stop at the cap.
-                if extra > 0, let b = profile.budgetUSD, reader.estimateUSD + extra >= b, stoppedFor == nil {
-                    stoppedFor = "it reached the $\(String(format: "%.2f", b)) limit (with the agents it asked and its rule checks)"
+                // Round 18, W3: a wide run stops at its own $0.25 by the rates-table estimate.
+                if stoppedFor == nil, let why = Self.moneyStop(profile, estimate: reader.estimateUSD, extra: extra) {
+                    stoppedFor = why
                     tools.cancelled = true
                     Self.hardStop(p)
                 }
@@ -890,7 +936,7 @@ final class AgentLoop {
             func tick() {
                 guard ticking, p.isRunning else { return }
                 // A dialog of this run, or a held step of the agent it asked, stops the clock.
-                if !tools.inDialog && !tools.heldElsewhere { elapsed += 1 }
+                elapsed = Self.clockTick(elapsed, paused: tools.inDialog || tools.heldElsewhere)
                 self.elapsed = elapsed
                 if elapsed > profile.timeLimit {
                     lock.lock(); stoppedFor = stoppedFor ?? "it took over \(Int(profile.timeLimit)) s"; lock.unlock()
@@ -916,7 +962,7 @@ final class AgentLoop {
                     self.lastCostUSD = cost
                     var stop = self.stopReason ?? stopped
                     if stop == nil, subtype?.contains("budget") == true, let b = profile.budgetUSD {
-                        stop = "it reached the $\(String(format: "%.2f", b)) limit"
+                        stop = profile.wide ? SpokenLimits.runStopReason : "it reached the $\(String(format: "%.2f", b)) limit"
                     }
                     self.lastStopped = stop != nil
                     if let stop { return self.end(.done("Stopped: \(stop).\(result.map { " " + $0 } ?? "")"), finish) }
@@ -932,6 +978,18 @@ final class AgentLoop {
             } catch { self.end(.failed("Claude Code didn't start. Open Terminal, type claude once to sign in, then try again."), finish) }
         }
     }
+
+    /// Round 18, W3: why a run stops for money now, or nil. A wide run: at its cap by the estimate. Any run with a cap:
+    /// at the cap when agents it asked or its rule checks spent part of it (as before).
+    static func moneyStop(_ profile: Profile, estimate: Double, extra: Double) -> String? {
+        guard let b = profile.budgetUSD, estimate + extra >= b else { return nil }
+        if profile.wide { return SpokenLimits.runStopReason }
+        return extra > 0 ? "it reached the $\(String(format: "%.2f", b)) limit (with the agents it asked and its rule checks)" : nil
+    }
+
+    /// Round 18, W3 (R6): one tick of a run's clock. It does not move while a yes dialog of the run is open (or a step
+    /// held in an asked agent's chat): the user's time to decide never counts.
+    static func clockTick(_ elapsed: TimeInterval, paused: Bool) -> TimeInterval { paused ? elapsed : elapsed + 1 }
 
     /// Stops the run now (the Stop button). The run ends with "Stopped: you stopped it."; a dialog's late yes runs nothing.
     func stop(force: Bool = false) { stop(force: force, reason: "you stopped it") }

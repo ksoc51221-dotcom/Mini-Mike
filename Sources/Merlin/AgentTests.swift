@@ -587,6 +587,7 @@ extension FeatureTests {
         agentR18W1RouteChecks(check)
         agentR18W1WideChecks(check)
         agentR18W1rChecks(check)
+        agentR18W3Checks(check)
         agentR18W2SystemChecks(check)
         agentR18W2RepairChecks(check)
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
@@ -2211,6 +2212,21 @@ extension FeatureTests {
             row(wideName + " (no calendar card)", "read my newest email and put the deadline in my calendar",
                 multi.path == .agent && macCalls.contains("mail_read") && macCalls.contains("ask_event") && !macCalls.contains("calendar_add"),
                 "\(multi.path.rawValue) | \(macCalls) | \(line(multi.out).prefix(100))", multi.secs, multi.cost)
+            // Round 18, W1r2: a want-form order acts (the wide loop sets the timer).
+            let nw = notifications.count
+            let want = spoken("I need a timer for ten minutes")
+            row(wideName + " (want-form)", "I need a timer for ten minutes", want.path == .wide && want.ok > 0 && notifications.count > nw,
+                "\(want.path.rawValue) | ok calls \(want.ok) | timers \(notifications.count - nw) | \(line(want.out).prefix(100))", want.secs, want.cost)
+            // Round 18, W3: the wide run's money stop, with the cap cut to $0.01 for the test: it stops with the plain line.
+            var tiny = AgentLoop.Profile.wide
+            tiny.budgetUSD = 0.01
+            let tl = AgentLoop(), tt0 = Date()
+            var tout: AgentLoop.Outcome?
+            tl.run("look up today's weather in Hanoi, Paris and Lima and compare them", tools: tools(), profile: tiny) { tout = $0 }
+            wait({ tout != nil }, 200)
+            row(wideName + " (money stop, cap $0.01 for the test)", "look up today's weather in Hanoi, Paris and Lima and compare them",
+                line(tout).hasPrefix("Stopped: " + SpokenLimits.runStopReason) && tl.lastStopped,
+                line(tout).prefix(140).description, Date().timeIntervalSince(tt0), tl.lastCostUSD)
             // CHAT rows: local route only (no model): talk stays a chat.
             for words in ["explain Newton's second law", "teach me how supply and demand work", "please translate good morning into Russian"] {
                 let p = AgentRequest.path(words, context: wctx)
@@ -9105,8 +9121,10 @@ extension FeatureTests {
         let q = AgentLoop.Profile.quick, w = AgentLoop.Profile.wide
         var same = w
         same.model = q.model; same.steps = q.steps; same.wide = q.wide
+        // Round 18, W3: the wide run's money, token and time stops differ too (its tools and gates do not).
+        same.budgetUSD = q.budgetUSD; same.tokenCap = q.tokenCap; same.timeLimit = q.timeLimit
         check("r18w1: .wide differs from .quick only in model, steps and prompt", same == q && w.model == ModelChoice.sonnet.rawValue
-              && w.steps == AgentTools.wideStepCap && w.steps > q.steps && w.budgetUSD == q.budgetUSD && !w.worker && w.merlinTools && !w.chrome)
+              && w.steps == AgentTools.wideStepCap && w.steps > q.steps && w.budgetUSD == SpokenLimits.wideRunUSD && !w.worker && w.merlinTools && !w.chrome)
         func args(_ p: AgentLoop.Profile) -> [String] {
             AgentLoop.arguments(request: "x", port: 1, token: "t", model: "m", profile: p, roster: nil, chromeSwitch: true, chromeActs: true)
         }
@@ -9120,6 +9138,7 @@ extension FeatureTests {
         }
         var a2 = a.map(canon), b2 = b.map(canon)
         if ai > 0, bi > 0 { a2.remove(at: ai + 1); b2.remove(at: bi + 1) }
+        if let m = b2.firstIndex(of: "--max-budget-usd"), b2.indices.contains(m + 1), b2[m + 1] == "0.25" { b2.removeSubrange(m...(m + 1)) }
         let diff = zip(a2, b2).filter { $0 != $1 }.map { "\($0.0.prefix(50)) ≠ \($0.1.prefix(50))" }
         check("r18w1: .quick and .wide get the same tools, MCP server, gate hook and flags (only the prompt differs) \(a2.count)/\(b2.count) \(diff.prefix(2))",
               ai > 0 && a2 == b2 && a.contains("--settings") && a.contains("--strict-mcp-config") && !a.contains("--chrome"))
@@ -9668,3 +9687,97 @@ extension FeatureTests {
         check("r18w2r: volume_set with level 1e300 is refused, no trap", big.isError)
     }
 }
+
+// MARK: - Round 18, W3 + W1r2: the spoken loops' own day meter, the wide run's stops, the clock, and want-form orders.
+// Red on 48139eb with the compile stub `R18W3Stub.swift` (the new names with the old behaviour: no meter, no wide cap).
+extension FeatureTests {
+    static func agentR18W3Checks(_ check: (String, Bool) -> Void) {
+        // W3-1: one wide run stops at $0.25 with a plain line.
+        let w = AgentLoop.Profile.wide, q = AgentLoop.Profile.quick
+        check("r18w3: a wide run over $0.25 stops, with a line that says why",
+              AgentLoop.moneyStop(w, estimate: 0.26, extra: 0) == SpokenLimits.runStopReason
+              && AgentLoop.moneyStop(w, estimate: 0.10, extra: 0) == nil && SpokenLimits.runStopReason.contains("$0.25")
+              && SpokenLimits.runStopReason.contains("spoken task") && w.budgetUSD == 0.25 && q.budgetUSD == nil
+              && AgentLoop.moneyStop(q, estimate: 5, extra: 0) == nil)
+        check("r18w3: the agents' own cap rule is unchanged (a worker stops early only with asked agents' spend)",
+              AgentLoop.moneyStop(.worker, estimate: 1.2, extra: 0) == nil
+              && AgentLoop.moneyStop(.worker, estimate: 0.8, extra: 0.3)?.contains("agents it asked") == true)
+        check("r18w3 R6: the wide token and time stops leave room for 15 steps; money is the limit",
+              w.tokenCap >= 1_000_000 && w.timeLimit >= 300 && w.steps == 15 && q.tokenCap == AgentLoop.tokenCap && q.timeLimit == AgentLoop.timeLimit)
+        // W3-2: the day limit.
+        let suite = "merlin.r18w3"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        var clock = Date()
+        let spoken = SpokenSpend(defaults: d, now: { clock })
+        spoken.add(1.80)
+        check("r18w3: under $0.25 left, a wide task is refused with one plain line; a short command still runs",
+              SpokenLimits.gate(wide: true, spentToday: spoken.today) == .refuse(SpokenLimits.dayLine)
+              && SpokenLimits.gate(wide: false, spentToday: spoken.today) == .run
+              && SpokenLimits.dayLine.hasPrefix("Today's limit for spoken tasks is used."))
+        spoken.add(0.21)
+        check("r18w3: over the $2.00 day limit a short command is refused too, with the same line",
+              spoken.today > 2.0 && SpokenLimits.gate(wide: false, spentToday: spoken.today) == .refuse(SpokenLimits.dayLine)
+              && SpokenLimits.gate(wide: true, spentToday: spoken.today) == .refuse(SpokenLimits.dayLine))
+        // W3: the two meters never mix.
+        let agents = AgentSpend(defaults: d)
+        let before = agents.today
+        spoken.add(0.10)
+        let agentsAfterSpoken = agents.today
+        let spokenBefore = spoken.today
+        agents.add(0.70)
+        check("r18w3: a spoken run doesn't move the agents' $3.00 meter, and an agent job doesn't move the spoken meter",
+              before == 0 && agentsAfterSpoken == 0 && abs(spoken.today - spokenBefore) < 0.0001 && abs(agents.today - 0.70) < 0.0001)
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        func source(_ f: String) -> String { (try? String(contentsOf: srcDir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
+        let mainSrc = source("main.swift"), poolSrc = source("AgentPool.swift")
+        check("r18w3: main.swift charges spoken runs to the spoken meter only; the pool never touches it",
+              mainSrc.components(separatedBy: "self.spokenSpend.add(SpokenLimits.charge(").count == 3
+              && mainSrc.contains("SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today)")
+              && !poolSrc.contains("SpokenSpend") && !mainSrc.contains("AgentSpend("))
+        // W3: a new day resets the spoken meter.
+        clock = clock.addingTimeInterval(86_400)
+        check("r18w3: a new day resets the spoken meter", spoken.today == 0 && SpokenLimits.gate(wide: true, spentToday: spoken.today) == .run)
+        d.removePersistentDomain(forName: suite)
+        // W3: what a finished run costs the meter.
+        check("r18w3: a stopped run with no cost counts its whole cap; a run with a cost counts it, plus rule checks",
+              SpokenLimits.charge(cost: nil, stopped: true, cap: 0.25, estimate: 0.1, review: 0) == 0.25
+              && abs(SpokenLimits.charge(cost: 0.03, stopped: false, cap: 0.25, estimate: 0.5, review: 0.01) - 0.04) < 0.0001
+              && SpokenLimits.charge(cost: nil, stopped: false, cap: nil, estimate: 0.002, review: 0) == 0.002)
+        // R6: the clock doesn't move while a yes dialog of the run waits.
+        let ws = FakeAgentWorkspace(), dd = UserDefaults(suiteName: suite)!
+        let runner = ActionRunner(dock: DockAppStore(defaults: dd, workspace: ws), installed: { ws.apps }, openApp: { _ in false },
+                                  quitApp: { _ in false }, confirm: { _ in false }, music: { _ in false }, currentTrack: { nil },
+                                  isStarred: { _ in false }, star: { _ in }, timers: TimerStore(defaults: dd, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        var seen: [Bool] = []
+        var t: AgentTools!
+        t = AgentTools(runner: runner, confirmScript: { _, _ in seen.append(t.inDialog); return false },
+                       runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) })
+        var sys = FeatureTests.w2Backend(W2Log())
+        sys.confirm = { _ in seen.append(t.inDialog); return false }
+        t.system = sys
+        _ = t.call("run_script", ["language": "shell", "script": "echo hi", "summary": "Says hi"])
+        _ = t.call("files_folder", ["op": "empty_trash"])
+        check("r18w3 R6: the run's clock is paused while a yes dialog waits (\(seen))",
+              seen.count == 2 && seen.allSatisfy { $0 } && !t.inDialog
+              && AgentLoop.clockTick(5, paused: true) == 5 && AgentLoop.clockTick(5, paused: false) == 6)
+        dd.removePersistentDomain(forName: suite)
+
+        // W1r2: want-forms.
+        let ctx = ActionContext(apps: ws.apps, songs: [], routines: [])
+        func path(_ s: String, chat: Bool = false) -> String { AgentRequest.path(s, context: ctx, chatOpen: chat).rawValue }
+        let acts = ["I need a timer for ten minutes", "I want to hear some jazz", "I'd like a reminder at five to call mum",
+                    "I need my downloads folder", "I want to see my calendar for tomorrow", "I have to email my tutor about the deadline"]
+        let notActing = acts.filter { ["chat", "quick"].contains(path($0)) }
+        check("r18w1r2: want-form orders act: \(notActing.map { "\($0) → \(path($0))" })", notActing.isEmpty)
+        let talk = ["I need a break", "I want to understand supply curves", "I need help with question 4",
+                    "I'd like to know why the sky is blue", "I'm tired", "I think supply curves are confusing"]
+        let acting = talk.filter { !["chat", "quick"].contains(path($0)) }
+        check("r18w1r2: want-form talk stays talk: \(acting.map { "\($0) → \(path($0))" })", acting.isEmpty)
+        check("r18w1r2: with a chat open a want-form order still acts, and talk stays in the chat",
+              path("I want to see my calendar for tomorrow", chat: true) != "chat" && path("I need a timer for ten minutes", chat: true) != "chat"
+              && path("I need a break", chat: true) == "chat")
+    }
+}
+
