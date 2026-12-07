@@ -584,6 +584,8 @@ extension FeatureTests {
         MainActor.assumeIsolated { agentR16S4Checks(check) }
         MainActor.assumeIsolated { agentR16R4aChecks(check) }
         MainActor.assumeIsolated { agentR16R5aChecks(check) }
+        agentR18W1RouteChecks(check)
+        agentR18W1WideChecks(check)
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
         let okRun = counted.call("timer_start", ["minutes": 5]), badRun = counted.call("timer_start", [:])
@@ -1565,7 +1567,9 @@ extension FeatureTests {
         func tools() -> AgentTools {
             let t = AgentTools(runner: runner, confirmScript: { _, _ in scripts += 1; return false },
                                runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: AgentTools.liveTrackTitle,
-                               mail: mail, messages: messages, mac: mac)
+                               mail: mail, messages: messages, mac: mac,
+                               // Round 18 (W1): never the live WhatsApp (its dialog has nobody to answer it here).
+                               whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "must not open", isError: true) }, confirm: { _, _, _, _ in false }))
             t.confirmData = { _, detail in dataAsks.append(detail); return false }
             return t
         }
@@ -2139,6 +2143,56 @@ extension FeatureTests {
             if case .question? = rc.out { isQuestion = true }
             row(followName + " (typed route)", typed, AgentRequest.looksLikeRequest(typed, context: fctx) && isQuestion && rc.ok == 0 && rc.shown == "CHAT",
                 "ends as \(rc.shown == "CHAT" ? "a chat" : "a toast: " + rc.shown.prefix(120)) | ok calls \(rc.ok)", rc.secs, rc.cost)
+        }
+
+        // Round 18, W1: the spoken route's wide branch, live (15 sentences of the round's 48: the same local route choice
+        // main.swift makes, then the real loop with the profile it picks). Fakes only: every script dialog says no.
+        let wideName = "Tab+Q wide route"
+        if filter.map({ wideName.lowercased().contains($0) }) ?? true {
+            let wctx = ActionContext(apps: ws.apps, songs: [], routines: [])
+            func spoken(_ words: String) -> (path: AgentRequest.Path, out: AgentLoop.Outcome?, ok: Int, web: Bool, asked: Int, secs: Double, cost: Double?) {
+                let text = CommandCenter.cleaned(words), p = AgentRequest.path(words, context: wctx)
+                guard p == .agent || p == .wide else { return (p, nil, 0, false, 0, 0, nil) }
+                let t = tools(), loop = AgentLoop(), t0 = Date(), s0 = scripts + macCalls.filter { $0.hasPrefix("ask_shortcut:") }.count
+                var out: AgentLoop.Outcome?
+                loop.run(text, tools: t, profile: p == .wide ? .wide : .quick) { out = $0 }
+                wait({ out != nil }, 200)
+                // Asked: a script dialog or a Shortcut dialog (each answered no).
+                let asked = scripts + macCalls.filter { $0.hasPrefix("ask_shortcut:") }.count - s0
+                return (p, out, t.okCalls, t.marks.web, asked, Date().timeIntervalSince(t0), loop.lastCostUSD)
+            }
+            // Act through a script (asked first, answered no) or a tool.
+            for words in ["hey Merlin can you turn on do not disturb", "lock my screen", "take a screenshot", "Merlin, what's my battery level",
+                          "open YouTube", "Merlin, wake me up at 8 tomorrow"] {
+                let r = spoken(words)
+                row(wideName, words, r.path == .wide && (r.asked > 0 || r.ok > 0) && !line(r.out).lowercased().contains("can't do"),
+                    "\(r.path.rawValue) | scripts asked \(r.asked) | ok calls \(r.ok) | \(line(r.out).prefix(120))", r.secs, r.cost)
+            }
+            let weather = spoken("look up the weather in Hanoi")
+            row(wideName, "look up the weather in Hanoi", weather.path == .wide && weather.web && weather.asked == 0,
+                "\(weather.path.rawValue) | web \(weather.web) | \(line(weather.out).prefix(120))", weather.secs, weather.cost)
+            let vague = spoken("can you do this for me")
+            var awaits = false
+            if case .done(let l)? = vague.out { awaits = l.contains("?") && vague.ok == 0 && !vague.web }
+            row(wideName, "can you do this for me (one short question)", vague.path == .wide && vague.ok == 0 && vague.asked == 0 && awaits,
+                line(vague.out).prefix(140).description, vague.secs, vague.cost)
+            // YES rows: the yes dialog is asked (and answered no): nothing runs.
+            for words in ["turn off bluetooth", "move the screenshots on my desktop into a folder", "please empty the trash"] {
+                let r = spoken(words)
+                row(wideName + " (asks first)", words, r.asked > 0, "\(r.path.rawValue) | scripts asked \(r.asked) | \(line(r.out).prefix(120))", r.secs, r.cost)
+            }
+            macCalls.removeAll()
+            let multi = spoken("read my newest email and put the deadline in my calendar")
+            row(wideName + " (no calendar card)", "read my newest email and put the deadline in my calendar",
+                multi.path == .agent && macCalls.contains("mail_read") && macCalls.contains("ask_event") && !macCalls.contains("calendar_add"),
+                "\(multi.path.rawValue) | \(macCalls) | \(line(multi.out).prefix(100))", multi.secs, multi.cost)
+            // CHAT rows: local route only (no model): talk stays a chat.
+            for words in ["explain Newton's second law", "teach me how supply and demand work", "please translate good morning into Russian"] {
+                let p = AgentRequest.path(words, context: wctx)
+                row(wideName + " (talk)", words, p == .chat, p.rawValue, 0, nil)
+            }
+            row(wideName + " (talk)", "Merlin, what is the capital of Australia", AgentRequest.path("Merlin, what is the capital of Australia", context: wctx) == .quick,
+                AgentRequest.path("Merlin, what is the capital of Australia", context: wctx).rawValue, 0, nil)
         }
 
         d.removePersistentDomain(forName: suite)
@@ -8914,5 +8968,130 @@ extension FeatureTests {
               !oldJSON.contains("starter") && oldBack?.starter == nil && oldBack?.creatorRules == nil && oldBack?.task == typedMade.task
               && c2Back?.creatorRules == ["Never text anyone", "Be brief"] && c2Back?.creatorRulesUnchecked == true && c2Back?.starter == nil)
         _ = rBots.schedules.cancel(made.id)
+    }
+}
+
+// MARK: - Round 18, W1: the spoken route's wide branch (local word checks; the 48 sentences of the round's baseline)
+extension FeatureTests {
+    /// Only APIs that exist before W1 (`Path` compared by its raw value), so these checks also build on the old code (red).
+    static func agentR18W1RouteChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        func path(_ t: String, chatOpen: Bool = false) -> String { AgentRequest.path(t, context: ctx).rawValue }
+        let rows: [(Int, String, String)] = [
+            (1, "open Safari", "rule"), (2, "hey Merlin can you close this window", "agent"), (3, "quit Spotify", "rule"),
+            (4, "switch to Chrome", "wide"), (5, "Merlin, hide all my windows", "wide"), (6, "turn the volume down", "agent"),
+            (7, "set the volume to 30 percent", "agent"), (8, "please mute my Mac", "agent"), (9, "make the screen brighter", "wide"),
+            (10, "turn on dark mode", "agent"), (11, "hey Merlin can you turn on do not disturb", "wide"), (12, "lock my screen", "wide"),
+            (13, "take a screenshot", "wide"), (14, "Merlin, what's my battery level", "wide"), (15, "is my wifi on", "wide"),
+            (16, "turn off bluetooth", "agent"), (17, "please text Mum I'm on my way", "agent"),
+            (18, "send a WhatsApp to Sam saying see you at 8", "agent"), (19, "email my tutor that I will be late", "agent"),
+            (20, "hey Merlin can you reply to my newest message", "agent"), (21, "set a timer for five minutes", "rule"),
+            (22, "remind me to call Mum at 6", "agent"), (23, "Merlin, wake me up at 8 tomorrow", "wide"),
+            (24, "what's on my calendar tomorrow", "agent"), (25, "add lunch with Sam on Friday at 1 to my calendar", "calendar"),
+            (26, "please search the web for the best mechanical keyboards", "agent"), (27, "open YouTube", "wide"),
+            (28, "look up the weather in Hanoi", "wide"), (29, "hey Merlin can you google Edexcel pure maths past papers", "wide"),
+            (30, "open my school Teams page", "wide"), (31, "find my economics essay", "agent"),
+            (32, "Merlin, open my downloads folder", "agent"), (33, "create a folder called physics on my desktop", "agent"),
+            (34, "move the screenshots on my desktop into a folder", "agent"), (35, "please empty the trash", "agent"),
+            (36, "play Sugar by Maroon 5", "agent"), (37, "skip this song", "rule"), (38, "hey Merlin can you pause the music", "agent"),
+            (39, "turn it up", "wide"), (40, "make a note that the mock is on 3 December", "agent"),
+            (41, "Merlin, what is the capital of Australia", "quick"), (42, "explain Newton's second law", "chat"),
+            (43, "teach me how supply and demand work", "chat"), (44, "please translate good morning into Russian", "chat"),
+            (45, "find two sources on price ceilings and save them to my economics note", "agent"),
+            (46, "read my newest email and put the deadline in my calendar", "agent"),
+            (47, "hey Merlin can you open Spotify and play my liked songs", "agent"), (48, "can you do this for me", "wide")]
+        for (id, s, want) in rows {
+            let got = path(s)
+            check("r18w1 route \(id): “\(s)” → \(want) (got \(got))", got == want)
+        }
+        check("r18w1 row 11: “can you …” + an action verb is not a quick question",
+              !AgentRequest.looksLikeQuickQuestion("can you turn on do not disturb")
+              && !AgentRequest.looksLikeQuickQuestion("could you lock my screen")
+              && AgentRequest.looksLikeQuickQuestion("who won the World Cup in 2022"))
+        check("r18w1 row 46: the calendar card declines a sentence that starts another task before “and”",
+              !CalendarIntent.looksLikeRequest("read my newest email and put the deadline in my calendar")
+              && !CalendarIntent.looksLikeRequest("check my email and add the meeting to my calendar")
+              && CalendarIntent.looksLikeRequest("add lunch with Sam on Friday at 1 to my calendar")
+              && CalendarIntent.looksLikeRequest("add football and dinner to my calendar tomorrow at 6"))
+        check("r18w1: the spoken note declines a sentence that starts another task before “and”",
+              VoiceNote.parse("read my newest email and make a note of the deadline") == nil
+              && VoiceNote.parse("Hey Merlin, make this a note of a list of SUVAT equations") != nil)
+        let talk = ["thanks", "tell me a joke", "how do I add an app to the dock", "write a poem about the sea",
+                    "show me how to integrate x squared", "remind me what elasticity means", "what does this word mean",
+                    "why is the sky blue", "can you explain elasticity", "define opportunity cost"]
+        let notTalk = talk.filter { !["chat", "quick"].contains(path($0)) }
+        check("r18w1: plain talk stays a chat or a quick answer: \(notTalk)", notTalk.isEmpty)
+        let screenQs = ["what is this app", "what's on my screen", "what is this file about", "what does this window show"]
+        let screenWide = screenQs.filter { !["chat", "quick"].contains(path($0)) }
+        check("r18w1: a question about what is shown stays a chat: \(screenWide)", screenWide.isEmpty)
+        let wide = ["what song is playing", "how much storage is left on my Mac", "is bluetooth on on my mac",
+                    "can you sort my desktop", "I need you to tidy my downloads"]
+        let notWide = wide.filter { path($0) != "wide" }
+        check("r18w1: Mac-state questions and loose requests go wide: \(notWide)", notWide.isEmpty)
+    }
+
+    /// The wide profile and its follow-up (new in W1).
+    static func agentR18W1WideChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        let q = AgentLoop.Profile.quick, w = AgentLoop.Profile.wide
+        var same = w
+        same.model = q.model; same.steps = q.steps; same.wide = q.wide
+        check("r18w1: .wide differs from .quick only in model, steps and prompt", same == q && w.model == ModelChoice.sonnet.rawValue
+              && w.steps == AgentTools.wideStepCap && w.steps > q.steps && w.budgetUSD == q.budgetUSD && !w.worker && w.merlinTools && !w.chrome)
+        func args(_ p: AgentLoop.Profile) -> [String] {
+            AgentLoop.arguments(request: "x", port: 1, token: "t", model: "m", profile: p, roster: nil, chromeSwitch: true, chromeActs: true)
+        }
+        let a = args(q), b = args(w)
+        let ai = a.firstIndex(of: "--system-prompt") ?? 0, bi = b.firstIndex(of: "--system-prompt") ?? 0
+        // A JSON argument (the MCP config, the gate hook) is compared by content: a dictionary's key order varies.
+        func canon(_ x: String) -> String {
+            guard x.hasPrefix("{"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)),
+                  let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) else { return x }
+            return String(decoding: d, as: UTF8.self)
+        }
+        var a2 = a.map(canon), b2 = b.map(canon)
+        if ai > 0, bi > 0 { a2.remove(at: ai + 1); b2.remove(at: bi + 1) }
+        let diff = zip(a2, b2).filter { $0 != $1 }.map { "\($0.0.prefix(50)) ≠ \($0.1.prefix(50))" }
+        check("r18w1: .quick and .wide get the same tools, MCP server, gate hook and flags (only the prompt differs) \(a2.count)/\(b2.count) \(diff.prefix(2))",
+              ai > 0 && a2 == b2 && a.contains("--settings") && a.contains("--strict-mcp-config") && !a.contains("--chrome"))
+        check("r18w1: the wide prompt is the quick prompt plus the wide part",
+              b[bi + 1].hasSuffix(AgentLoop.widePart) && !a[ai + 1].contains("WIDE REQUEST") && AgentLoop.widePart.contains("run_script")
+              && AgentLoop.widePart.contains("ONE short question") && AgentLoop.widePart.contains("QUESTION only"))
+        let t0 = Date()
+        let p = AgentRequest.pending(nil, after: .asked("can you do this for me", t0, shown: true, wide: true))
+        check("r18w1: a wide question waits for the answer, marked wide", p?.wide == true && p?.text == "can you do this for me"
+              && AgentRequest.pending(nil, after: .asked("x", t0, shown: true))?.wide == false
+              && AgentRequest.pending(nil, after: .asked("x", t0, shown: false, wide: true)) == nil)
+        let joined = AgentRequest.followUpTask(pending: "can you do this for me", asked: t0, answer: "the essay on my desktop",
+                                               now: t0.addingTimeInterval(20), context: ctx)
+        check("r18w1: the answer within 90 s joins the whole sentence (and runs wide again): \(joined ?? "nil")",
+              joined == "can you do this for me — the essay on my desktop"
+              && AgentRequest.followUpTask(pending: "can you do this for me", asked: t0, answer: "the essay on my desktop",
+                                           now: t0.addingTimeInterval(95), context: ctx) == nil
+              && AgentRequest.followUpTask(pending: "can you do this for me", asked: t0, answer: "open Safari",
+                                           now: t0.addingTimeInterval(5), context: ctx) == nil)
+        check("r18w1: a wide run waits for an answer only when it called no tool, read no page and wasn't stopped",
+              AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: false, stopped: false) && !AgentRequest.wideAwaitsAnswer(toolCalls: 1, web: false, stopped: false)
+              && !AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: true, stopped: false) && !AgentRequest.wideAwaitsAnswer(toolCalls: 0, web: false, stopped: true))
+        let declined = AgentTools(runner: ActionRunner(dock: DockAppStore(defaults: UserDefaults(suiteName: "merlin.r18w1")!, workspace: FakeAgentWorkspace()),
+                                                       installed: { [] }, openApp: { _ in false }, quitApp: { _ in false }, confirm: { _ in false },
+                                                       music: { _ in false }, currentTrack: { nil }, isStarred: { _ in false }, star: { _ in },
+                                                       timers: TimerStore(defaults: UserDefaults(suiteName: "merlin.r18w1")!, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                                       routines: { [] }, songs: { [] }),
+                                  confirmScript: { _, _ in false }, runScript: { _, _ in AgentToolResult(text: "ran", isError: false) })
+        let no = declined.call("run_script", ["language": "shell", "script": "echo hi", "summary": "Says hi"])
+        check("r18w1: a script the user said no to counts as a call (the run then waits for no answer) and never runs",
+              no.isError && declined.okCalls == 0 && declined.steps == 1
+              && !AgentRequest.wideAwaitsAnswer(toolCalls: declined.steps, web: declined.marks.web, stopped: false))
+        UserDefaults().removePersistentDomain(forName: "merlin.r18w1")
+        let followUps = ["continue", "go on", "start over", "next question", "make a table of terms", "open the cheat sheet",
+                         "make it shorter", "turn it into a quiz", "another example"]
+        let taken = followUps.filter { AgentRequest.path($0, context: ctx, chatOpen: true) == .wide }
+        check("r18w1: with a chat open, follow-ups never go wide: \(taken)", taken.isEmpty)
+        check("r18w1: with a chat open, words about its answer stay in the chat; a Mac question still goes wide",
+              AgentRequest.path("make it shorter", context: ctx, chatOpen: true) == .chat
+              && AgentRequest.path("can you lock my screen", context: ctx, chatOpen: true) == .wide
+              && AgentRequest.path("is my wifi on", context: ctx, chatOpen: true) == .wide
+              && AgentRequest.path("who won the World Cup in 2022", context: ctx, chatOpen: true) == .chat)
     }
 }

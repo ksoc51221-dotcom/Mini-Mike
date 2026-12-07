@@ -27,6 +27,8 @@ enum VoiceNote {
     private static let leadIn = #"^(?:(?:a|an|the|some|all)\s+)?(?:(?:list|table|summary|overview|set|collection|rundown|cheat\s+sheet|sheet)\s+(?:of|on|for)\s+)?(?:(?:all\s+)?(?:the\s+)?|(?:a|an|some)\s+)"#
 
     static func parse(_ spoken: String) -> Request? {
+        // Round 18 (W1): a sentence that starts another task before "and" goes to the loop whole.
+        if AgentRequest.opensWithOtherAction(spoken) { return nil }
         var s = CommandCenter.cleaned(spoken)
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: " \t\n.!,;:"))
         s = s.replacingOccurrences(of: #"^please\s+"#, with: "", options: [.regularExpression, .caseInsensitive])

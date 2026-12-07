@@ -15,6 +15,8 @@ final class AgentTools {
     typealias Action = LibraryAssistant.Action
 
     static let stepCap = 8
+    /// Round 18 (W1): the wide route's step limit (`AgentLoop.Profile.wide`).
+    static let wideStepCap = 15
     static let scriptTimeout: TimeInterval = 30
     static let maxOutput = 1500
     /// The longest script Merlin runs: all of it fits in the yes/no dialog, so nothing hides past what the user sees.

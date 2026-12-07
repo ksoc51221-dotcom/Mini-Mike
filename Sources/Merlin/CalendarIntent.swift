@@ -33,6 +33,8 @@ enum CalendarIntent {
     static func isRequest(_ text: String) -> Bool { looksLikeRequest(text) }
 
     static func looksLikeRequest(_ text: String, now: Date = Date()) -> Bool {
+        // Round 18 (W1): "read my newest email and put the deadline in my calendar" starts another task first: not a card.
+        if AgentRequest.opensWithOtherAction(text) { return false }
         let lower = text.lowercased()
         if matches(calendarWord, lower), matches(addVerb, lower) {
             // "add … to my calendar" or a sentence that opens with the verb; never a question ("how do I make a calendar in Python").
