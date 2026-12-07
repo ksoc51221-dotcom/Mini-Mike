@@ -112,10 +112,18 @@ enum SystemTools {
     static func number(_ v: Any?) -> Int? {
         // Repair W2r, M1: a value outside ±1,000,000 is refused before any conversion (Int(1e300) traps).
         let limit = 1_000_000
-        if let i = v as? Int { return abs(i) <= limit ? i : nil }
-        if let d = v as? Double { return d.isFinite && abs(d) <= Double(limit) ? Int(d.rounded()) : nil }
-        if let s = v as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return abs(i) <= limit ? i : nil }
+        // Round 18, F1.1: a range compare, never abs() (abs(Int.min) traps).
+        let range = -limit...limit
+        if let i = v as? Int { return range.contains(i) ? i : nil }
+        if let d = v as? Double { return d.isFinite && d >= -Double(limit) && d <= Double(limit) ? Int(d.rounded()) : nil }
+        if let s = v as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return range.contains(i) ? i : nil }
         return nil
+    }
+
+    /// Round 18, F1.1: a model-given Double as a whole number inside ±`limit`, or nil (NaN, infinity and huge values
+    /// never reach `Int(_:)`, which traps on them).
+    static func whole(_ d: Double, limit: Int = 1_000_000) -> Int? {
+        d.isFinite && d >= -Double(limit) && d <= Double(limit) ? Int(d.rounded()) : nil
     }
 
     /// A bool argument (true/false, or its text); nil for anything else.
@@ -183,6 +191,10 @@ enum SystemTools {
         let h = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
         if h.isEmpty || h.contains(":") { return true }
         if h == "localhost" || h.hasSuffix(".localhost") || h.hasSuffix(".local") || !h.contains(".") { return true }
+        // Round 18, F1.4: home-network names. A public name that resolves to a local address (a nip.io name such as
+        // 10.0.0.5.nip.io) is a recorded limit: Merlin checks the name, never the address it resolves to.
+        let homeNames = ["lan", "home", "internal", "intranet", "corp", "box", "localdomain", "home.arpa"]
+        if homeNames.contains(where: { h == $0 || h.hasSuffix("." + $0) }) { return true }
         let last = h.split(separator: ".").last.map(String.init) ?? h
         return last.allSatisfy(\.isNumber) || h.split(separator: ".").contains { $0.hasPrefix("0x") }
     }
@@ -193,7 +205,8 @@ enum SystemTools {
         var h = host.lowercased()
         if h.hasPrefix("www.") { h = String(h.dropFirst(4)) }
         guard !h.isEmpty else { return false }
-        return words.lowercased().range(of: "(?<![\\w.-])(www\\.)?" + NSRegularExpression.escapedPattern(for: h) + "(?![\\w-]|\\.[\\w-])",
+        // F1.4: a host right after "@" or the full-width "＠" ("email bob@evil.com") is part of an address, not a site Merlin named.
+        return words.lowercased().range(of: "(?<![\\w.@＠-])(www\\.)?" + NSRegularExpression.escapedPattern(for: h) + "(?![\\w-]|\\.[\\w-])",
                                         options: .regularExpression) != nil
     }
 
@@ -279,9 +292,20 @@ enum SystemTools {
         u.path == home.path ? "~" : u.path.hasPrefix(home.path + "/") ? "~" + u.path.dropFirst(home.path.count) : u.path
     }
 
-    /// A rule's forced dialog: the step's own typed arguments.
+    /// The longest `search` open_url takes (the same limit `searchURL` keeps, checked before the rule check sees it).
+    static let maxSearch = 300
+
+    /// A rule's forced dialog: the step's own typed arguments. Round 18, F1.4: the address and its host come FIRST and are
+    /// never cut (a long other argument cannot push them out); only the other arguments are cut.
     static func describe(_ args: [String: Any]) -> String {
-        AgentChrome.short(args.keys.sorted().map { "\($0): \(args[$0].map { "\($0)" } ?? "")" }.joined(separator: ", "), maxURL + 200)
+        func text(_ v: Any?) -> String { v.map { "\($0)" } ?? "" }
+        var head: [String] = []
+        if let u = args["url"] {
+            head.append("url: " + text(u))
+            if let raw = u as? String, let host = webURL(raw)?.host { head.append("host: " + host) }
+        }
+        let rest = args.keys.sorted().filter { $0 != "url" }.map { "\($0): \(text(args[$0]))" }.joined(separator: ", ")
+        return (head + (rest.isEmpty ? [] : [AgentChrome.short(rest, maxURL + 200)])).joined(separator: ", ")
     }
 
     // MARK: Live (never in a test process: `guarded`)

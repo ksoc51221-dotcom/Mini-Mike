@@ -671,6 +671,7 @@ final class AgentBots: ObservableObject {
             opts.budgetCap = ask.budget
             opts.timeCap = ask.time
         }
+        opts.inGroup = group != nil // F1.5
         if let handoff {
             opts.handoff = true
             opts.userWords = handoff.words

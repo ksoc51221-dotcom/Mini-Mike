@@ -23,7 +23,9 @@ enum SpokenLimits {
     static let dayLine = "Today's limit for spoken tasks is used. Short commands still work if a little money is left; "
         + "for a bigger task, start an agent in the Agents window, or try again tomorrow."
     /// The stop reason of a wide run at its money stop (the loop shows "Stopped: <reason>.").
-    static let runStopReason = String(format: "it reached the $%.2f limit for one spoken task", wideRunUSD)
+    static let runStopReason = moneyReason(wideRunUSD)
+    /// F1.2: the money limit that really fired, with its real amount (a run may carry another cap than the default).
+    static func moneyReason(_ usd: Double) -> String { String(format: "it reached the $%.2f limit for one spoken task", usd) }
 
     enum Gate: Equatable { case run, refuse(String) }
 
@@ -34,11 +36,10 @@ enum SpokenLimits {
         return left >= (wide ? wideRunUSD : quickMinUSD) ? .run : .refuse(dayLine)
     }
 
-    /// What one finished run costs the meter: the CLI's own cost when it sent one; else (a stopped run) its whole cap,
-    /// or the rates-table estimate when it has no cap. The rule checks' cost is added, as for the agents.
-    static func charge(cost: Double?, stopped: Bool, cap: Double?, estimate: Double, review: Double) -> Double {
-        let own = cost ?? (stopped ? (cap ?? estimate) : estimate)
-        return max(0, own) + max(0, review)
+    /// What one finished run costs the meter: the larger of the CLI's own cost (0 when it sent none, as with a stopped
+    /// run) and the rates-table estimate. No fixed cap: a stopped run pays what it used. The rule checks' cost is added.
+    static func charge(cost: Double?, estimate: Double, review: Double) -> Double {
+        max(0, max(estimate, cost ?? 0)) + max(0, review)
     }
 }
 

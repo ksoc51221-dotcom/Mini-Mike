@@ -207,10 +207,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Repair A1 (D): only a fragment is joined; a request, a question, a named agent or an open chat goes alone.
         if let pending = pendingTask {
             pendingTask = AgentRequest.pending(pending, after: .press)
+            // F1.3: "no", "never mind", "cancel", "thanks" end the wait: no run, one short line.
+            if route == .ask, pendingPicture == nil, !pointAsk.isActive, !pointCapturing, !dock.hasOpenChat,
+               Date().timeIntervalSince(pending.at) < AgentRequest.followUpWindow, AgentRequest.endsWait(text) {
+                return voice.say(AgentRequest.endWaitLine)
+            }
             if route == .ask, pendingPicture == nil, !pointAsk.isActive, !pointCapturing,
                let joined = AgentRequest.followUpTask(pending: pending.text, asked: pending.at, answer: text, context: commands.actionContext,
-                                                      namesAgent: AgentBots.shared?.route(text) != nil, chatOpen: dock.hasOpenChat) {
-                return runAgent(joined, followUp: false, profile: AgentRequest.followUpProfile(pending)) { [weak self] line in
+                                                      namesAgent: AgentBots.shared?.route(text) != nil, chatOpen: dock.hasOpenChat,
+                                                      question: pending.question) {
+                // The question goes to the model only: the user's own words (recipients, hosts) stay task + answer.
+                return runAgent(joined, followUp: false, profile: AgentRequest.followUpProfile(pending),
+                                ownWords: AgentRequest.followUpWords(pending: pending.text, answer: text)) { [weak self] line in
                     guard let self, !self.voice.isTalking else { return }
                     self.voice.say(line)
                 }
@@ -291,12 +299,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// and the last line. If Claude reads the words as a question, they go to a chat as before.
     /// Repair A1 (E, F): the follow-up waits for the next press only on a spoken run whose line is really spoken (the
     /// voice report drops a line while you talk). Called just before `report` shows the question.
-    private func askedFollowUp(_ text: String, spoken: Bool, wide: Bool = false) {
-        pendingTask = AgentRequest.pending(pendingTask, after: .asked(text, Date(), shown: spoken && !voice.isTalking, wide: wide))
+    private func askedFollowUp(_ text: String, spoken: Bool, wide: Bool = false, question: String? = nil) {
+        pendingTask = AgentRequest.pending(pendingTask, after: .asked(text, Date(), shown: spoken && !voice.isTalking, wide: wide, question: question))
     }
 
     /// `followUp` false (a typed request, or a joined answer): Merlin may show the question but waits for no answer.
-    private func runAgent(_ text: String, followUp: Bool = true, profile: AgentLoop.Profile = .quick, report: @escaping (String) -> Void) {
+    private func runAgent(_ text: String, followUp: Bool = true, profile: AgentLoop.Profile = .quick, ownWords: String? = nil,
+                          report: @escaping (String) -> Void) {
         if let bots = AgentBots.shared, let named = bots.route(text) {
             return report(bots.send(named.task, to: named.bot.id))
         }
@@ -307,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .refuse(let line) = SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today) { return report(line) }
         let tools = AgentTools(runner: runner, confirmScript: AgentTools.liveConfirmScript)
         tools.onStep = { line in report(line + "…") }
+        if let ownWords { tools.userWords = ownWords } // F1.3: a joined run's prompt holds Merlin's question; the user's words do not
         tools.saveNote = AgentPool.liveSaveNote
         AgentBots.applyQuickRules(tools, bots: AgentBots.shared) // repair 2, R1: the default agent's rules
         // A long task with no agent named goes to the default agent "Merlin" (its chat in the Agents window).
@@ -325,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         report("Merlin is on it…") // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
             if let self, !self.agent.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
-                self.spokenSpend.add(SpokenLimits.charge(cost: self.agent.lastCostUSD, stopped: self.agent.lastStopped, cap: profile.budgetUSD,
+                self.spokenSpend.add(SpokenLimits.charge(cost: self.agent.lastCostUSD,
                                                          estimate: self.agent.liveCostUSD, review: tools.reviewSpentUSD))
             }
             switch outcome {
@@ -336,13 +346,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Round 18 (W1): the line is shown exactly. W1r (R1): only a question to the user (no tool, no web)
                     // makes the next press its answer; a full answer never waits.
                     if AgentRequest.wideAwaitsAnswer(line: line, toolCalls: tools.steps, web: tools.marks.web, stopped: self.agent.lastStopped) {
-                        self.askedFollowUp(text, spoken: followUp, wide: true)
+                        self.askedFollowUp(text, spoken: followUp, wide: true, question: line)
                     }
                     return report(line)
                 }
                 let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext,
                                                    toolsOK: tools.okCalls, stopped: self.agent.lastStopped) // Repair A2-2
-                if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp) }
+                if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp, question: shown.line) }
                 report(shown.line)
             case .failed(let line): report(line)
             case .question:
@@ -350,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 switch AgentRequest.afterQuestion(text, context: self.commands.actionContext) {
                 case .ask(let line):
-                    self.askedFollowUp(text, spoken: followUp)
+                    self.askedFollowUp(text, spoken: followUp, question: line)
                     report(line)
                 case .chat:
                     self.askSpoken(text, mouse: mouse, app: app)
@@ -375,8 +385,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let tools = AgentTools(runner: runner, confirmScript: { _, _ in false })
             self.answerer.run(text, tools: tools, profile: .answer) { [weak self] outcome in
                 guard let self else { return }
-                self.spokenSpend.add(SpokenLimits.charge(cost: self.answerer.lastCostUSD, stopped: self.answerer.lastStopped, cap: nil,
-                                                         estimate: self.answerer.liveCostUSD, review: 0))
+                // F1.2: a second answer refused while the first still runs ("still working") never charges the first one's cost again.
+                if !self.answerer.isRunning {
+                    self.spokenSpend.add(SpokenLimits.charge(cost: self.answerer.lastCostUSD, estimate: self.answerer.liveCostUSD, review: 0))
+                }
                 if case .done(let line) = outcome, !line.hasPrefix("Stopped:") {
                     let words = Double(line.split(separator: " ").count)
                     Toast.show(line, near: NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1), seconds: min(20, 3 + words / 3))

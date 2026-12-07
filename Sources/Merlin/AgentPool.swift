@@ -208,6 +208,8 @@ final class AgentPool: ObservableObject {
         /// clicks, `remember`), with Merlin's own words as `userWords` and the quick run's marks as `startMarks`, but
         /// no `ask_agent` or `read_agent_messages`.
         var handoff = false
+        /// Round 18, F1.5: a group-chat run. It is a user run, but its prompt holds other agents' answers: no Mac tools.
+        var inGroup = false
         /// Merlin's own words for this run when they differ from the task (a handoff). Nil: the task.
         var userWords: String? = nil
         /// A schedule or event run that could start only inside 04:00–12:00 (it waited in the queue): it never
@@ -342,6 +344,7 @@ final class AgentPool: ObservableObject {
         tools.hold = opts.hold
         tools.remember = origin.isUser ? opts.remember : nil
         tools.handoff = opts.handoff
+        tools.inGroup = opts.inGroup
         tools.schedules = origin.isUser ? opts.schedules : nil
         if !origin.isUser { tools.startAgent = nil }
         if let m = opts.startMarks { tools.inheritMarks(m) }

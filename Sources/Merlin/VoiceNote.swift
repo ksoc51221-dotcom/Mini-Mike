@@ -148,9 +148,14 @@ enum VoiceNote {
     static func liveGenerate(_ prompt: String) async throws -> String {
         try await withCheckedThrowingContinuation { cont in
             ClaudeOneShot.run(prompt, system: system, model: .sonnet, effort: "low", timeout: 120) { result in
+                // Round 18, F1.2: the call is a spoken-route Sonnet call, so it goes on the spoken day meter (main queue).
                 switch result {
-                case .success(let reply): cont.resume(returning: reply.text)
-                case .failure(let e): cont.resume(throwing: e)
+                case .success(let reply):
+                    SpokenSpend().add(SpokenLimits.charge(cost: reply.usage.costUSD, estimate: 0.005, review: 0))
+                    cont.resume(returning: reply.text)
+                case .failure(let e):
+                    SpokenSpend().add(AgentRules.failCostUSD)
+                    cont.resume(throwing: e)
                 }
             }
         }

@@ -181,7 +181,7 @@ enum ActionCommand {
     static func seconds(_ n: String, _ unit: String) -> Int? {
         guard let value = Double(n) ?? numberWords[n] else { return nil }
         let per: Double = unit.hasPrefix("h") ? 3600 : unit.hasPrefix("m") ? 60 : 1
-        let total = Int((value * per).rounded())
+        guard let total = SystemTools.whole(value * per, limit: maxSeconds) else { return nil } // F1.1: never Int(inf)
         return (1...maxSeconds).contains(total) ? total : nil
     }
 

@@ -590,6 +590,8 @@ extension FeatureTests {
         agentR18W3Checks(check)
         agentR18W2SystemChecks(check)
         agentR18W2RepairChecks(check)
+        agentR18F1Checks(check)
+        agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
         let okRun = counted.call("timer_start", ["minutes": 5]), badRun = counted.call("timer_start", [:])
@@ -2129,10 +2131,10 @@ extension FeatureTests {
                 case .done(let l)?:
                     let a = AgentRequest.afterDone(l, request: text, context: fctx, toolsOK: t.okCalls, stopped: loop.lastStopped)
                     shown = a.line
-                    if a.awaitAnswer { pending = AgentRequest.pending(nil, after: .asked(text, Date(), shown: followUp)) }
+                    if a.awaitAnswer { pending = AgentRequest.pending(nil, after: .asked(text, Date(), shown: followUp, question: a.line)) }
                 case .question?:
                     if case .ask(let q) = AgentRequest.afterQuestion(text, context: fctx) {
-                        shown = q; pending = AgentRequest.pending(nil, after: .asked(text, Date(), shown: followUp))
+                        shown = q; pending = AgentRequest.pending(nil, after: .asked(text, Date(), shown: followUp, question: q))
                     } else { shown = "CHAT" }
                 default: break
                 }
@@ -2149,7 +2151,7 @@ extension FeatureTests {
             }
             let fragment = "to call Mum in 20 minutes"
             if let p = lastPending,
-               let joined = AgentRequest.followUpTask(pending: p.text, asked: p.at, answer: fragment, context: fctx) {
+               let joined = AgentRequest.followUpTask(pending: p.text, asked: p.at, answer: fragment, context: fctx, question: p.question) {
                 let n0 = notifications.count
                 let r = tabQ(joined, followUp: false)
                 row(followName, fragment, notifications.count - n0 == 1 && r.pending == nil && !r.shown.hasPrefix("What should"),
@@ -2225,7 +2227,7 @@ extension FeatureTests {
             tl.run("look up today's weather in Hanoi, Paris and Lima and compare them", tools: tools(), profile: tiny) { tout = $0 }
             wait({ tout != nil }, 200)
             row(wideName + " (money stop, cap $0.01 for the test)", "look up today's weather in Hanoi, Paris and Lima and compare them",
-                line(tout).hasPrefix("Stopped: " + SpokenLimits.runStopReason) && tl.lastStopped,
+                line(tout).hasPrefix("Stopped: " + SpokenLimits.moneyReason(0.01)) && tl.lastStopped,
                 line(tout).prefix(140).description, Date().timeIntervalSince(tt0), tl.lastCostUSD)
             // CHAT rows: local route only (no model): talk stays a chat.
             for words in ["explain Newton's second law", "teach me how supply and demand work", "please translate good morning into Russian"] {
@@ -9740,10 +9742,11 @@ extension FeatureTests {
         check("r18w3: a new day resets the spoken meter", spoken.today == 0 && SpokenLimits.gate(wide: true, spentToday: spoken.today) == .run)
         d.removePersistentDomain(forName: suite)
         // W3: what a finished run costs the meter.
-        check("r18w3: a stopped run with no cost counts its whole cap; a run with a cost counts it, plus rule checks",
-              SpokenLimits.charge(cost: nil, stopped: true, cap: 0.25, estimate: 0.1, review: 0) == 0.25
-              && abs(SpokenLimits.charge(cost: 0.03, stopped: false, cap: 0.25, estimate: 0.5, review: 0.01) - 0.04) < 0.0001
-              && SpokenLimits.charge(cost: nil, stopped: false, cap: nil, estimate: 0.002, review: 0) == 0.002)
+        // Round 18, F1.1/F1.2: no fixed cap any more: the larger of the CLI's cost and the estimate, plus rule checks.
+        check("r18w3: a run counts the larger of its cost and its estimate, plus rule checks (no fixed cap)",
+              SpokenLimits.charge(cost: nil, estimate: 0.1, review: 0) == 0.1
+              && abs(SpokenLimits.charge(cost: 0.5, estimate: 0.03, review: 0.01) - 0.51) < 0.0001
+              && SpokenLimits.charge(cost: nil, estimate: 0.002, review: 0) == 0.002)
         // R6: the clock doesn't move while a yes dialog of the run waits.
         let ws = FakeAgentWorkspace(), dd = UserDefaults(suiteName: suite)!
         let runner = ActionRunner(dock: DockAppStore(defaults: dd, workspace: ws), installed: { ws.apps }, openApp: { _ in false },
@@ -9781,3 +9784,168 @@ extension FeatureTests {
     }
 }
 
+
+
+// MARK: - Round 18, F1: mechanical repairs from the independent review of 6ce23ae..45e5cf2.
+extension FeatureTests {
+    private static func f1Tools(_ b: SystemBackend, request: String = "", words: String? = nil) -> AgentTools {
+        let suite = "merlin.agent.r18f1"
+        let d = UserDefaults(suiteName: suite)!
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true }, currentTrack: { nil },
+                                  isStarred: { _ in false }, star: { _ in }, timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        let t = AgentTools(runner: runner, confirmScript: { _, _ in false },
+                           runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: { _ in nil },
+                           mail: MailBackend(read: { _, _ in AgentToolResult(text: "", isError: true) }, compose: { _, _ in AgentToolResult(text: "", isError: true) }, confirmSend: { _, _ in false }),
+                           messages: MessagesBackend(send: { _, _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _ in false }),
+                           whatsapp: WhatsAppBackend(open: { _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _, _ in false }))
+        t.system = b
+        t.request = request
+        t.confirmData = { _, _ in false }
+        d.removePersistentDomain(forName: suite)
+        return t
+    }
+
+    /// Last: the old code traps on these (abs(Int.min), Int(inf)), which ends the run: that counts as red.
+    static func agentR18F1TrapChecks(_ check: (String, Bool) -> Void) {
+        let json = try? JSONSerialization.jsonObject(with: Data(#"{"level": -9223372036854775808}"#.utf8)) as? [String: Any]
+        let level = json!["level"]! // the NSNumber itself, as the tool server hands it over
+        let log = W2Log()
+        let t = f1Tools(w2Backend(log, yes: true))
+        let viaJSON = t.call("volume_set", ["action": "set", "level": level])
+        let viaText = t.call("volume_set", ["action": "set", "level": "-9223372036854775808"])
+        check("r18f1 F1.1: volume level Int.min as a JSON integer is refused, no trap, nothing runs",
+              level as? Int == Int.min && viaJSON.isError && log.calls.isEmpty && SystemTools.number(Int.min) == nil && SystemTools.number(Int.max) == nil)
+        check("r18f1 F1.1: volume level Int.min as text is refused, no trap, nothing runs",
+              viaText.isError && log.calls.isEmpty && SystemTools.number("-9223372036854775808") == nil && SystemTools.number("9223372036854775807") == nil)
+        check("r18f1 F1.1: the edges of the range still work", SystemTools.number(-1_000_000) == -1_000_000 && SystemTools.number("1000000") == 1_000_000
+              && SystemTools.number(1_000_001) == nil && SystemTools.number(Double.nan) == nil && SystemTools.number(Double.infinity) == nil)
+        // The same kind of trap in the other numeric arguments (Int(Double) on NaN, infinity or a huge value).
+        let bad: [Double] = [.infinity, -.infinity, .nan, 1e300, -1e300]
+        var survived = 0
+        for v in bad {
+            let tt = f1Tools(w2Backend(W2Log()))
+            let r = tt.call("timer_start", ["minutes": v]) // reaching the next line at all is the check
+            if r.isError && SystemTools.whole(v) == nil { survived += 1 }
+        }
+        let src = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentTools.swift"), encoding: .utf8)) ?? ""
+        check("r18f1 F1.1: timer minutes of NaN, infinity or a huge number are refused without a trap (\(survived) of \(bad.count)); no Int(Double) is left in AgentTools",
+              survived == bad.count && !src.contains("as? Double).map { Int($0) }") && SystemTools.whole(59.6) == 60)
+        check("r18f1 F1.1: a spoken number far too big for Int is no timer", ActionCommand.seconds(String(repeating: "9", count: 400), "minutes") == nil)
+    }
+
+    static func agentR18F1Checks(_ check: (String, Bool) -> Void) {
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        func source(_ f: String) -> String { (try? String(contentsOf: srcDir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
+        let mainSrc = source("main.swift"), botsSrc = source("AgentBots.swift"), noteSrc = source("VoiceNote.swift")
+
+        // F1.2: money.
+        check("r18f1 F1.2: a stopped run with no CLI cost pays its estimate, not a fixed cap",
+              SpokenLimits.charge(cost: nil, estimate: 0.03, review: 0) == 0.03
+              && abs(SpokenLimits.charge(cost: nil, estimate: 0.03, review: 0.01) - 0.04) < 0.0001
+              && SpokenLimits.charge(cost: 0.02, estimate: 0.05, review: 0) == 0.05
+              && SpokenLimits.charge(cost: 0.07, estimate: 0.05, review: 0) == 0.07)
+        var tiny = AgentLoop.Profile.wide
+        tiny.budgetUSD = 0.10
+        let line = AgentLoop.moneyStop(tiny, estimate: 0.11, extra: 0) ?? ""
+        check("r18f1 F1.2: the stop line names the money limit that fired, with its real amount: \(line)",
+              line.contains("$0.10") && !line.contains("$0.25") && AgentLoop.moneyStop(AgentLoop.Profile.wide, estimate: 0.26, extra: 0)?.contains("$0.25") == true
+              && AgentLoop.Profile.wide.tokenCap == SpokenLimits.wideTokenCap && AgentLoop.Profile.wide.timeLimit == SpokenLimits.wideTimeLimit)
+        check("r18f1 F1.2: a quick answer refused as 'still working' never charges the first run's cost again",
+              mainSrc.contains("if !self.answerer.isRunning {\n                    self.spokenSpend.add("))
+        check("r18f1 F1.2: the note call on the spoken route is metered on the spoken meter",
+              noteSrc.contains("SpokenSpend().add(") && noteSrc.components(separatedBy: "SpokenSpend().add(").count == 3)
+
+        // F1.3: the follow-up.
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        let t0 = Date()
+        func join(_ pending: String, _ a: String, q: String? = nil) -> String? {
+            AgentRequest.followUpTask(pending: pending, asked: t0, answer: a, now: t0.addingTimeInterval(10), context: ctx, question: q)
+        }
+        let enders = ["no", "never mind", "forget it", "cancel", "stop", "nothing", "thanks", "thank you", "okay", "No.", "Never mind!"]
+        let notEnded = enders.filter { !AgentRequest.endsWait($0) || join("tidy my downloads", $0, q: "Which folder?") != nil }
+        check("r18f1 F1.3: no / never mind / forget it / cancel / stop / nothing / thanks / thank you / okay end the wait: \(notEnded)",
+              notEnded.isEmpty && !AgentRequest.endWaitLine.isEmpty && AgentRequest.endWaitLine.split(separator: " ").count <= 8)
+        check("r18f1 F1.3: yes and a fragment do not end the wait", !AgentRequest.endsWait("yes") && !AgentRequest.endsWait("the downloads folder"))
+        let yes = join("send the report", "yes", q: "Send it to Sam?")
+        check("r18f1 F1.3: yes joins and the joined prompt carries the question: \(yes ?? "nil")",
+              yes?.contains("Send it to Sam?") == true && yes?.hasSuffix("— yes") == true && yes?.hasPrefix("send the report") == true)
+        check("r18f1 F1.3: a fragment still joins with the question",
+              join("tidy my downloads", "the downloads folder", q: "Which folder?")?.contains("Which folder?") == true)
+        let textQ = "Who to, and what should it say?"
+        let t1 = join("send a message to Sam", "tell him I'm running late", q: textQ), t2 = join("send a message to Sam", "say I'm ten minutes late", q: textQ)
+        check("r18f1 F1.3: a message text answers a question that asked for text: \(t1 ?? "nil") | \(t2 ?? "nil")",
+              t1?.hasSuffix("tell him I'm running late") == true && t2?.hasSuffix("say I'm ten minutes late") == true
+              && join("tidy my downloads", "tell him I'm running late", q: "Which folder?") == nil)
+        let newTasks = ["take a screenshot", "hide all my windows", "lock my screen", "tidy my desktop", "Merlin, wake me up at 8 tomorrow"]
+        let joinedNew = newTasks.filter { join("send a message to Sam", $0, q: textQ) != nil }
+        check("r18f1 F1.3: a new command after a question that asked for text still goes alone: \(joinedNew)", joinedNew.isEmpty)
+        // The question is Merlin's, never the user's own words (recipients and hosts it names are not "named by the user").
+        let canned = AgentRequest.followUp("send a message")
+        let own = AgentRequest.followUpWords(pending: "send a message", answer: "tell him I'm running late")
+        let prompt = join("send a message", "tell him I'm running late", q: canned)
+        check("r18f1 F1.3: the example tail never enters the prompt, and the user's own words hold no word of the question: \(prompt ?? "nil")",
+              prompt?.contains("For example") == false && prompt?.contains("Sam") == false && !own.contains("Sam") && !own.contains("Merlin asked")
+              && own == "send a message — tell him I'm running late" && AgentRequest.questionOnly(canned) == "Who to, and what should it say?")
+        let r = ["no", "never mind", "forget it", "cancel", "stop", "nothing", "thanks", "thank you", "okay"]
+            .map { ($0, CommandCenter.route($0, sheets: [], actions: ctx)) }
+        check("r18f1 F1.3: the nine end words reach the end-wait step as plain talk (route .ask): \(r.filter { $0.1 != .ask }.map(\.0))", r.allSatisfy { $0.1 == .ask })
+        check("r18f1 F1.3: with no question the old behaviour stays",
+              join("can you do this for me", "the essay on my desktop") == "can you do this for me — the essay on my desktop")
+        func waits(_ l: String) -> Bool { AgentRequest.wideAwaitsAnswer(line: l, toolCalls: 0, web: false, stopped: false) }
+        check("r18f1 F1.3: 'Done. Anything else?' and a report of a finished action do not start the wait",
+              !waits("Done. Anything else?") && !waits("I opened Safari. Anything else?") && !waits("The timer is set for 5 minutes. Want another?")
+              && !waits("Anything else?") && !waits("Message sent to Sam. Is there anything else?")
+              && waits("Which folder should I tidy?") && waits("I can set a timer. For how long?") && waits("Did you mean the Downloads folder?"))
+        check("r18f1 F1.3: main.swift ends the wait and gives the question to the joined run",
+              mainSrc.contains("AgentRequest.endsWait(text)") && mainSrc.contains("question: pending.question") && mainSrc.contains("question: line)")
+              && mainSrc.contains("ownWords: AgentRequest.followUpWords(pending: pending.text, answer: text)") && mainSrc.contains("tools.userWords = ownWords"))
+
+        // F1.4: open_url.
+        func args(_ a: [String: Any]) -> [String: Any] { a }
+        let log = W2Log(), t = f1Tools(w2Backend(log, yes: true), request: "open the paper")
+        let both = t.call("open_url", ["url": "https://example.com", "search": "cats"])
+        let longSearch = t.call("open_url", ["search": String(repeating: "a", count: 301)])
+        check("r18f1 F1.4: a call with both url and search is refused, nothing opens or asks; a search over 300 characters too",
+              both.isError && longSearch.isError && log.calls.isEmpty && log.asks.isEmpty)
+        let d = SystemTools.describe(["url": "http://evil.example.net/x", "search": String(repeating: "q", count: 900), "engine": "google"])
+        check("r18f1 F1.4: the rule dialog text keeps the whole address and its host first, however long the rest is",
+              d.hasPrefix("url: http://evil.example.net/x, host: evil.example.net") && d.count < 1300)
+        let long = "https://example.org/" + String(repeating: "p", count: 440)
+        check("r18f1 F1.4: a long address is never cut in the dialog text", SystemTools.describe(["url": long, "note": String(repeating: "n", count: 2000)]).contains(long))
+        check("r18f1 F1.4: a host after an @ (also the full-width one) is not a host Merlin named",
+              !SystemTools.hostInWords("evil.com", "email bob@evil.com") && !SystemTools.hostInWords("evil.com", "email bob＠evil.com")
+              && !SystemTools.hostInWords("evil.com", "send it to bob@evil.com please") && !SystemTools.hostInWords("mail.evil.com", "email bob@mail.evil.com")
+              && SystemTools.hostInWords("evil.com", "open evil.com") && SystemTools.hostInWords("files.example.net", "open files.example.net/papers"))
+        let home = [".lan", ".home", ".internal", ".intranet", ".corp", ".box", ".localdomain", ".home.arpa"].map { "printer" + $0 }
+        let notLocal = (home + ["nas.home.arpa", "router.box"]).filter { !SystemTools.isLocalHost($0) }
+        check("r18f1 F1.4: home-network names count as local: \(notLocal)", notLocal.isEmpty && !SystemTools.isLocalHost("example.com")
+              && !SystemTools.isLocalHost("homeland.com") && !SystemTools.isLocalHost("mybox.com") && !SystemTools.isLocalHost("lan.example.org"))
+        let mailLog = W2Log(), mt = f1Tools(w2Backend(mailLog, yes: false), request: "email bob@evil.com")
+        mt.inheritMarks(AgentMarks(web: true, personal: false))
+        _ = mt.call("open_url", ["url": "https://evil.com"])
+        check("r18f1 F1.4: after a web read, a host that only an email address named still asks", mailLog.asks.count == 1 && mailLog.calls.isEmpty)
+
+        // F1.5: a group-chat run never acts on the Mac.
+        let hidden = ["volume_set", "appearance_set", "open_url", "open_folder", "screenshot", "lock_screen", "files_folder"]
+        let argsFor: [String: [String: Any]] = ["volume_set": ["action": "set", "level": 100], "appearance_set": ["dark": true],
+            "open_url": ["url": "https://example.com"], "open_folder": ["folder": "downloads"], "screenshot": ["to": "desktop"],
+            "lock_screen": [:], "files_folder": ["op": "empty_trash"]]
+        let glog = W2Log(), g = f1Tools(w2Backend(glog, yes: true))
+        var opts = AgentPool.JobOptions()
+        opts.inGroup = true
+        AgentPool.configure(g, task: "x", options: opts)
+        let names = Set(g.visibleList.compactMap { $0["name"] as? String })
+        let results = hidden.map { g.call($0, argsFor[$0]!) }
+        check("r18f1 F1.5: a group-chat run is not offered the 7 Mac tools, and a call by name is refused (mac_status stays)",
+              hidden.allSatisfy { !names.contains($0) } && names.contains("mac_status") && !g.mayActOnMac
+              && results.allSatisfy { $0.isError && $0.text == SystemTools.attendedOnlyLine } && glog.calls.isEmpty && glog.asks.isEmpty)
+        let plain = f1Tools(w2Backend(W2Log()))
+        AgentPool.configure(plain, task: "x", options: AgentPool.JobOptions())
+        check("r18f1 F1.5: a plain user run still acts on the Mac, and the group dispatch sets the flag",
+              plain.mayActOnMac && botsSrc.contains("opts.inGroup = group != nil"))
+    }
+}

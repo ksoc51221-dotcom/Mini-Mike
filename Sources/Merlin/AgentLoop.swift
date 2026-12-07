@@ -311,32 +311,68 @@ enum AgentRequest {
     static let questionStarts: Set<String> = ["why", "what", "what's", "whats", "how", "who", "when", "where", "which", "is", "are",
                                               "do", "does", "can", "could", "should"]
 
+    /// Round 18, F1.3: answers that END the wait ("no", "never mind", "cancel", "thanks"): no run, one short line at most.
+    static let endWaitAnswers: Set<String> = ["no", "nope", "no thanks", "no thank you", "never mind", "nevermind", "forget it",
+                                              "cancel", "cancel that", "stop", "nothing", "thanks", "thank you", "okay", "ok"]
+    static let endWaitLine = "Okay."
+    static func endsWait(_ spoken: String) -> Bool {
+        let words = ActionCommand.normalize(CommandCenter.cleaned(spoken)).split(separator: " ").map(String.init)
+        return endWaitAnswers.contains(words.joined(separator: " "))
+    }
+
+    /// The question as the prompt gets it: Merlin's question without the " For example: …" tail (the model must not read
+    /// the example as content).
+    static func questionOnly(_ question: String?) -> String {
+        var q = question?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let r = q.range(of: " For example") { q = String(q[..<r.lowerBound]) }
+        return q.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// F1.3: the question asked for text to send or say ("what should it say?"): a message text answers it.
+    static func asksForText(_ question: String?) -> Bool {
+        let q = questionOnly(question).lowercased()
+        return !q.isEmpty && q.range(of: #"\b(say|tell|write|reply)\b"#, options: .regularExpression) != nil
+    }
+
+    /// The user's OWN words of a joined run (the task and the answer): what "is this in your words" checks read. The
+    /// question is Merlin's, not the user's, so a name only the question holds is never one the user named.
+    static func followUpWords(pending: String, answer spoken: String) -> String {
+        CommandCenter.cleaned(pending) + " — " + CommandCenter.cleaned(spoken)
+    }
+
+    /// `question`: the line Merlin showed (F1.3). When given, the joined prompt carries it too, so the model can read a
+    /// bare "yes" or a message text as the answer to that question (`followUpWords` is what counts as the user's own).
     static func followUpTask(pending: String, asked: Date, answer spoken: String, now: Date = Date(), context: ActionContext,
-                             namesAgent: Bool = false, chatOpen: Bool = false) -> String? {
+                             namesAgent: Bool = false, chatOpen: Bool = false, question: String? = nil) -> String? {
         let answer = CommandCenter.cleaned(spoken)
         let first = ActionCommand.normalize(answer).split(separator: " ").first.map(String.init) ?? ""
-        guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !chatOpen, !namesAgent,
-              !questionStarts.contains(first), !looksLikeRequest(answer, context: context), !CalendarIntent.isRequest(answer),
+        // A question that asked for text lets a message text through: a "tell/say/write …" start, or any words that are
+        // not an order verb. Every other guard stays (a new task still goes alone, whatever the question).
+        let sayStart = asksForText(question) && ["tell", "say", "write"].contains(first)
+        let textAnswer = asksForText(question) && !orderVerbs.contains(first)
+        guard now.timeIntervalSince(asked) < followUpWindow, !answer.isEmpty, !chatOpen, !namesAgent, !endsWait(answer),
+              !questionStarts.contains(first), sayStart || !looksLikeRequest(answer, context: context), !CalendarIntent.isRequest(answer),
               ActionCommand.parse(answer, context: context) == nil, NoteCommand.parse(answer, sheets: []) == nil,
               VoiceNote.parse(answer) == nil,
               // W1r (R1): a new task ("take a screenshot") goes alone; a fragment ("the downloads folder", "to Sam") joins.
               // A wide answer ("tidy my downloads") is a new task unless it is a fragment.
-              isFragment(answer) else { return nil }
-        return CommandCenter.cleaned(pending) + " — " + answer
+              sayStart || textAnswer || isFragment(answer) else { return nil }
+        let q = questionOnly(question)
+        return CommandCenter.cleaned(pending) + (q.isEmpty ? "" : " — Merlin asked: \"" + q + "\"") + " — " + answer
     }
 
     /// Repair A1 (E, F, G): the pending follow-up, as a pure step. Set only when the question was really shown on a
     /// spoken run (`shown`: false for a typed run or a line dropped while talking); cleared by a typed command, a
     /// point-to-ask start (A2-1: not by a hide: that fires on any key, the Tab of Tab + Q too), and by the next press (which may join it first).
     /// Round 18 (W1): `wide`: the question came from a wide run, so the joined answer runs wide again.
-    struct Pending: Equatable { var text: String; var at: Date; var wide = false }
-    enum PendingEvent { case asked(String, Date, shown: Bool, wide: Bool = false), press, typedCommand, pointStart }
+    struct Pending: Equatable { var text: String; var at: Date; var wide = false; var question: String? = nil }
+    enum PendingEvent { case asked(String, Date, shown: Bool, wide: Bool = false, question: String? = nil), press, typedCommand, pointStart }
 
     /// W1r (R8): the profile of the run that joins a pending task with its answer (main.swift `voiceCommand`).
     static func followUpProfile(_ p: Pending) -> AgentLoop.Profile { p.wide ? .wide : .quick }
 
     static func pending(_ now: Pending?, after event: PendingEvent) -> Pending? {
-        if case let .asked(text, at, shown, wide) = event { return shown ? Pending(text: text, at: at, wide: wide) : nil }
+        if case let .asked(text, at, shown, wide, question) = event { return shown ? Pending(text: text, at: at, wide: wide, question: question) : nil }
         return nil
     }
 
@@ -345,7 +381,17 @@ enum AgentRequest {
     /// ending with "?"), the run called no tool (`AgentTools.steps`), read no web page and was not stopped. A full
     /// answer never ends with "?", so it never waits.
     static func wideAwaitsAnswer(line: String, toolCalls: Int, web: Bool, stopped: Bool) -> Bool {
-        line.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") && toolCalls == 0 && !web && !stopped
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasSuffix("?"), toolCalls == 0, !web, !stopped else { return false }
+        // F1.3: "Done. Anything else?" is a closing line, not a question that needs an answer. Test: the text before the
+        // last sentence reports a finished action (done, sent, opened, ... "is set"), or the question is "anything else".
+        let body = String(t.dropLast())
+        let cut = body.lastIndex(where: { ".!?\n".contains($0) })
+        let head = cut.map { String(body[...$0]).lowercased() } ?? ""
+        let last = cut.map { String(body[body.index(after: $0)...]).lowercased() } ?? body.lowercased()
+        if last.contains("anything else") || last.contains("something else") { return false }
+        let finished = #"\b(done|sent|opened|finished|created|added|saved|moved|muted|started|completed|deleted|turned (on|off)|(is|it's|was|been) set|set (to|for|at))\b"#
+        return head.range(of: finished, options: .regularExpression) == nil
     }
 
     /// True when the words ask Merlin to do something on this Mac (then they go to the loop, not to a chat).
@@ -962,7 +1008,7 @@ final class AgentLoop {
                     self.lastCostUSD = cost
                     var stop = self.stopReason ?? stopped
                     if stop == nil, subtype?.contains("budget") == true, let b = profile.budgetUSD {
-                        stop = profile.wide ? SpokenLimits.runStopReason : "it reached the $\(String(format: "%.2f", b)) limit"
+                        stop = profile.wide ? SpokenLimits.moneyReason(b) : "it reached the $\(String(format: "%.2f", b)) limit"
                     }
                     self.lastStopped = stop != nil
                     if let stop { return self.end(.done("Stopped: \(stop).\(result.map { " " + $0 } ?? "")"), finish) }
@@ -983,7 +1029,7 @@ final class AgentLoop {
     /// at the cap when agents it asked or its rule checks spent part of it (as before).
     static func moneyStop(_ profile: Profile, estimate: Double, extra: Double) -> String? {
         guard let b = profile.budgetUSD, estimate + extra >= b else { return nil }
-        if profile.wide { return SpokenLimits.runStopReason }
+        if profile.wide { return SpokenLimits.moneyReason(b) }
         return extra > 0 ? "it reached the $\(String(format: "%.2f", b)) limit (with the agents it asked and its rule checks)" : nil
     }
 
