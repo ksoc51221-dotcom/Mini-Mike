@@ -165,8 +165,12 @@ enum AgentRequest {
         let howTo = first == "how" && words.count > 1 && ["do", "can", "to", "would", "should", "does"].contains(words[1])
         // Questions: about this Mac's own state → act; a how-to or no Mac thing → talk ("what's on my screen" is about
         // what is shown: screen, window, app and file are not Mac things here); a Mac thing otherwise → the model.
+        // Round 18 (F4): a question about the user's own things with nothing named ("when is my next class") can need
+        // the Mac or their accounts, which no list knows: the model decides. Not with a chat open (a follow-up on its
+        // answer), and not when it names a shown thing (screen, window, app, file).
         if question {
             if !howTo && (own || words.contains("playing")) && macThing { return .act }
+            if !howTo && own && !thing && !chatOpen { return .undecided }
             return howTo || !macThing ? .talk : .undecided
         }
         // A chat is open and nothing names a Mac thing: the words are about its answer ("make it shorter", "go on").
