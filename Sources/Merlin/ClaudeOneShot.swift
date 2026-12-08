@@ -55,11 +55,22 @@ enum ClaudeOneShot {
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async { p.waitUntilExit(); done.signal() }
         if done.wait(timeout: deadline) == .timedOut {
-            p.terminate()
+            end(p, exited: done)
             return .failure(.timedOut)
         }
         _ = readers.wait(timeout: .now() + 5)
         return parse(outBox.data, stderr: String(decoding: errBox.data, as: UTF8.self), exit: p.terminationStatus)
+    }
+
+    /// Round 18 (F5): a stalled call's process is ended BEFORE the caller hears `.timedOut` (so a retry never runs beside
+    /// it): SIGTERM, up to `grace` seconds to exit, then SIGKILL. `exited` is signalled once the process has exited.
+    static func end(_ p: Process, exited: DispatchSemaphore, grace: TimeInterval = 1) {
+        guard p.isRunning else { return }
+        p.terminate()
+        if exited.wait(timeout: .now() + grace) == .timedOut {
+            kill(p.processIdentifier, SIGKILL)
+            _ = exited.wait(timeout: .now() + grace)
+        }
     }
 
     /// The CLI arguments for one call: no tools, no settings files (so no user skills, hooks or CLAUDE.md), no MCP, no saved session.

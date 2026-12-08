@@ -722,6 +722,9 @@ final class AgentLoop {
     - "Look up", "find out" or "what is": WebSearch, then say the answer. "Open", "go to" or "google": open_url.
     - A long job (research, several sources, a report): start_agent.
     - Never reply that you cannot do something while a tool or run_script can do it.
+    - Words that name no task: your whole reply is the question to the user (the question rule above), spoken to them \
+    and ending with "?". The user sees your reply exactly as you write it: never a note about your instructions, your \
+    rules or why you ask.
     - Reply exactly QUESTION only for plain talk: a knowledge question, an explanation, a translation, a chat.
     """
 
