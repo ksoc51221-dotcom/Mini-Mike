@@ -351,6 +351,20 @@ final class VoiceController: ObservableObject {
         show(line)
     }
 
+    /// Round 18 (F3): the thinking cue while a route model call runs: the working orb with the tool loop's own line.
+    func thinking(_ line: String) {
+        hideWork?.cancel()
+        phase = .working(line)
+        pill.show()
+    }
+
+    /// Removes that cue, only if it still shows (a new press, a result line or an error is never covered).
+    func endThinking(_ line: String) {
+        guard phase == .working(line) else { return }
+        phase = .idle
+        pill.hide(after: 0)
+    }
+
     private func show(_ message: String) {
         phase = .message(message)
         pill.show()

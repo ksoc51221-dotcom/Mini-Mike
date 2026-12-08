@@ -26,6 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingTask: AgentRequest.Pending?
     /// Round 18, F2: counts spoken presses, so a late route-model answer for an older press is dropped.
     private var routeSeq = 0
+    /// Round 18, F3: the thinking cue (the voice pill's working orb) while the route model call runs.
+    private lazy var routeCue = RouteCue(show: { [weak self] in self?.voice.thinking(AgentLoop.onItLine) },
+                                         hide: { [weak self] in self?.voice.endThinking(AgentLoop.onItLine) })
     /// A point-to-ask picture is being taken.
     private var pointCapturing = false
     /// A spoken command came while pointing: the picture that comes next is not asked about (no chat opens).
@@ -203,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let text = CommandCenter.cleaned(spoken)
         guard !text.isEmpty else { return }
         routeSeq += 1 // F2: a route-model answer for an older press is dropped
+        routeCue.end() // F3: and its thinking cue goes at once
         trigger.hide()
         let route = CommandCenter.route(text, sheets: Library.shared.sheets.map(\.name), actions: commands.actionContext)
         // Round 17: the answer to Merlin's one follow-up question goes with the request it asked about (only plain words:
@@ -282,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Round 18 (F2): the lists can't tell act from talk: one short Haiku call (`SpokenRoute`) decides. A newer
             // press drops this answer; the chat, picture and pointing state are read again when it comes.
             let seq = routeSeq
-            SpokenRoute.decide(text) { [weak self] label in
+            SpokenRoute.decide(text, cue: routeCue) { [weak self] label in
                 guard let self, seq == self.routeSeq else { return }
                 let free = self.pendingPicture == nil && !self.pointAsk.isActive && !self.pointCapturing
                 if free, AgentRequest.decided(text, label: label, chatOpen: self.dock.hasOpenChat) == .wide {
@@ -359,7 +363,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let who = r.started, who != AgentBot.defaultName { report(AgentBots.onItLine(who)) }
             return r.line
         }
-        report("Merlin is on it…") // Round 17: the line names who took the task (the default agent, Merlin)
+        report(AgentLoop.onItLine) // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
             if let self, !self.agent.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
                 self.spokenSpend.add(SpokenLimits.charge(cost: self.agent.lastCostUSD,

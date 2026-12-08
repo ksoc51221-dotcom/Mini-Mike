@@ -592,6 +592,7 @@ extension FeatureTests {
         agentR18W2RepairChecks(check)
         agentR18F1Checks(check)
         agentR18F2RouteChecks(check)
+        agentR18F3CueChecks(check)
         agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
@@ -10101,8 +10102,43 @@ extension FeatureTests {
               !loopSrc.contains("statementStarts") && !loopSrc.contains("func wantOrder") && !loopSrc.contains("mindVerbs") && !loopSrc.contains("func goesWide"))
         let mid = mainSrc.components(separatedBy: "== .undecided:").dropFirst().first ?? ""
         check("r18f2: main.swift asks the route model for the middle, drops a stale answer and reads the chat state again",
-              mid.prefix(900).contains("SpokenRoute.decide(text)") && mid.prefix(900).contains("seq == self.routeSeq")
+              mid.prefix(900).contains("SpokenRoute.decide(text, cue: routeCue)") && mid.prefix(900).contains("seq == self.routeSeq")
               && mid.prefix(900).contains("AgentRequest.decided(text, label: label, chatOpen: self.dock.hasOpenChat)")
               && mainSrc.contains("routeSeq += 1") && SpokenRoute.timeout <= 6)
+    }
+}
+
+// MARK: - Round 18, F3: the thinking cue while the route model call runs (stand-in call, no network).
+extension FeatureTests {
+    static func agentR18F3CueChecks(_ check: (String, Bool) -> Void) {
+        let suite = "merlin.r18f3"
+        let dd = UserDefaults(suiteName: suite)!
+        dd.removePersistentDomain(forName: suite)
+        var log: [String] = []
+        let cue = RouteCue(show: { log.append("show") }, hide: { log.append("hide") })
+        var pending: [(Result<SpokenRoute.Reply, Error>) -> Void] = []
+        let stub: SpokenRoute.Call = { _, _, _, done in log.append("call"); pending.append(done) }
+        func start(_ name: String) { SpokenRoute.decide("the music is too loud", spend: SpokenSpend(defaults: dd), cue: cue, call: stub) { _ in log.append("done-\(name)") } }
+
+        start("a") // a label comes
+        let beforeCall = log == ["show", "call"]
+        pending.removeLast()(.success(SpokenRoute.Reply(text: "ACT", costUSD: 0)))
+        let onLabel = log == ["show", "call", "hide", "done-a"]
+
+        log = []; start("b") // the fallback (error)
+        pending.removeLast()(.failure(SpokenRoute.Failure()))
+        let onFallback = log == ["show", "call", "hide", "done-b"]
+
+        log = []; start("c") // a newer press: the cue goes at once, and the old answer does not touch the newer cue
+        cue.end()
+        let atSupersede = log == ["show", "call", "hide"]
+        start("d")
+        pending.removeFirst()(.success(SpokenRoute.Reply(text: "TALK", costUSD: 0)))
+        let oldKeepsNew = log.suffix(3) == ["show", "call", "done-c"]
+        pending.removeLast()(.success(SpokenRoute.Reply(text: "TALK", costUSD: 0)))
+        let newEnds = log.last == "done-d" && log.suffix(2).first == "hide"
+        dd.removePersistentDomain(forName: suite)
+        check("r18f3: the thinking cue starts before the route call and ends on the label, on the fallback and on a newer press (an old answer never hides a newer cue)",
+              beforeCall && onLabel && onFallback && atSupersede && oldKeepsNew && newEnds)
     }
 }

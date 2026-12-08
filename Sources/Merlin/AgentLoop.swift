@@ -557,6 +557,8 @@ final class AgentServer {
 // MARK: - The loop
 
 final class AgentLoop {
+    /// The status line a spoken run starts with. Round 18 (F3): the route model call shows the same line.
+    static let onItLine = "Merlin is on it…"
     static let tokenCap = 50_000
     static let timeLimit: TimeInterval = 120
 

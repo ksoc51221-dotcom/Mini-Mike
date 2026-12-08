@@ -49,10 +49,13 @@ enum SpokenRoute {
 
     /// One route call, metered on the spoken day meter. Nil (no call made at the day limit; an error; a timeout; a
     /// junk answer): the caller uses the fallback. `done` runs where `call` delivers (the live call: the main queue).
-    static func decide(_ words: String, spend: SpokenSpend = SpokenSpend(), call: Call = live,
+    /// Round 18 (F3): `cue` shows the thinking cue when the call starts and removes it when the answer or the fallback comes.
+    static func decide(_ words: String, spend: SpokenSpend = SpokenSpend(), cue: RouteCue? = nil, call: Call = live,
                        done: @escaping (RouteLabel?) -> Void) {
         guard SpokenLimits.gate(wide: false, spentToday: spend.today) == .run else { return done(nil) }
+        let mine = cue?.begin()
         call(prompt(words), system, timeout) { result in
+            cue?.end(mine)
             switch result {
             case .success(let r):
                 spend.add(SpokenLimits.charge(cost: r.costUSD, estimate: estimateUSD, review: 0))
@@ -72,5 +75,30 @@ enum SpokenRoute {
             case .failure(let e): done(.failure(e))
             }
         }
+    }
+}
+
+/// Round 18 (F3): the thinking cue while the route model call runs: the same pill and orb the tool loop shows, with the
+/// same words. `show` and `hide` are injected (the app wires them to the voice pill; a test counts them). A token keeps an
+/// old call from removing the cue of a newer one.
+final class RouteCue {
+    private let show: () -> Void
+    private let hide: () -> Void
+    private var token = 0
+    private var active = false
+    init(show: @escaping () -> Void, hide: @escaping () -> Void) { self.show = show; self.hide = hide }
+
+    /// The call starts: show the cue, return this call's token.
+    func begin() -> Int {
+        token += 1
+        if !active { active = true; show() }
+        return token
+    }
+    /// The call ended (the label, or the fallback): hide the cue, but only when this token is still the newest.
+    /// No token (a newer press supersedes the call): hide it at once.
+    func end(_ mine: Int? = nil) {
+        guard active, mine == nil || mine == token else { return }
+        active = false
+        hide()
     }
 }
