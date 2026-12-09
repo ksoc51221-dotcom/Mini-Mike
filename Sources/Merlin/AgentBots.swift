@@ -545,6 +545,25 @@ final class AgentBots: ObservableObject {
         return (nil, pool.start(task, name: nil, botID: nil, options: o))
     }
 
+    /// R1 (fault 1): the quick loop's two hand-off tools (main.swift `runAgent`). The job gets the user's OWN words for its
+    /// "in your words" checks: on a joined run `text` also holds Merlin's question, so `ownWords` (task + answer) wins.
+    /// `bots` and `pool` are read when the tool is called. `onOther`: the "<name> is on it…" line for a non-default agent.
+    static func wireQuickHandoff(_ tools: AgentTools, text: String, ownWords: String?, bots: @escaping () -> AgentBots?,
+                                 pool: @escaping () -> AgentPool?, onOther: @escaping (String) -> Void) {
+        let words = ownWords ?? text
+        tools.startAgent = { [weak tools] task in
+            handoff(task, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: bots(), pool: pool())
+        }
+        // Round 17, slice C: the loop may hand the task to a fitting existing agent (named from AGENTS, resolved here).
+        tools.startAgentTo = { [weak tools] task, name in
+            let r = handoffRun(task, agent: name, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
+                               bots: bots(), pool: pool())
+            // Repair C1-3: only when the job really started, and never a second "Merlin is on it…".
+            if let who = r.started, who != AgentBot.defaultName { onOther(onItLine(who)) }
+            return r.line
+        }
+    }
+
     /// Repair C3: the starter of a routine made in a hand-off run, read NOW: its rules and lost-rules state. A starter that
     /// is gone falls back to the default agent's current rules; with no default agent either, every risky step asks.
     /// Nil: no starter (a typed chat's routine, an older file).

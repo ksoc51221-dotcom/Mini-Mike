@@ -595,6 +595,7 @@ extension FeatureTests {
         agentR18F3CueChecks(check)
         agentR18F4RouteChecks(check)
         agentR18F5RetryChecks(check)
+        agentR19R1Checks(check)
         agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
@@ -10274,5 +10275,128 @@ extension FeatureTests {
         check("r18f5: the wide prompt says no-task words get only a question ending with \"?\", never a note about its instructions",
               wp.contains("Words that name no task: your whole reply is the question to the user") && wp.contains("ending with \"?\"")
               && wp.contains("never a note about your instructions") && !wp.contains("ONE short question"))
+    }
+}
+
+// MARK: - Round 19, R1: three faults. (1) A joined run's hand-off carries the user's own words, not Merlin's question.
+// (2) The route model's thinking cue does not hide another run's line. (3) A spoken note stops at the spoken day limit.
+// Stand-ins only: no real send, no model call, no window.
+extension FeatureTests {
+    static func agentR19R1Checks(_ check: (String, Bool) -> Void) {
+        let srcDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        func source(_ f: String) -> String { (try? String(contentsOf: srcDir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
+        let mainSrc: String = source("main.swift")
+        let voiceSrc: String = source("Voice.swift")
+        func pump(_ done: () -> Bool, _ limit: TimeInterval = 10) {
+            let end = Date().addingTimeInterval(limit)
+            while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        }
+
+        // MARK: (1) Hand-off words
+        AgentDialog.hidden = true
+        defer { AgentDialog.hidden = false }
+        let suite = "merlin.r19r1"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        d.set(Data("[]".utf8), forKey: DockAppStore.defaultsKey)
+        let ws = FakeAgentWorkspace()
+        let runner = ActionRunner(dock: DockAppStore(defaults: d, workspace: ws), installed: { ws.apps }, openApp: { _ in true },
+                                  quitApp: { _ in true }, confirm: { _ in false }, music: { _ in true }, currentTrack: { nil },
+                                  isStarred: { _ in false }, star: { _ in }, timers: TimerStore(defaults: d, schedule: { _, _, _, _ in }, unschedule: { _ in }),
+                                  routines: { [] }, songs: { [] })
+        final class Log { var warnings: [String?] = []; var sends = 0 }
+        let log = Log()
+        let msg = MessagesBackend(send: { _, _ in log.sends += 1; return AgentToolResult(text: "Sent.", isError: false) },
+                                  confirm: { _, _, w in log.warnings.append(w); return false })
+        let mail = MailBackend(read: { _, _ in AgentToolResult(text: "", isError: true) }, compose: { _, _ in AgentToolResult(text: "", isError: true) },
+                               confirmSend: { _, _ in false })
+        let wa = WhatsAppBackend(open: { _ in AgentToolResult(text: "", isError: true) }, confirm: { _, _, _, _ in false })
+        func newTools() -> AgentTools {
+            let t = AgentTools(runner: runner, confirmScript: { _, _ in false },
+                               runScript: { _, _ in AgentToolResult(text: "must not run", isError: true) }, trackTitle: { _ in nil },
+                               mail: mail, messages: msg, whatsapp: wa)
+            t.confirmData = { _, _ in false }
+            return t
+        }
+        let pool = AgentPool(profile: .worker, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in },
+                             spend: AgentSpend(defaults: d), store: d)
+        let number = "+14155550123"
+        pool.makeRunner = { _ in
+            FakeAgentRunner(script: { _, t in
+                _ = t.call("message_send", ["to": number, "text": "The report is on its way"])
+                return "done"
+            })
+        }
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        let question = "Should I write it to \(number) now?"
+        let t0 = Date()
+        /// One joined spoken run, as main.swift builds it, handed off with the real wiring; the warning its send got.
+        func handOff(pending: String, answer: String) -> (joined: String?, own: String, warning: String??) {
+            let joined: String? = AgentRequest.followUpTask(pending: pending, asked: t0, answer: answer, now: t0.addingTimeInterval(5),
+                                                            context: ctx, question: question)
+            let own: String = AgentRequest.followUpWords(pending: pending, answer: answer)
+            let qt = newTools()
+            qt.request = joined ?? ""
+            qt.userWords = own
+            AgentBots.wireQuickHandoff(qt, text: joined ?? "", ownWords: own, bots: { nil }, pool: { pool }, onOther: { _ in })
+            log.warnings = []
+            _ = qt.startAgent?("send the report")
+            pump({ pool.jobs.isEmpty })
+            return (joined, own, log.warnings.first)
+        }
+        let a = handOff(pending: "send the report", answer: "yes")
+        let aJoined: Bool = a.joined?.contains(number) == true
+        let aOwnClean: Bool = !a.own.contains("4155550123")
+        check("r19r1 fault 1: the test is real: 'yes' joins, the joined prompt holds the number, the user's own words do not",
+              aJoined && aOwnClean)
+        let aWarning: String? = a.warning ?? nil
+        let aWarned: Bool = aWarning == "Check the number: \(number) is not in your words."
+        check("r19r1 fault 1: a hand-off of a joined run: a number only in Merlin's question gets the 'not in your words' warning (got \(String(describing: a.warning)))",
+              aWarned)
+        let b = handOff(pending: "send the report to \(number)", answer: "yes")
+        let bAsked: Bool = b.warning != nil
+        let bWarning: String? = b.warning ?? nil
+        check("r19r1 fault 1: a number in the user's own words gets no warning on the hand-off (got \(String(describing: b.warning)))",
+              bAsked && bWarning == nil && b.joined != nil)
+        let noSend: Bool = log.sends == 0
+        let wired: Bool = mainSrc.contains("AgentBots.wireQuickHandoff(tools, text: text, ownWords: ownWords,")
+            && !mainSrc.contains("words: text,")
+        check("r19r1 fault 1: nothing was sent; main.swift hands off through the tested wiring only", noSend && wired)
+
+        // MARK: (2) The route cue is not talking
+        let cue: String = AgentLoop.onItLine
+        let cueOnly: Bool = !VoiceController.talking(.working(cue), cue: cue)
+        check("r19r1 fault 2: while only the route cue shows, Merlin is not talking (another run's line or question shows)", cueOnly)
+        let listen: Bool = VoiceController.talking(.listening, cue: cue)
+        let transcribe: Bool = VoiceController.talking(.working("Transcribing…"), cue: cue)
+        let noCue: Bool = VoiceController.talking(.working(cue), cue: nil)
+        let message: Bool = !VoiceController.talking(.message("Done."), cue: nil)
+        check("r19r1 fault 2: listening and turning a press into text still count as talking; a message does not",
+              listen && transcribe && noCue && message)
+        let cueWired: Bool = voiceSrc.contains("var isTalking: Bool { Self.talking(phase, cue: cueLine) }")
+            && voiceSrc.contains("cueLine = line")
+        check("r19r1 fault 2: isTalking reads the tested rule; the thinking cue sets its line", cueWired)
+
+        // MARK: (3) The spoken note's day gate
+        final class Note { var said: [String] = []; var runs = 0 }
+        let full = Note()
+        VoiceNote.startSpoken("make this a note of a list of SUVAT equations", spentToday: SpokenLimits.dayUSD,
+                              say: { full.said.append($0) }, run: { _ in full.runs += 1; return "Wrote the note." })
+        pump({ false }, 0.5)
+        let fullSaid: [String] = full.said
+        let fullRuns: Int = full.runs
+        check("r19r1 fault 3: at the day limit a spoken note says the limit line and makes no model call (said \(fullSaid), runs \(fullRuns))",
+              fullSaid == [SpokenLimits.dayLine] && fullRuns == 0)
+        let under = Note()
+        VoiceNote.startSpoken("make this a note of a list of SUVAT equations", spentToday: 0.10,
+                              say: { under.said.append($0) }, run: { _ in under.runs += 1; return "Wrote the note." })
+        pump({ under.said.count >= 2 })
+        let underSaid: [String] = under.said
+        let underRuns: Int = under.runs
+        check("r19r1 fault 3: under the limit the note runs once, as before (said \(underSaid))",
+              underSaid == ["Writing the note…", "Wrote the note."] && underRuns == 1)
+        let noteWired: Bool = mainSrc.contains("VoiceNote.startSpoken(text, spentToday: spokenSpend.today)")
+        check("r19r1 fault 3: main.swift starts a spoken note through the gated step", noteWired)
     }
 }

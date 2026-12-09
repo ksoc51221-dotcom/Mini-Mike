@@ -256,11 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && VoiceNote.parse(text) != nil:
             // "Hey Merlin, make this a note of a list of SUVAT equations": Merlin writes the note (5 to 20 s).
             pendingSpoken = nil
-            voice.say("Writing the note…")
-            Task { [weak self] in
-                let line = await VoiceNote.live(text) ?? "I couldn't write that note."
-                await MainActor.run { self?.voice.say(line) }
-            }
+            // R1: the note is charged on the spoken meter, so the same day gate stops it with the limit line.
+            VoiceNote.startSpoken(text, spentToday: spokenSpend.today) { [weak self] line in self?.voice.say(line) }
             return
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && AgentBots.shared?.route(text) != nil:
             // "ask Physics tutor to …": that agent takes it, in its own chat.
@@ -352,17 +349,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentBots.applyQuickRules(tools, bots: AgentBots.shared) // repair 2, R1: the default agent's rules
         // A long task with no agent named goes to the default agent "Merlin" (its chat in the Agents window).
         // The job is attended: Merlin's own words and this run's marks go with it (`AgentBots.handoff`).
-        tools.startAgent = { [weak self, weak tools] task in
-            AgentBots.handoff(task, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: AgentBots.shared, pool: self?.agents)
-        }
-        // Round 17, slice C: the loop may hand the task to a fitting existing agent (named from AGENTS, resolved here).
-        tools.startAgentTo = { [weak self, weak tools] task, name in
-            let r = AgentBots.handoffRun(task, agent: name, words: text, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
-                                         bots: AgentBots.shared, pool: self?.agents)
-            // Repair C1-3: only when the job really started, and never a second "Merlin is on it…".
-            if let who = r.started, who != AgentBot.defaultName { report(AgentBots.onItLine(who)) }
-            return r.line
-        }
+        // Round 17, slice C: `start_agent_to` may name a fitting existing agent. R1: the hand-off gets the user's own words.
+        AgentBots.wireQuickHandoff(tools, text: text, ownWords: ownWords, bots: { AgentBots.shared },
+                                   pool: { [weak self] in self?.agents }, onOther: report)
         report(AgentLoop.onItLine) // Round 17: the line names who took the task (the default agent, Merlin)
         agent.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
             if let self, !self.agent.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)

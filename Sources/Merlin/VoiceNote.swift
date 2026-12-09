@@ -161,6 +161,19 @@ enum VoiceNote {
         }
     }
 
+    /// R1 (fault 3): a spoken "make a note of …" (main.swift). The note's model call goes on the spoken day meter, so the
+    /// same day gate as a short command stops it: at the limit the user hears the limit line and nothing runs.
+    /// `say` is called on the main queue. `run`: the note maker (a stand-in in tests).
+    static func startSpoken(_ spoken: String, spentToday: Double, say: @escaping (String) -> Void,
+                            run: @escaping (String) async -> String? = { await live($0) }) {
+        if case .refuse(let line) = SpokenLimits.gate(wide: false, spentToday: spentToday) { return say(line) }
+        say("Writing the note…")
+        Task {
+            let line = await run(spoken) ?? "I couldn't write that note."
+            await MainActor.run { say(line) }
+        }
+    }
+
     /// The one-line hook for the routing code: nil when the words are not a make-a-note request, otherwise the line to say.
     static func live(_ spoken: String) async -> String? {
         guard let request = parse(spoken) else { return nil }

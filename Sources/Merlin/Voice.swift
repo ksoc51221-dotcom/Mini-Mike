@@ -329,6 +329,7 @@ final class VoiceController: ObservableObject {
 
     func dismiss() {
         session += 1
+        cueLine = nil
         dictation?.cancel()
         dictation = nil
         held = false
@@ -339,12 +340,20 @@ final class VoiceController: ObservableObject {
 
     /// One line of result for a command that acted ("Opened Microeconomics terms"). It hides by itself, like any message.
     /// Listening or turning a new press into text: a late result line must not cover it.
-    var isTalking: Bool {
+    var isTalking: Bool { Self.talking(phase, cue: cueLine) }
+
+    /// R1 (fault 2): listening, or turning a press into text. The route model's thinking cue (`cue`, F3) is not talking:
+    /// another run's last line or question shows over it (`endThinking` then leaves that line alone).
+    static func talking(_ phase: Phase, cue: String?) -> Bool {
         switch phase {
-        case .listening, .working: return true
+        case .working(let line): return cue == nil || line != cue
+        case .listening: return true
         default: return false
         }
     }
+
+    /// The line the thinking cue shows while it is up (nil when no cue).
+    private var cueLine: String?
 
     func say(_ line: String) {
         hideWork?.cancel()
@@ -354,12 +363,14 @@ final class VoiceController: ObservableObject {
     /// Round 18 (F3): the thinking cue while a route model call runs: the working orb with the tool loop's own line.
     func thinking(_ line: String) {
         hideWork?.cancel()
+        cueLine = line
         phase = .working(line)
         pill.show()
     }
 
     /// Removes that cue, only if it still shows (a new press, a result line or an error is never covered).
     func endThinking(_ line: String) {
+        cueLine = nil
         guard phase == .working(line) else { return }
         phase = .idle
         pill.hide(after: 0)
