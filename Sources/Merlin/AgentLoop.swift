@@ -173,21 +173,8 @@ enum AgentRequest {
             if !howTo && own && !thing && !chatOpen { return .undecided }
             return howTo || !macThing ? .talk : .undecided
         }
-        // A clear order form: an order verb first (after any polite opener), "you should/could/can/must <order verb>",
-        // or "I would like you to <order verb>".
-        let youOrder = first == "you" && words.count > 2 && ["should", "could", "can", "must"].contains(words[1]) && orderVerbs.contains(words[2])
-        let likeYou = ["i", "would", "like", "you", "to"]
-        let wouldLike = all.starts(with: likeYou) && all.count > likeYou.count && orderVerbs.contains(all[likeYou.count])
         // A chat is open and nothing names a Mac thing: the words are about its answer ("make it shorter", "go on").
-        // Round 18 (R2): except an order or a wish that does not point back at the answer: a polite opener ("can you",
-        // "I'd like you to"; a lone "please" is dropped by `normalize`), "you should/could …", or an order verb about the user's own things ("remind
-        // me …", "turn off my …"), at least three words after the opener and no word that points back ("it", "that",
-        // "this", "above"): the route model decides (its failure keeps the words in the chat, `decided`).
-        if chatOpen && !thing {
-            let back = words.contains { pointing.contains($0) && !["my", "i", "me", "mine", "i'm"].contains($0) }
-            let shape = opener || youOrder || wouldLike || (orderVerbs.contains(first) && own)
-            if !(shape && !back && words.count >= 3) { return .talk }
-        }
+        if chatOpen && !thing { return .talk }
         // Talk verbs, maths and wording verbs, "tell me", "work out", "list … of", a how-to or a meaning: talk when no
         // Mac thing is named ("explain elasticity", "solve 2x plus 3 equals 7", "show me how to integrate").
         if !thing {
@@ -199,7 +186,11 @@ enum AgentRequest {
             if [" how to ", " what it means ", " what that means ", " meaning of ", " me how ", " me what ", " me why "]
                 .contains(where: joined.contains) { return .talk }
         }
-        // A clear order form with a Mac thing (`youOrder`, `wouldLike` above).
+        // A clear order form with a Mac thing: an order verb first (after any polite opener), "you should/could/can/must
+        // <order verb>", or "I would like you to <order verb>".
+        let youOrder = first == "you" && words.count > 2 && ["should", "could", "can", "must"].contains(words[1]) && orderVerbs.contains(words[2])
+        let likeYou = ["i", "would", "like", "you", "to"]
+        let wouldLike = all.starts(with: likeYou) && all.count > likeYou.count && orderVerbs.contains(all[likeYou.count])
         if thing && (orderVerbs.contains(first) || youOrder || wouldLike) { return .act }
         return .undecided
     }
