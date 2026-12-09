@@ -596,6 +596,7 @@ extension FeatureTests {
         agentR18F4RouteChecks(check)
         agentR18F5RetryChecks(check)
         agentR19R1Checks(check)
+        agentR18R2ChatOrderChecks(check)
         agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
         let counted = tools(), okBefore = counted.okCalls
@@ -10398,5 +10399,41 @@ extension FeatureTests {
               underSaid == ["Writing the note…", "Wrote the note."] && underRuns == 1)
         let noteWired: Bool = mainSrc.contains("VoiceNote.startSpoken(text, spentToday: spokenSpend.today)")
         check("r19r1 fault 3: main.swift starts a spoken note through the gated step", noteWired)
+    }
+
+    /// Round 18R (R2): with a chat open, an order or a wish that does not point back at the answer reaches the route
+    /// model (it is no longer kept in the chat by the word lists); talk about the chat's answer stays a sure chat.
+    static func agentR18R2ChatOrderChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        let orders: [String] = ["can you switch off the notification sounds", "please switch my alerts off for the evening",
+                                "remind me to pack my gym bag tonight", "turn off my alerts please",
+                                "you could switch my banners off now", "I'd like you to quieten the pop-ups for an hour"]
+        let undecided: [String] = orders.filter { AgentRequest.verdict($0, chatOpen: true, context: ctx) != .undecided }
+        check("r18r2: with a chat open, an order or a wish reaches the route model: \(undecided)", undecided.isEmpty)
+        let act: (String) -> RouteLabel? = { _ in .act }
+        let notWide: [String] = orders.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: act) != .wide }
+        check("r18r2: with a chat open, an order the model labels ACT goes wide: \(notWide)", notWide.isEmpty)
+        let fail: (String) -> RouteLabel? = { _ in nil }
+        let notChat: [String] = orders.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: fail) != .chat }
+        check("r18r2: with a chat open, a failed route call keeps the order in the chat: \(notChat)", notChat.isEmpty)
+        let talk: [String] = ["make the second part shorter", "go on please", "please keep going", "do the next one",
+                              "explain the last step again", "why", "why did you pick that one?", "that makes me a bit sad",
+                              "I think you are wrong about the dates", "can you put it in simpler words",
+                              "could you give me one more example", "can you tell me more about the treaty",
+                              "start again from the top", "open the second chapter summary", "I love this answer",
+                              "rewrite the opening line for me", "show it as a table", "turn that into flashcards"]
+        var asked: [String] = []
+        let spy: (String) -> RouteLabel? = { asked.append($0); return .act }
+        let leaked: [String] = talk.filter { AgentRequest.verdict($0, chatOpen: true, context: ctx) != .talk }
+        check("r18r2: with a chat open, talk about its answer is a sure talk verdict: \(leaked)", leaked.isEmpty)
+        let notChatTalk: [String] = talk.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: spy) != .chat }
+        check("r18r2: with a chat open, talk stays in the chat with no model call: \(notChatTalk) asked \(asked)",
+              notChatTalk.isEmpty && asked.isEmpty)
+        // Chat closed: unchanged (these orders were already model cases; a sure question stays talk).
+        let closed: [String] = orders.filter { AgentRequest.verdict($0, chatOpen: false, context: ctx) != .undecided }
+        check("r18r2: with no chat open, the same orders still reach the route model: \(closed)", closed.isEmpty)
+        let whyClosed: Bool = AgentRequest.verdict("why did you pick that one?", chatOpen: false, context: ctx) == .talk
+        let shorterClosed: Bool = AgentRequest.verdict("make the second part shorter", chatOpen: false, context: ctx) == .undecided
+        check("r18r2: with no chat open, talk verdicts are unchanged", whyClosed && shorterClosed)
     }
 }
