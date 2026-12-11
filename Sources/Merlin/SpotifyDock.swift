@@ -52,8 +52,25 @@ struct LiveSpotifyBackend: SpotifyBackend {
     static let bundleID = "com.spotify.client"
     static let delimiter = "\u{1F}"
 
+    /// Runs one script: its text value and the error number (nil: no error).
+    typealias ScriptRunner = (String) -> (value: String?, error: Int?)
+    /// Seams for the tests (nil: the real Apple Event, process list and hidden launch). A test that sets them sends no
+    /// real event and starts no app.
+    var runScript: ScriptRunner? = nil
+    var running: (() -> Bool)? = nil
+    var launcher: (() -> Void)? = nil
+    var installed: (() -> Bool)? = nil
+
+    private func run(_ source: String) -> (value: String?, error: Int?) {
+        if let runScript { return runScript(source) }
+        var error: NSDictionary?
+        let value = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue
+        return (value, (error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue)
+    }
+
     func isRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).isEmpty
+        if let running { return running() }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).isEmpty
     }
 
     /// The poll script. Constant: nothing from outside goes into it. The names are long on purpose: `st` is an
@@ -70,11 +87,8 @@ struct LiveSpotifyBackend: SpotifyBackend {
 
     func fetch() -> SpotifyState {
         guard isRunning() else { return .notRunning }
-        var error: NSDictionary?
-        let result = NSAppleScript(source: Self.fetchSource)?.executeAndReturnError(&error).stringValue
-        if let code = (error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue {
-            return code == -1743 ? .denied : .stopped
-        }
+        let (result, code) = run(Self.fetchSource)
+        if let code { return code == -1743 ? .denied : .stopped }
         return Self.parse(result)
     }
 
@@ -112,10 +126,14 @@ struct LiveSpotifyBackend: SpotifyBackend {
         }
     }
 
-    func isInstalled() -> Bool { NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) != nil }
+    func isInstalled() -> Bool {
+        if let installed { return installed() }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) != nil
+    }
 
     /// `activates = false` and `hides = true`: Spotify starts with no window in front. Never in a test run.
     func launchHidden() {
+        if let launcher { if !isRunning() { launcher() }; return }
         guard !LiveURLOpener.blocked, !isRunning(),
               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) else { return }
         let config = NSWorkspace.OpenConfiguration()
@@ -127,17 +145,19 @@ struct LiveSpotifyBackend: SpotifyBackend {
 
     func send(_ command: SpotifyCommand) {
         guard isRunning(), let source = Self.source(for: command) else { return }
-        var error: NSDictionary?
-        _ = NSAppleScript(source: source)?.executeAndReturnError(&error)
+        _ = run(source)
     }
 }
 
 // MARK: - Focus guard (a song from the mini player never brings Spotify to the front)
 
 /// Spotify brings itself to the front when it gets `play track` (Merlin's script has no `activate`). The guard notes the
-/// front app before the command. If Spotify comes to the front in the next `window` seconds, the guard hides Spotify
-/// (macOS then fronts the app that was in front) and asks that app to come back. It does not rely on `activate()` alone:
-/// macOS 14 ignores `activate()` from an app that is not in front (Merlin's dock is not), and that was the fault.
+/// front app at the click and then LOOKS at the front app every `poll` seconds, on its own queue (not the main thread:
+/// live, the main thread was up to 1.7 s late after a pick, and a repair queued there came that late). Whenever Spotify
+/// is in front, it hides Spotify and gives the front back to the app in front before, again and again if Spotify comes
+/// back (no repair count; `ceiling` bounds it). It runs at least `window` seconds after the last `play track` (seen live:
+/// a cold Spotify came forward 3.2 s after the send, after the old 2 s guard had ended), then ends once Spotify has stayed
+/// out of the front for `quiet` seconds. One front app per pick: a later send (the cold start's retry) never notes a new one.
 /// After a give-back, a third app can take the front late (macOS fronts "the next app" after the hide): within
 /// `reclaimWindow` the guard gives the front back once more, unless the user clicked or typed since the give-back.
 /// Cost: Spotify can show for a moment, and a Spotify window that was open behind other apps is hidden too.
@@ -159,7 +179,7 @@ enum SpotifyFocusGuard {
         case reclaim(to: pid_t)
     }
 
-    /// The app that just came to the front, as the guard sees it.
+    /// The app in front, as the guard sees it.
     enum Activated: Equatable {
         case spotify
         /// The app that was in front before the command (its own return after a give-back).
@@ -168,42 +188,65 @@ enum SpotifyFocusGuard {
         case other
     }
 
-    /// How long after the command a Spotify activation still counts as caused by it (the guard listens all this time).
-    static let window: TimeInterval = 2
-    /// At most this many repairs for one command (Spotify can come forward twice; never a fight with the user).
-    static let maxRepairs = 3
-    /// When the log notes the front app after the command.
-    static let checkpoints: [TimeInterval] = [0.1, 0.5, 1.5]
-    /// A third app that comes to the front at most this long after a give-back is taken back from (seen live: WhatsApp at
-    /// +0.53 s after Chrome got the front back at +0.28 s). Later, it counts as the user's own switch.
-    static let reclaimWindow: TimeInterval = 1
-    /// A click or key this much (or more) after the give-back is the user's own: no reclaim (Spotify is still given back:
-    /// a double click on a row or typing during a cold start must not switch the guard off).
-    static let inputSlack: TimeInterval = 0.05
+    /// The guard's times (shorter in the tests).
+    struct Timing: Equatable {
+        /// The guard runs at least this long after the last `play track`.
+        var window: TimeInterval = 6
+        /// After `window`, it ends once Spotify has been out of the front this long.
+        var quiet: TimeInterval = 1.5
+        /// It always ends this long after the last `play track` (never a long fight with the user).
+        var ceiling: TimeInterval = 12
+        /// How often it looks at the front app.
+        var poll: TimeInterval = 0.02
+        /// Spotify still in front this long after a give-back: give it back again.
+        var repairGap: TimeInterval = 0.08
+        /// A third app in front at most this long after a give-back is taken back from (seen live: WhatsApp at +0.53 s
+        /// after Chrome got the front back at +0.28 s). Later, it counts as the user's own switch.
+        var reclaimWindow: TimeInterval = 1
+        /// The workspace open is tried this long after `activate()`, if the app in front before is still not in front.
+        var fallbackDelay: TimeInterval = 0.08
+        static let live = Timing()
+    }
 
-    /// The repair for an app that just came to the front, with Spotify or not (`repairs` done so far, `sinceRepair` since
-    /// the last one, nil before the first). A real click or key since the last give-back (`userInput`) stops the reclaim.
+    /// At most this many reclaims (third apps) for one pick. Spotify itself is always given back.
+    static let maxReclaims = 3
+    /// A click or key this much (or more) after a mark is the user's own (see `userActed`).
+    static let inputSlack: TimeInterval = 0.05
+    /// A click or key this long (or more) after the last `play track`, then Spotify in front: the user's own switch to
+    /// Spotify; the guard ends. (A double click on a row is sooner.)
+    static let userSwitchAfter: TimeInterval = 0.5
+
+    /// The repair for the app now in front (`reclaims` done so far, `sinceRepair` since the last give-back, nil before the
+    /// first). Spotify is always given back. A real click or key since the last give-back (`userInput`) stops a reclaim.
     static func step(_ before: Before, activated: Activated, sinceRepair: TimeInterval?, userInput: Bool,
-                     repairs: Int) -> Repair {
-        guard !before.spotifyWasFront, repairs < maxRepairs else { return .none }
+                     reclaims: Int, timing: Timing = .live) -> Repair {
+        guard !before.spotifyWasFront else { return .none }
         switch activated {
         case .spotify:
             return .giveBack(to: before.front)
         case .before:
             return .none
         case .other:
-            guard !userInput, let pid = before.front, let since = sinceRepair, since >= 0, since <= reclaimWindow else { return .none }
+            guard reclaims < maxReclaims, !userInput, let pid = before.front, let since = sinceRepair,
+                  since >= 0, since <= timing.reclaimWindow else { return .none }
             return .reclaim(to: pid)
         }
     }
 
-    /// The repair for an app that just came to the front (the first activation after arming, no input).
+    /// The repair for an app that just came to the front (the first one after arming, no input).
     static func repair(_ before: Before, activatedIsSpotify: Bool) -> Repair {
-        step(before, activated: activatedIsSpotify ? .spotify : .other, sinceRepair: nil, userInput: false, repairs: 0)
+        step(before, activated: activatedIsSpotify ? .spotify : .other, sinceRepair: nil, userInput: false, reclaims: 0)
     }
 
-    /// The user clicked or typed after a moment `sinceMark` seconds ago (the give-back): the newest click or key
-    /// (`lastInputAgo` seconds ago) is newer than it.
+    /// The guard ends: `sinceSend` seconds after the last `play track` (or after arming for a cold start, with `extra`
+    /// seconds more for the launch), with Spotify out of the front for `spotifyOutFor` seconds.
+    static func shouldEnd(sinceSend: TimeInterval, extra: TimeInterval = 0, spotifyOutFor: TimeInterval,
+                          timing: Timing = .live) -> Bool {
+        sinceSend >= timing.ceiling + extra || (sinceSend >= timing.window + extra && spotifyOutFor >= timing.quiet)
+    }
+
+    /// The user clicked or typed after a moment `sinceMark` seconds ago: the newest click or key (`lastInputAgo` seconds
+    /// ago) is newer than it.
     static func userActed(sinceMark: TimeInterval, lastInputAgo: TimeInterval) -> Bool {
         lastInputAgo + inputSlack < sinceMark
     }
@@ -218,7 +261,7 @@ enum SpotifyFocusGuard {
 
 /// Watches one command's focus (a fake in the tests: nothing here touches a real app there).
 protocol SpotifyFocusKeeping: AnyObject {
-    /// Called on the main thread just before `play track` is sent: guard for `SpotifyFocusGuard.window` seconds.
+    /// Called on the main thread just before `play track` is sent: guard until `window` seconds after it.
     func keepFocus()
     /// Guard for `seconds` (a cold start of Spotify for a song). A call while the guard is on keeps the first front app
     /// and only moves the end.
@@ -232,135 +275,322 @@ extension SpotifyFocusKeeping {
     func release() {}
 }
 
-/// The live guard: one `NSWorkspace` activation observer for `SpotifyFocusGuard.window` seconds after each song.
-/// Each song writes a few lines to `~/Library/Logs/Merlin/spotify-focus.log` (app bundle IDs and times only).
-final class LiveSpotifyFocus: SpotifyFocusKeeping {
-    static let logger = Logger(subsystem: "com.kien.merlin", category: "spotify")
-    private var observer: NSObjectProtocol?
-    private var token = 0
+/// What the guard reads and does on the Mac. `live` is the real one; the tests pass a fake desk.
+struct SpotifyDesk {
+    struct App: Equatable {
+        var pid: pid_t
+        var name: String
+        var isSpotify: Bool
+    }
+    /// The app in front now. Called off the main thread.
+    var front: () -> App?
+    /// Hides Spotify; the result of `hide()` (false: Spotify was not running or said no).
+    var hideSpotify: () -> Bool
+    /// `activate()` on that app; its result.
+    var activate: (pid_t) -> Bool
+    /// Opens that app through the workspace (front). False: no such app.
+    var reopen: (pid_t) -> Bool
+    /// That app shows a normal window on screen.
+    var hasWindow: (pid_t) -> Bool
+    /// Seconds since the newest click or key.
+    var lastInputAgo: () -> TimeInterval
+    /// The front app noted at the click (nil: `front`). Live: `frontmostApplication` only (read on the main thread, fresh
+    /// there): a Spotify window on top behind another app in front must not count as "Spotify was in front".
+    var baseline: (() -> App?)? = nil
 
-    private var armedUntil = Date.distantPast
-    private var before: SpotifyFocusGuard.Before?
-    private var repairs = 0
-    private var armedAt = Date()
-    private var lastRepairAt: Date?
-
-    func keepFocus() { keepFocus(for: SpotifyFocusGuard.window) }
-
-    func keepFocus(for seconds: TimeInterval) {
-        let ws = NSWorkspace.shared
-        token += 1
-        let mine = token
-        if observer == nil || Date() >= armedUntil {
-            // A new guard: note the front app now.
-            let front = ws.frontmostApplication
-            before = SpotifyFocusGuard.Before(front: front?.processIdentifier,
-                                              spotifyWasFront: front?.bundleIdentifier == LiveSpotifyBackend.bundleID)
-            repairs = 0
-            armedAt = Date()
-            lastRepairAt = nil
-            Self.write("armed; front before: \(Self.name(front))")
-            if let observer { ws.notificationCenter.removeObserver(observer) }
-            observer = ws.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
-                                                         queue: .main) { [weak self] note in self?.activated(note) }
-        } else {
-            Self.write("still armed; the front before stays \(before?.front.map(String.init) ?? "none")")
-        }
-        armedUntil = Date().addingTimeInterval(seconds)
-        for t in SpotifyFocusGuard.checkpoints where t < seconds {
-            DispatchQueue.main.asyncAfter(deadline: .now() + t) {
-                Self.write("+\(t) s: front is \(Self.name(NSWorkspace.shared.frontmostApplication))")
+    static let live = SpotifyDesk(
+        front: {
+            let spotify = NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).first
+            // `frontmostApplication` can be stale off the main thread; Spotify's window on top of the others counts too.
+            if let spotify, topWindowOwner() == spotify.processIdentifier {
+                return App(pid: spotify.processIdentifier, name: "Spotify", isSpotify: true)
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.stop(mine) }
-    }
-
-    func release() {
-        guard observer != nil else { return }
-        Self.write("released (Open Spotify)")
-        token += 1
-        stop(token)
-    }
-
-    private func activated(_ note: Notification) {
-        guard let before else { return }
-        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-        let kind: SpotifyFocusGuard.Activated = app?.bundleIdentifier == LiveSpotifyBackend.bundleID ? .spotify
-            : (app?.processIdentifier != nil && app?.processIdentifier == before.front ? .before : .other)
-        let t = String(format: "%.2f", Date().timeIntervalSince(armedAt))
-        let input = kind == .other && lastRepairAt.map { userActed(since: $0) } == true
-        let repair = SpotifyFocusGuard.step(before, activated: kind, sinceRepair: lastRepairAt.map { Date().timeIntervalSince($0) },
-                                            userInput: input, repairs: repairs)
-        switch repair {
-        case .none:
-            Self.write("+\(t) s: \(Self.name(app)) came to the front; no repair\(input ? " (user input since the give-back)" : "")")
-            return
-        case .giveBack(let pid):
-            Self.write("+\(t) s: Spotify came to the front; hide it, give the front back to pid \(pid.map(String.init) ?? "none")")
-            Self.logger.notice("spotify focus: Spotify came to the front after play track; hidden, front given back")
-            // Hiding works from a background app; macOS then fronts the next app (often the one in front before).
-            NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).first?.hide()
-            if let pid { giveFront(to: pid) }
-        case .reclaim(let pid):
-            Self.write("+\(t) s: \(Self.name(app)) took the front right after the give-back; give it back to pid \(pid)")
-            giveFront(to: pid)
-        }
-        repairs += 1
-        lastRepairAt = Date()
-    }
-
-    /// A real click or key since `mark` (no permission needed to read the time of the last event).
-    private func userActed(since mark: Date) -> Bool {
-        let types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
-        let last = types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
-        return SpotifyFocusGuard.userActed(sinceMark: Date().timeIntervalSince(mark), lastInputAgo: last)
-    }
-
-    /// `activate()` first (macOS 14 can ignore it from a background app); if the app is still not in front a moment
-    /// later, open it through the workspace, which a background app may do.
-    private func giveFront(to pid: pid_t) {
-        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
-        app.activate()
-        let mine = token, asked = Date()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, !app.isTerminated, let url = app.bundleURL else { return }
-            let open = SpotifyFocusGuard.shouldOpen(frontIsBefore: NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                                                    beforeHasWindow: Self.hasOnScreenWindow(pid),
-                                                    stillGuarding: mine == self.token && self.observer != nil,
-                                                    userInput: self.userActed(since: asked))
-            guard open else { return }
-            Self.write("activate() was not enough; open \(Self.name(app)) through the workspace")
+            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+            return App(pid: app.processIdentifier, name: app.localizedName ?? app.bundleIdentifier ?? "?",
+                       isSpotify: app.bundleIdentifier == LiveSpotifyBackend.bundleID)
+        },
+        hideSpotify: {
+            NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).first?.hide() ?? false
+        },
+        activate: { pid in NSRunningApplication(processIdentifier: pid)?.activate() ?? false },
+        reopen: { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated, let url = app.bundleURL else { return false }
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             config.addsToRecentItems = false
             config.createsNewApplicationInstance = false
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
+            return true
+        },
+        hasWindow: { pid in
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            return list.contains { ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
+        },
+        lastInputAgo: {
+            let types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+            return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+        },
+        baseline: {
+            guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+            return App(pid: app.processIdentifier, name: app.localizedName ?? app.bundleIdentifier ?? "?",
+                       isSpotify: app.bundleIdentifier == LiveSpotifyBackend.bundleID)
+        })
+
+    /// The owner of the top normal window on screen (window owner and layer only; no titles, no permission needed).
+    static func topWindowOwner() -> pid_t? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.first { ($0[kCGWindowLayer as String] as? Int) == 0 }?[kCGWindowOwnerPID as String] as? pid_t
+    }
+}
+
+/// The focus log: app NAMES and times around each pick (no song, no title), in the app's own folder
+/// (Application Support/Merlin/spotify-focus.log). At `cap` bytes it moves to `spotify-focus.log.1` (one old file kept).
+final class SpotifyFocusLog {
+    static let cap = 32 * 1024
+    /// `MERLIN_FOCUS_LOG` writes elsewhere (the probe).
+    static let live: SpotifyFocusLog = {
+        if let path = ProcessInfo.processInfo.environment["MERLIN_FOCUS_LOG"], !path.isEmpty {
+            return SpotifyFocusLog(url: URL(fileURLWithPath: path))
+        }
+        return SpotifyFocusLog(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Merlin", isDirectory: true).appendingPathComponent("spotify-focus.log"))
+    }()
+
+    let url: URL
+    let cap: Int
+    private let queue = DispatchQueue(label: "merlin.spotify.focuslog", qos: .utility)
+    init(url: URL, cap: Int = SpotifyFocusLog.cap) { self.url = url; self.cap = cap }
+
+    func write(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let url = url, cap = cap
+        queue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = Data("\(stamp) \(line)\n".utf8)
+            if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size + data.count > cap {
+                let old = url.appendingPathExtension("1")
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: url, to: old)
+            }
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(data); try? h.close()
+            } else {
+                try? data.write(to: url)
+            }
         }
     }
 
-    /// The app shows a normal window on screen (window owner and layer only; no titles, no permission needed).
-    private static func hasOnScreenWindow(_ pid: pid_t) -> Bool {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return list.contains { ($0[kCGWindowOwnerPID as String] as? pid_t) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
+    /// Waits for the lines so far (tests, probe).
+    func flush() { queue.sync {} }
+}
+
+/// The live guard: a timer on its own queue looks at the front app every `timing.poll` seconds while a pick is guarded.
+final class LiveSpotifyFocus: SpotifyFocusKeeping {
+    static let logger = Logger(subsystem: "com.kien.merlin", category: "spotify")
+    let desk: SpotifyDesk
+    let timing: SpotifyFocusGuard.Timing
+    let log: SpotifyFocusLog?
+    private let queue = DispatchQueue(label: "merlin.spotify.focus", qos: .userInteractive)
+    /// hide() and activate() run here, not on `queue`: live, they waited for a stalled main thread (a tick 990 ms late),
+    /// and the guard must keep looking meanwhile.
+    private let actions = DispatchQueue(label: "merlin.spotify.focus.actions", qos: .userInteractive)
+    private var acting = false
+
+    // Only on `queue`.
+    private var timer: DispatchSourceTimer?
+    private var activity: NSObjectProtocol?
+    private var before: SpotifyFocusGuard.Before?
+    private var beforeName = "none"
+    private var armedAt = Date()
+    private var sendAt = Date()
+    private var extra: TimeInterval = 0
+    private var lastFront: pid_t?
+    private var lastRepairAt: Date?
+    private var reclaims = 0
+    private var repairs = 0
+    private var spotifyOutSince: Date?
+    private var spotifyIn: Date?
+    private var spotifyTotal: TimeInterval = 0
+    private var spotifyLongest: TimeInterval = 0
+    private var lastTick: Date?
+    private var maxLate: TimeInterval = 0
+
+    init(desk: SpotifyDesk = .live, timing: SpotifyFocusGuard.Timing = .live, log: SpotifyFocusLog? = .live) {
+        self.desk = desk
+        self.timing = timing
+        self.log = log
     }
 
-    private func stop(_ mine: Int) {
-        guard mine == token, let observer else { return }
-        NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        self.observer = nil
-        armedUntil = .distantPast
+    /// The guard is on (tests).
+    var isGuarding: Bool { queue.sync { timer != nil } }
+
+    func keepFocus() { queue.sync { arm(extra: 0) } }
+
+    func keepFocus(for seconds: TimeInterval) { queue.sync { arm(extra: max(0, seconds - timing.window)) } }
+
+    func release() {
+        queue.sync {
+            guard timer != nil else { return }
+            write("released (Open Spotify)")
+            end()
+        }
     }
 
-    private static func name(_ app: NSRunningApplication?) -> String { app?.bundleIdentifier ?? "none" }
+    private func write(_ line: String) { log?.write(line) }
+    private func t(_ d: Date = Date()) -> String { String(format: "+%.2f s", d.timeIntervalSince(armedAt)) }
 
-    /// `~/Library/Logs/Merlin/spotify-focus.log`; the probe sets `MERLIN_FOCUS_LOG` to write elsewhere.
-    private static let logURL: URL = {
-        if let path = ProcessInfo.processInfo.environment["MERLIN_FOCUS_LOG"], !path.isEmpty { return URL(fileURLWithPath: path) }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Merlin/spotify-focus.log")
-    }()
+    private func arm(extra: TimeInterval) {
+        let now = Date()
+        sendAt = now
+        self.extra = extra
+        guard timer == nil else {
+            write("\(t(now)): play track again; the front before stays \(beforeName)")
+            return
+        }
+        // A new guard: note the front app now (once per pick).
+        let front = (desk.baseline ?? desk.front)()
+        before = SpotifyFocusGuard.Before(front: front?.pid, spotifyWasFront: front?.isSpotify == true)
+        beforeName = front?.name ?? "none"
+        armedAt = now
+        lastFront = front?.pid
+        lastRepairAt = nil
+        reclaims = 0; repairs = 0
+        spotifyOutSince = front?.isSpotify == true ? nil : now
+        spotifyIn = front?.isSpotify == true ? now : nil
+        spotifyTotal = 0; spotifyLongest = 0
+        lastTick = nil; maxLate = 0
+        write("armed; front before: \(beforeName)")
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                         reason: "Spotify focus guard")
+        let source = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        source.schedule(deadline: .now(), repeating: timing.poll, leeway: .milliseconds(2))
+        source.setEventHandler { [weak self] in self?.tick() }
+        timer = source
+        source.resume()
+    }
+
+    private func tick() {
+        guard let before else { return }
+        let now = Date()
+        if let lastTick { maxLate = max(maxLate, now.timeIntervalSince(lastTick) - timing.poll) }
+        lastTick = now
+        let app = desk.front()
+        let isSpotify = app?.isSpotify == true
+        if isSpotify {
+            if spotifyIn == nil { spotifyIn = now }
+            spotifyOutSince = nil
+        } else {
+            if let since = spotifyIn {
+                let run = now.timeIntervalSince(since)
+                spotifyTotal += run; spotifyLongest = max(spotifyLongest, run)
+                spotifyIn = nil
+            }
+            if spotifyOutSince == nil { spotifyOutSince = now }
+        }
+        let changed = app?.pid != lastFront
+        lastFront = app?.pid
+        if changed { write("\(t(now)): front \(app?.name ?? "none")") }
+
+        if isSpotify, !before.spotifyWasFront {
+            // The user's own switch to Spotify (a click or key well after the send), once the minimum window is over (a
+            // user who keeps typing in the front app must not switch the guard off before a late jump): the guard ends.
+            let sinceSend = now.timeIntervalSince(sendAt)
+            if sinceSend >= timing.window + extra,
+               SpotifyFocusGuard.userActed(sinceMark: sinceSend - SpotifyFocusGuard.userSwitchAfter, lastInputAgo: desk.lastInputAgo()) {
+                write("\(t(now)): Spotify in front after a click or key; the user's own switch, guard ends")
+                end()
+                return
+            }
+            if let last = lastRepairAt, now.timeIntervalSince(last) < timing.repairGap { return }
+            giveBack(at: now)
+        } else if changed, let app, !isSpotify {
+            let kind: SpotifyFocusGuard.Activated = app.pid == before.front ? .before : .other
+            let input = kind == .other && lastRepairAt.map { SpotifyFocusGuard.userActed(sinceMark: now.timeIntervalSince($0),
+                                                                                       lastInputAgo: desk.lastInputAgo()) } == true
+            let repair = SpotifyFocusGuard.step(before, activated: kind, sinceRepair: lastRepairAt.map { now.timeIntervalSince($0) },
+                                                userInput: input, reclaims: reclaims, timing: timing)
+            if case .reclaim(let pid) = repair, !acting {
+                reclaims += 1
+                acting = true
+                let desk = desk, name = beforeName, line = "\(t(now)): \(app.name) took the front right after the give-back"
+                actions.async { [weak self] in
+                    let ok = desk.activate(pid)
+                    self?.queue.async {
+                        guard let self else { return }
+                        self.acting = false
+                        self.write(line + "; activate \(name) -> \(ok)")
+                        if self.timer != nil { self.fallback(to: pid) }
+                    }
+                }
+            }
+        }
+
+        let outFor = spotifyOutSince.map { now.timeIntervalSince($0) } ?? 0
+        if SpotifyFocusGuard.shouldEnd(sinceSend: now.timeIntervalSince(sendAt), extra: extra, spotifyOutFor: outFor, timing: timing) {
+            end()
+        }
+    }
+
+    private func giveBack(at now: Date) {
+        guard let before, !acting else { return } // one give-back at a time (the last one may wait for the main thread)
+        repairs += 1
+        lastRepairAt = now
+        acting = true
+        let desk = desk, pid = before.front, name = beforeName, stamp = t(now)
+        actions.async { [weak self] in
+            let hid = desk.hideSpotify()
+            let ok = pid.map { desk.activate($0) }
+            let took = String(format: "%.0f ms", Date().timeIntervalSince(now) * 1000)
+            self?.queue.async {
+                guard let self else { return }
+                self.acting = false
+                self.write("\(stamp): Spotify in front; hide -> \(hid)" + (ok.map { ", activate \(name) -> \($0)" } ?? "") + " (\(took))")
+                if let pid, self.timer != nil { self.fallback(to: pid) }
+            }
+        }
+        if repairs == 1 { Self.logger.notice("spotify focus: Spotify came to the front after play track; hidden, front given back") }
+    }
+
+    /// If the app in front before is still not in front a moment after `activate()`, open it through the workspace.
+    private func fallback(to pid: pid_t) {
+        let asked = Date()
+        queue.asyncAfter(deadline: .now() + timing.fallbackDelay) { [weak self] in
+            guard let self else { return }
+            let frontIsBefore = self.desk.front()?.pid == pid
+            let open = SpotifyFocusGuard.shouldOpen(frontIsBefore: frontIsBefore, beforeHasWindow: self.desk.hasWindow(pid),
+                                                    stillGuarding: self.timer != nil,
+                                                    userInput: SpotifyFocusGuard.userActed(sinceMark: Date().timeIntervalSince(asked),
+                                                                                           lastInputAgo: self.desk.lastInputAgo()))
+            guard open, !self.acting else { return }
+            self.acting = true
+            let desk = self.desk, line = "\(self.t()): activate() was not enough; open \(self.beforeName) through the workspace"
+            self.actions.async { [weak self] in
+                let fired = desk.reopen(pid)
+                self?.queue.async { self?.acting = false; self?.write(line + " -> \(fired)") }
+            }
+        }
+    }
+
+    private func end() {
+        let now = Date()
+        if let since = spotifyIn {
+            let run = now.timeIntervalSince(since)
+            spotifyTotal += run; spotifyLongest = max(spotifyLongest, run)
+            spotifyIn = nil
+        }
+        timer?.cancel()
+        timer = nil
+        acting = false
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+        write(String(format: "ended %@: front %@; Spotify in front %.0f ms (longest %.0f ms); give-backs %d, reclaims %d; latest tick %.0f ms late",
+                     t(now), desk.front()?.name ?? "none", spotifyTotal * 1000, spotifyLongest * 1000, repairs, reclaims, maxLate * 1000))
+        before = nil
+    }
 
     /// `Merlin --spotifyfocusprobe <seconds>`: arms this live guard (the app's own `keepFocus()`), sends no Apple event,
-    /// runs the app's run loop as an accessory app (as Merlin runs), then prints the front app's bundle id and exits.
+    /// runs the app's run loop as an accessory app (as Merlin runs), then prints the front app's name and exits.
     /// The test harness sends `play track` itself. No window.
     @MainActor static func runProbe(seconds: TimeInterval) -> Never {
         let app = NSApplication.shared
@@ -368,30 +598,14 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
         let guardian = LiveSpotifyFocus()
         guardian.keepFocus()
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
-            let front = name(NSWorkspace.shared.frontmostApplication)
-            write("probe end: front is \(front)")
-            logQueue.sync {}
+            let front = SpotifyDesk.live.front()?.name ?? "none"
+            guardian.log?.write("probe end: front is \(front)")
+            guardian.log?.flush()
             print("front: \(front)")
-            withExtendedLifetime(guardian) {}
             exit(0)
         }
         app.run()
         exit(0)
-    }
-
-    private static let logQueue = DispatchQueue(label: "merlin.spotify.focuslog", qos: .utility)
-    private static func write(_ line: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        logQueue.async {
-            let url = logURL
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = Data("\(stamp) \(line)\n".utf8)
-            if let h = try? FileHandle(forWritingTo: url) {
-                h.seekToEndOfFile(); h.write(data); try? h.close()
-            } else {
-                try? data.write(to: url)
-            }
-        }
     }
 }
 
@@ -709,7 +923,7 @@ final class SpotifyService: ObservableObject {
         guard !backend.isRunning() else { send(.playTrack(uri)); return }
         guard backend.isInstalled() else { return }
         // One guard from the click until 2 s after `play track` (that send moves the end; the first front app stays).
-        let whole = Self.launchLimit + 2 * launchSettle + SpotifyFocusGuard.window
+        let whole = Self.launchLimit + 2 * launchSettle + SpotifyFocusGuard.Timing.live.window
         if let focus {
             if Thread.isMainThread { focus.keepFocus(for: whole) } else { DispatchQueue.main.sync { focus.keepFocus(for: whole) } }
         }

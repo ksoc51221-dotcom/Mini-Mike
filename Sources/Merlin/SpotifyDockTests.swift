@@ -28,6 +28,83 @@ private func solid(_ color: NSColor) -> NSImage {
     return img
 }
 
+
+/// A fake Mac for the live focus guard: who is in front, and what hide / activate / reopen do. On `play track` Spotify
+/// fronts itself from another thread, with no notification and no main-thread work (the shapes measured live).
+private final class FakeDesk: @unchecked Sendable {
+    static let chrome: pid_t = 10, spotify: pid_t = 20, zalo: pid_t = 30
+    private let lock = NSLock()
+    private var current: pid_t? = chrome
+    private var changes: [(Date, pid_t?)] = [(Date(), chrome)]
+    /// The first `stuck` give-backs fail: hide() says no and Spotify stays in front (activate() is ignored).
+    var stuck = 0
+    private(set) var hides = 0, activations = 0, reopens = 0
+
+    var front: pid_t? { lock.lock(); defer { lock.unlock() }; return current }
+    func set(_ pid: pid_t?) { lock.lock(); current = pid; changes.append((Date(), pid)); lock.unlock() }
+    func name(_ pid: pid_t?) -> String { pid == Self.chrome ? "Chrome" : pid == Self.spotify ? "Spotify" : pid == Self.zalo ? "Zalo" : "none" }
+
+    /// The longest time Spotify stayed in front, and the total, in seconds.
+    func spotifyFront() -> (longest: TimeInterval, total: TimeInterval) {
+        lock.lock(); let list = changes + [(Date(), current)]; lock.unlock()
+        var longest = 0.0, total = 0.0
+        for i in 0..<(list.count - 1) where list[i].1 == Self.spotify {
+            let d = list[i + 1].0.timeIntervalSince(list[i].0); total += d; longest = max(longest, d)
+        }
+        return (longest, total)
+    }
+
+    var desk: SpotifyDesk {
+        SpotifyDesk(
+            front: { [unowned self] in self.front.map { SpotifyDesk.App(pid: $0, name: self.name($0), isSpotify: $0 == Self.spotify) } },
+            hideSpotify: { [unowned self] in
+                self.lock.lock(); self.hides += 1; let fail = self.stuck > 0; if fail { self.stuck -= 1 }; self.lock.unlock()
+                if fail { return false }
+                if self.front == Self.spotify { self.set(Self.zalo) } // macOS fronts "the next app"
+                return true
+            },
+            activate: { [unowned self] pid in
+                self.lock.lock(); self.activations += 1; let ignored = self.ignoreNext && self.current == Self.spotify
+                if ignored { self.ignoreNext = false }; self.lock.unlock()
+                if !ignored { self.set(pid) }
+                return true
+            },
+            reopen: { [unowned self] pid in self.lock.lock(); self.reopens += 1; self.lock.unlock(); self.set(pid); return true },
+            hasWindow: { _ in true },
+            lastInputAgo: { [unowned self] in self.inputAgo })
+    }
+    /// Seconds since the newest click or key (the user typing in the front app: about 0.1).
+    var inputAgo: TimeInterval = .infinity
+    /// The next activate() while Spotify is in front is ignored (macOS can ignore it from a background app).
+    var ignoreNext = false
+
+    /// A script runner: `play track` makes Spotify jump to the front after each delay in `jumps` (from another thread);
+    /// `stall` blocks the main thread that long right after the send. Records every script.
+    final class Runner: @unchecked Sendable {
+        let lock = NSLock()
+        var scripts: [String] = []
+        var running: Bool
+        var jumps: [TimeInterval] = [0.05]
+        var stall: TimeInterval = 0
+        weak var desk: FakeDesk?
+        init(running: Bool) { self.running = running }
+        func run(_ source: String) -> (value: String?, error: Int?) {
+            lock.lock(); scripts.append(source); let jumps = jumps; let stall = stall; lock.unlock()
+            if source.contains("play track") {
+                for j in jumps { DispatchQueue.global().asyncAfter(deadline: .now() + j) { [weak self] in self?.desk?.set(FakeDesk.spotify) } }
+                if stall > 0 { DispatchQueue.main.async { Thread.sleep(forTimeInterval: stall) } }
+                return (nil, nil)
+            }
+            if source == LiveSpotifyBackend.fetchSource {
+                return ("paused\u{1F}T\u{1F}A\u{1F}\u{1F}spotify:track:4uLU6hMCjMI75M1A2tKUQC", nil)
+            }
+            return (nil, nil)
+        }
+        var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
+        func setRunning(_ v: Bool) { lock.lock(); running = v; lock.unlock() }
+    }
+}
+
 extension FeatureTests {
     @MainActor
     static func spotifyDockChecks(_ check: (String, Bool) -> Void) {
@@ -80,29 +157,33 @@ extension FeatureTests {
                   G.repair(G.Before(front: 7, spotifyWasFront: true), activatedIsSpotify: true) == .none)
             check("spotify focus: another app comes to the front (the user's own click) -> nothing changes",
                   G.repair(fromApp, activatedIsSpotify: false) == .none)
-            check("spotify focus: a late second jump is repaired too (at most 3 repairs, the log notes 0.1, 0.5 and 1.5 s)",
-                  G.maxRepairs == 3 && G.checkpoints == [0.1, 0.5, 1.5])
-            check("spotify focus: the guard listens for 2 s at most", G.window == 2)
+            let T = G.Timing.live
+            check("spotify focus: the guard looks every 20 ms, for at least 6 s after the last send (a cold Spotify came forward at 3.2 s), at most 12 s",
+                  T.poll == 0.02 && T.window == 6 && T.ceiling == 12 && T.quiet == 1.5)
+            check("spotify focus: it ends only after the window AND a quiet 1.5 s without Spotify in front, or at the ceiling",
+                  !G.shouldEnd(sinceSend: 5.9, spotifyOutFor: 5.9) && G.shouldEnd(sinceSend: 6, spotifyOutFor: 1.5)
+                  && !G.shouldEnd(sinceSend: 8, spotifyOutFor: 1.0) && G.shouldEnd(sinceSend: 12, spotifyOutFor: 0)
+                  && !G.shouldEnd(sinceSend: 10, extra: 19, spotifyOutFor: 10))
 
             // A third app after the give-back (seen live: Chrome back at +0.28 s, WhatsApp in front at +0.53 s and kept it).
             check("spotify focus: a third app takes the front 0.25 s after the give-back -> the front goes back once more",
-                  G.step(fromApp, activated: .other, sinceRepair: 0.25, userInput: false, repairs: 1) == .reclaim(to: finder))
+                  G.step(fromApp, activated: .other, sinceRepair: 0.25, userInput: false, reclaims: 0) == .reclaim(to: finder))
             check("spotify focus: the app in front before comes back -> nothing more",
-                  G.step(fromApp, activated: .before, sinceRepair: 0.1, userInput: false, repairs: 1) == .none)
+                  G.step(fromApp, activated: .before, sinceRepair: 0.1, userInput: false, reclaims: 0) == .none)
             check("spotify focus: a third app 1.5 s after the give-back is the user's own switch -> nothing changes",
-                  G.step(fromApp, activated: .other, sinceRepair: 1.5, userInput: false, repairs: 1) == .none)
+                  G.step(fromApp, activated: .other, sinceRepair: 1.5, userInput: false, reclaims: 0) == .none)
             check("spotify focus: a third app before any give-back -> nothing changes",
-                  G.step(fromApp, activated: .other, sinceRepair: nil, userInput: false, repairs: 0) == .none)
+                  G.step(fromApp, activated: .other, sinceRepair: nil, userInput: false, reclaims: 0) == .none)
             check("spotify focus: a click or key after the give-back stops the reclaim; Spotify is still given back",
-                  G.step(fromApp, activated: .other, sinceRepair: 0.2, userInput: true, repairs: 1) == .none
-                  && G.step(fromApp, activated: .spotify, sinceRepair: nil, userInput: true, repairs: 0) == .giveBack(to: finder))
-            check("spotify focus: repairs stay bounded (the third repair is the last)",
-                  G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, repairs: 2) == .giveBack(to: finder)
-                  && G.step(fromApp, activated: .other, sinceRepair: 0.3, userInput: false, repairs: G.maxRepairs) == .none
-                  && G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, repairs: G.maxRepairs) == .none)
+                  G.step(fromApp, activated: .other, sinceRepair: 0.2, userInput: true, reclaims: 0) == .none
+                  && G.step(fromApp, activated: .spotify, sinceRepair: nil, userInput: true, reclaims: 0) == .giveBack(to: finder))
+            check("spotify focus: Spotify is given back every time (no count); third-app reclaims stay bounded",
+                  G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, reclaims: 9) == .giveBack(to: finder)
+                  && G.step(fromApp, activated: .other, sinceRepair: 0.3, userInput: false, reclaims: G.maxReclaims) == .none
+                  && G.step(fromApp, activated: .other, sinceRepair: 0.3, userInput: false, reclaims: G.maxReclaims - 1) == .reclaim(to: finder))
             check("spotify focus: no app in front before -> a third app is left alone",
                   G.step(G.Before(front: nil, spotifyWasFront: false), activated: .other, sinceRepair: 0.2, userInput: false,
-                         repairs: 1) == .none)
+                         reclaims: 0) == .none)
             check("spotify focus: a click before the give-back is not user input; a click after it is",
                   !G.userActed(sinceMark: 0.4, lastInputAgo: 0.45) && !G.userActed(sinceMark: 0.4, lastInputAgo: 0.38)
                   && G.userActed(sinceMark: 0.4, lastInputAgo: 0.1))
@@ -129,6 +210,70 @@ extension FeatureTests {
             wait(0.4) { player.sent.count > 7 }
             check("spotify focus: Spotify closed -> the guard arms, and no play track goes out while Spotify is not running",
                   focus.calls == 2 && player.sent.count == 7)
+        }
+
+        // The live guard through a real tapSong: the fake Mac says who is in front before and after (no real app).
+        do {
+            var timing = SpotifyFocusGuard.Timing.live
+            timing.window = 0.8; timing.quiet = 0.3; timing.ceiling = 2.5; timing.poll = 0.01
+            timing.repairGap = 0.05; timing.reclaimWindow = 0.3; timing.fallbackDelay = 0.05
+            func pick(running: Bool, configure: (FakeDesk, FakeDesk.Runner) -> Void)
+                -> (before: String, after: String, longest: TimeInterval, desk: FakeDesk, runner: FakeDesk.Runner, ws: FixtureDockWorkspace,
+                    guarding: Bool) {
+                let desk = FakeDesk(), runner = FakeDesk.Runner(running: running)
+                runner.desk = desk
+                configure(desk, runner)
+                let backend = LiveSpotifyBackend(runScript: { runner.run($0) }, running: { runner.isRunning },
+                                                 launcher: { DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { runner.setRunning(true) } },
+                                                 installed: { true })
+                let log = SpotifyFocusLog(url: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("merlin-focus-test-\(UUID().uuidString).log"))
+                let focus = LiveSpotifyFocus(desk: desk.desk, timing: timing, log: log)
+                let service = SpotifyService(backend: backend, loader: FakeLoader(image: nil), focus: focus)
+                service.launchSettle = 0.2
+                service.refresh()
+                wait { running ? service.state != .notRunning : true }
+                let ws = FixtureDockWorkspace()
+                let (d, n) = EdgeDockFixtures.defaults()
+                defer { EdgeDockFixtures.forget(n) }
+                let model = EdgePanelModel(apps: EdgeDockFixtures.appStore(ws, defaults: d), spotify: service, songs: SpotifySongs(folder: nil))
+                let before = desk.name(desk.front)
+                model.tapSong(SpotifySong(uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC", name: "S", artist: "A", artworkURL: nil,
+                                          lastPlayed: Date(), starred: false))
+                wait(running ? 4 : 6) { !focus.isGuarding && !runner.scripts.filter { $0.contains("play track") }.isEmpty }
+                let guarding = focus.isGuarding
+                try? FileManager.default.removeItem(at: log.url)
+                return (before, desk.name(desk.front), desk.spotifyFront().longest, desk, runner, ws, guarding)
+            }
+
+            // Spotify in the background: it jumps at +0.05 s and again at +0.5 s; the main thread stalls 0.5 s right after
+            // the send (seen live: up to 1.7 s); the first give-back fails (hide says no, activate is ignored).
+            let bg = pick(running: true) { desk, runner in
+                runner.jumps = [0.05, 0.5]; runner.stall = 0.5; desk.stuck = 1; desk.ignoreNext = true
+            }
+            check("spotify focus live: Spotify in the background -> tapSong leaves the app in front before in front (\(bg.before) -> \(bg.after))",
+                  bg.before == "Chrome" && bg.after == "Chrome")
+            check(String(format: "spotify focus live: Spotify in the background -> Spotify is in front at most 0.15 s each time, even with the main thread stalled and a failed first give-back (longest %.0f ms)", bg.longest * 1000),
+                  bg.longest < 0.15 && bg.desk.hides >= 2)
+            check("spotify focus live: Spotify in the background -> the guard ends by itself; no workspace open of Spotify, no activate in a script",
+                  !bg.guarding && bg.ws.opened.isEmpty && bg.runner.scripts.allSatisfy { !$0.contains("activate") && !$0.contains("open location") })
+
+            // Spotify closed: started hidden, `play track` after the settle, a retry 0.2 s later, and the jump comes late
+            // (0.6 s after the first send, after the retry: seen live at 3.2 s, after the old guard had ended).
+            let cold = pick(running: false) { _, runner in runner.jumps = [0.6] }
+            check("spotify focus live: Spotify closed -> tapSong leaves the app in front before in front (\(cold.before) -> \(cold.after))",
+                  cold.before == "Chrome" && cold.after == "Chrome")
+            check(String(format: "spotify focus live: Spotify closed -> the late jump is given back within 0.15 s (longest %.0f ms), the retry keeps the first front app",
+                         cold.longest * 1000),
+                  cold.longest < 0.15 && cold.desk.hides >= 1 && cold.runner.scripts.filter { $0.contains("play track") }.count == 2)
+            check("spotify focus live: Spotify closed -> the guard ends by itself; no workspace open of Spotify",
+                  !cold.guarding && cold.ws.opened.isEmpty)
+
+            // The user keeps typing in the front app during the cold start: the late jump is still given back.
+            let typing = pick(running: false) { desk, runner in runner.jumps = [0.6]; desk.inputAgo = 0.1 }
+            check(String(format: "spotify focus live: typing in the front app during a cold start -> the late jump is still given back (%@ -> %@, longest %.0f ms)",
+                         typing.before, typing.after, typing.longest * 1000),
+                  typing.before == "Chrome" && typing.after == "Chrome" && typing.longest < 0.15 && typing.desk.hides >= 1)
         }
 
         let fake = FakeSpotify()
