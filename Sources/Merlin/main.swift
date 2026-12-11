@@ -278,9 +278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // No rule fits, but it asks Merlin to do something: the spoken run, with a chat open too (as before).
             return spokenRun(text)
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && dock.hasOpenChat
-                        && AgentRequest.verdict(text, chatOpen: true, context: commands.actionContext) != .talk:
+                        && AgentRequest.chatOpenActs(text, context: commands.actionContext):
             // Round 18 (R2), kept: with a chat open, a sure order or an order-shaped wish ("remind me …", "turn off my …")
-            // still acts: the spoken run decides it, as the route model did. Talk about the chat's answer stays there.
+            // still acts: the spoken run decides it, as the route model did. Talk and an undecided question stay there.
             return spokenRun(text)
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && !dock.hasOpenChat:
             // Round 19 (S2b): every other spoken sentence with no chat open: ONE loop run that acts or answers

@@ -66,8 +66,9 @@ enum AgentRequest {
             if agents?.route(text) != nil { return .agent }
             let request = looksLikeRequest(text, context: context)
             let verdict = verdict(text, chatOpen: chatOpen, context: context)
-            // R2, kept: with a chat open, only sure talk stays in the chat; a sure order or an order-shaped wish acts.
-            guard request || !chatOpen || verdict != .talk else { return .chat }
+            // R2, kept: with a chat open, a request, a sure order or an order-shaped wish acts; talk and an undecided
+            // question stay in the chat (`chatOpenActs`).
+            guard !chatOpen || chatOpenActs(text, context: context) else { return .chat }
             if local && !request && verdict != .act { return talkPath(text, chatOpen: chatOpen) }
             if !request && verdict == .talk && pointsAtScreen(text) { return .chat }
             return .spoken
@@ -176,6 +177,29 @@ enum AgentRequest {
     enum Verdict: Equatable { case act, talk, undecided }
 
     /// F2: the sure part of the spoken route (after the rules, the calendar card, the note and `looksLikeRequest`).
+    static let whWords: Set<String> = ["what", "what's", "whats", "why", "how", "how's", "who", "who's", "whos", "when", "where", "which"]
+
+    /// The question form `verdict` reads (S2b R1: also the chat-open route). After a polite opener ("can you do this for
+    /// me") only a wh-word makes a question: "do this" is a request.
+    static func asksQuestion(_ text: String) -> Bool {
+        let all = ActionCommand.normalize(text).split(separator: " ").map(String.init)
+        guard let first = core(text).split(separator: " ").first.map(String.init) else { return false }
+        let opener = all.first != first
+        return opener ? whWords.contains(first)
+            : (NoteCommand.questionWords.contains(first) || whWords.contains(first) || first == "any" || text.hasSuffix("?"))
+    }
+
+    /// S2b R1: with a chat open, words leave the chat for the spoken run only as a request, a sure order, or undecided
+    /// words that are not a question ("can you remind me to call …"). An undecided question stays in the chat.
+    static func chatOpenActs(_ text: String, context: ActionContext) -> Bool {
+        if looksLikeRequest(text, context: context) { return true }
+        switch verdict(text, chatOpen: true, context: context) {
+        case .act: return true
+        case .undecided: return !asksQuestion(text)
+        case .talk: return false
+        }
+    }
+
     static func verdict(_ text: String, chatOpen: Bool = false, context: ActionContext = ActionContext()) -> Verdict {
         let all = ActionCommand.normalize(text).split(separator: " ").map(String.init)
         let words = core(text).split(separator: " ").map(String.init)
@@ -187,9 +211,7 @@ enum AgentRequest {
         let own = all.contains { ["my", "i", "me", "mine", "i'm"].contains($0) }
         // After a polite opener ("can you do this for me") only a wh-word makes a question: "do this" is a request.
         let opener = all.first != first
-        let wh: Set<String> = ["what", "what's", "whats", "why", "how", "how's", "who", "who's", "whos", "when", "where", "which"]
-        let question = opener ? wh.contains(first)
-            : (NoteCommand.questionWords.contains(first) || wh.contains(first) || first == "any" || text.hasSuffix("?"))
+        let question = asksQuestion(text)
         let howTo = first == "how" && words.count > 1 && ["do", "can", "to", "would", "should", "does"].contains(words[1])
         // Questions: about this Mac's own state → act; a how-to or no Mac thing → talk ("what's on my screen" is about
         // what is shown: screen, window, app and file are not Mac things here); a Mac thing otherwise → the model.
@@ -361,9 +383,13 @@ enum AgentRequest {
     }
 
     /// The user's words were a question or talk (then a line that ends in "?" is never Merlin's follow-up question).
+    /// Merlin's own name is read as a call, not as a thing ("hello there merlin" is a greeting: `macThings` holds
+    /// "merlin", which would make it undecided and let a reply like "what can I do for you?" wait for an answer).
     static func isQuestionWords(_ spoken: String, context: ActionContext = ActionContext()) -> Bool {
-        let first = core(CommandCenter.cleaned(spoken)).split(separator: " ").first.map(String.init) ?? ""
-        return questionStarts.contains(first) || verdict(spoken, context: context) == .talk
+        let plain = ActionCommand.normalize(CommandCenter.cleaned(spoken)).split(separator: " ")
+            .filter { !["merlin", "margin"].contains($0) }.joined(separator: " ")
+        let first = core(plain).split(separator: " ").first.map(String.init) ?? ""
+        return questionStarts.contains(first) || verdict(plain, context: context) == .talk
     }
 
     /// A spoken run's last line → the line shown (no "ASK:" mark) and whether the next press answers it. A bare
@@ -1187,7 +1213,6 @@ final class AgentLoop {
             }
             // The clock: one tick a second, not counted while a yes/no dialog is open.
             var elapsed: TimeInterval = 0
-            let wallStart = Date() // S2b: the absolute wall counts dialog time too
             var ticking = true
             self.elapsed = 0
             func tick() {
@@ -1195,7 +1220,7 @@ final class AgentLoop {
                 // A dialog of this run, or a held step of the agent it asked, stops the clock.
                 elapsed = Self.clockTick(elapsed, paused: tools.inDialog || tools.heldElsewhere)
                 self.elapsed = elapsed
-                if elapsed > profile.timeLimit || Date().timeIntervalSince(wallStart) > profile.timeLimit + Self.wallExtra {
+                if elapsed > profile.timeLimit {
                     lock.lock(); stoppedFor = stoppedFor ?? Self.timeReason(profile.timeLimit); lock.unlock()
                     tools.cancelled = true
                     Self.hardStop(p)
@@ -1204,8 +1229,16 @@ final class AgentLoop {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tick() }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tick() }
+            // S2b R3: the absolute wall (dialog time included) on a background timer, so it fires while a main-thread
+            // modal (the app_quit alert) is up. Cancelled when the run ends.
+            let wall = Self.wallTimer(after: profile.timeLimit + Self.wallExtra) {
+                lock.lock(); stoppedFor = stoppedFor ?? Self.timeReason(profile.timeLimit); lock.unlock()
+                tools.cancelled = true
+                Self.hardStop(p)
+            }
             p.terminationHandler = { ended in
-                Self.sweepTree(of: ended.processIdentifier) // a stopped run: its stop-time tree goes too
+                wall.cancel()
+                Self.sweepTree(of: ended) // a stopped run: its stop-time tree goes too
                 out.fileHandleForReading.readabilityHandler = nil
                 let rest = out.fileHandleForReading.readDataToEndOfFile()
                 lock.lock()
@@ -1233,7 +1266,7 @@ final class AgentLoop {
                 try p.run()
                 self.process = p
                 if self.stopReason != nil { tools.cancelled = true; Self.hardStop(p) } // Stop pressed while it started
-            } catch { self.end(.failed("Claude Code didn't start. Open Terminal, type claude once to sign in, then try again."), finish) }
+            } catch { wall.cancel(); self.end(.failed("Claude Code didn't start. Open Terminal, type claude once to sign in, then try again."), finish) }
         }
     }
 
@@ -1271,25 +1304,43 @@ final class AgentLoop {
     /// Ends a `claude` run and every process it started: a polite stop, then a forced one after `grace` seconds if it
     /// still runs (so no job hangs). The child tree is read BEFORE the stop: once the parent ends, its children move to
     /// launchd and can't be found by parent any more.
+    /// S2b R2: the tree is stored by the Process object (a pid can be used again); the entry goes when the process ends
+    /// (`sweepTree`) or when the grace ends, whichever is first. A process that ended while the tree was read is swept
+    /// at once (its termination handler may have run before the store).
     static func hardStop(_ p: Process, grace: TimeInterval = 3) {
         guard p.isRunning else { return }
-        let pid = p.processIdentifier, tree = descendants(of: pid)
-        stoppedTrees.withLock { $0[pid] = tree }
+        let pid = p.processIdentifier, key = ObjectIdentifier(p), tree = descendants(of: pid)
+        stoppedTrees.withLock { $0[key] = tree }
+        if !p.isRunning { return sweepTree(of: p) }
         p.terminate()
         for x in tree { kill(x, SIGTERM) }
         DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
             if p.isRunning { kill(pid, SIGKILL) }
-            for x in tree where kill(x, 0) == 0 { kill(x, SIGKILL) }
+            // A tree the sweep already ended is not touched again (its pids may belong to new processes by now).
+            guard let left = stoppedTrees.withLock({ $0.removeValue(forKey: key) }) else { return }
+            for x in left where kill(x, 0) == 0 { kill(x, SIGKILL) }
         }
     }
 
-    /// The child trees `hardStop` read, by the stopped parent's pid; the termination handler sweeps them (`sweepTree`).
-    private static let stoppedTrees = OSAllocatedUnfairLock(initialState: [pid_t: [pid_t]]())
+    /// The child trees `hardStop` read, by the stopped Process; the termination handler sweeps them (`sweepTree`).
+    private static let stoppedTrees = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: [pid_t]]())
+
+    /// Tests: a stop-time tree is still stored for this process.
+    static func hasStoppedTree(_ p: Process) -> Bool { stoppedTrees.withLock { $0[ObjectIdentifier(p)] != nil } }
 
     /// Called when a stopped run's process ends: kills any process of its stop-time tree that still lives.
-    static func sweepTree(of pid: pid_t) {
-        guard let tree = stoppedTrees.withLock({ $0.removeValue(forKey: pid) }) else { return }
+    static func sweepTree(of p: Process) {
+        guard let tree = stoppedTrees.withLock({ $0.removeValue(forKey: ObjectIdentifier(p)) }) else { return }
         for x in tree where kill(x, 0) == 0 { kill(x, SIGKILL) }
+    }
+
+    /// S2b R3: a one-shot timer on a background queue (not the main run loop), so a modal on the main thread can't hold it.
+    static func wallTimer(after seconds: TimeInterval, fire: @escaping () -> Void) -> DispatchSourceTimer {
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(deadline: .now() + seconds)
+        t.setEventHandler(handler: fire)
+        t.resume()
+        return t
     }
 
     /// Every living process below `pid` (children, their children, ...), read from the kernel (libproc), no shell.

@@ -1,4 +1,5 @@
 import AppKit
+import os
 import ImageIO
 import UniformTypeIdentifiers
 import SwiftUI
@@ -294,30 +295,72 @@ extension FeatureTests {
         AgentLoop.hardStop(stubborn, grace: 0.5)
         while stubborn.isRunning && Date().timeIntervalSince(killAt) < 4 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
         check("pool: a run that ignores Stop is forced to end (no job hangs)", !stubborn.isRunning && Date().timeIntervalSince(killAt) < 2)
-        // S2b limits-a: the stop ends the whole tree. A shell that ignores TERM starts a grandchild that ignores it too.
-        let pidFile = NSTemporaryDirectory() + "merlin-tree-\(UUID().uuidString).pid"
-        let parent = Process()
-        parent.executableURL = URL(fileURLWithPath: "/bin/sh")
-        parent.arguments = ["-c", "trap '' TERM; sleep 60 & echo $! > '\(pidFile)'; wait"]
-        try? parent.run()
-        var grandchild: pid_t = 0
-        let startedAt = Date()
-        while grandchild == 0 && Date().timeIntervalSince(startedAt) < 3 {
-            grandchild = pid_t((try? String(contentsOfFile: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
-            if grandchild == 0 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
-        }
-        check("limits: descendants(of:) finds the grandchild before the stop",
-              grandchild > 0 && AgentLoop.descendants(of: parent.processIdentifier).contains(grandchild))
-        let treeStopAt = Date()
-        AgentLoop.hardStop(parent, grace: 0.5)
+        // S2b limits-a (R4): the stop ends the whole tree: a real depth-2 chain (parent -> child shell -> grandchild sleep).
         func gone(_ x: pid_t) -> Bool { x > 0 && kill(x, 0) == -1 && errno == ESRCH }
-        while !(gone(parent.processIdentifier) && gone(grandchild)) && Date().timeIntervalSince(treeStopAt) < 3 {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        func chain(parentObeys: Bool) -> (parent: Process, child: pid_t, grandchild: pid_t, file: String) {
+            let file = NSTemporaryDirectory() + "merlin-tree-\(UUID().uuidString).pid"
+            // The child shell and its sleep ignore TERM (an ignored signal stays ignored after exec).
+            let inner = "trap '' TERM; sleep 60 & echo \\$\\$ \\$! > '\(file)'; wait" // \$: read by the inner shell
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", (parentObeys ? "" : "trap '' TERM; ") + "/bin/sh -c \"\(inner)\" & wait"]
+            try? p.run()
+            var ids: [pid_t] = []
+            let at = Date()
+            while ids.count < 2 && Date().timeIntervalSince(at) < 3 {
+                ids = ((try? String(contentsOfFile: file, encoding: .utf8)) ?? "").split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+                if ids.count < 2 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+            }
+            return (p, ids.first ?? 0, ids.count > 1 ? ids[1] : 0, file)
         }
-        check("limits: the time stop ends the whole pid tree (the parent and its grandchild are gone)",
-              !parent.isRunning && gone(parent.processIdentifier) && gone(grandchild))
-        if grandchild > 0 && !gone(grandchild) { kill(grandchild, SIGKILL) } // never leave a stray sleep behind
-        try? FileManager.default.removeItem(atPath: pidFile)
+        func waitGone(_ xs: [pid_t], _ limit: TimeInterval) {
+            let at = Date()
+            while !xs.allSatisfy(gone) && Date().timeIntervalSince(at) < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        }
+        func cleanUp(_ c: (parent: Process, child: pid_t, grandchild: pid_t, file: String)) {
+            for x in [c.grandchild, c.child, c.parent.processIdentifier] where x > 0 && !gone(x) { kill(x, SIGKILL) } // no stray sleep
+            try? FileManager.default.removeItem(atPath: c.file)
+        }
+        // (a) Every level ignores TERM: the grace's forced stop ends all three.
+        let deaf = chain(parentObeys: false)
+        let deafTree = AgentLoop.descendants(of: deaf.parent.processIdentifier)
+        check("limits: descendants(of:) finds the child and the grandchild of a depth-2 chain before the stop",
+              deaf.child > 0 && deaf.grandchild > 0 && deafTree.contains(deaf.child) && deafTree.contains(deaf.grandchild))
+        AgentLoop.hardStop(deaf.parent, grace: 0.5)
+        waitGone([deaf.parent.processIdentifier, deaf.child, deaf.grandchild], 3)
+        check("limits: the time stop ends the whole pid tree (the parent, the child and the grandchild are gone)",
+              !deaf.parent.isRunning && [deaf.parent.processIdentifier, deaf.child, deaf.grandchild].allSatisfy(gone))
+        cleanUp(deaf)
+        // (b) The parent obeys TERM and ends at once; its descendants ignore TERM and are orphaned. The grace is long
+        // (10 s), so only the termination sweep can end them within the 3 s wait.
+        let obey = chain(parentObeys: true)
+        obey.parent.terminationHandler = { AgentLoop.sweepTree(of: $0) }
+        AgentLoop.hardStop(obey.parent, grace: 10)
+        waitGone([obey.parent.processIdentifier, obey.child, obey.grandchild], 3)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        check("limits: when the parent obeys TERM, the termination sweep ends its orphaned child and grandchild, and the stored tree goes",
+              obey.child > 0 && obey.grandchild > 0 && [obey.parent.processIdentifier, obey.child, obey.grandchild].allSatisfy(gone)
+              && !AgentLoop.hasStoppedTree(obey.parent))
+        cleanUp(obey)
+        // R2: a stop after the process has ended stores nothing.
+        let quick = Process()
+        quick.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try? quick.run()
+        quick.waitUntilExit()
+        AgentLoop.hardStop(quick, grace: 0.1)
+        check("limits: a stop after the process has ended leaves no stored tree", !AgentLoop.hasStoppedTree(quick))
+        // R3: the absolute wall fires on a background timer while the main thread is held (as by a modal alert).
+        let wallFired = OSAllocatedUnfairLock(initialState: false)
+        let wall = AgentLoop.wallTimer(after: 0.1) { wallFired.withLock { $0 = true } }
+        Thread.sleep(forTimeInterval: 0.6) // the main thread is blocked: no run loop turn
+        let firedWhileBlocked = wallFired.withLock { $0 }
+        wall.cancel()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let never = AgentLoop.wallTimer(after: 0.2) { cancelled.withLock { $0 = true } }
+        never.cancel()
+        Thread.sleep(forTimeInterval: 0.4)
+        check("limits: the absolute wall fires while the main thread is blocked, and a cancelled wall never fires",
+              firedWhileBlocked && !cancelled.withLock { $0 })
         check("agent: the error lines tell a beginner what to do",
               ["Install it from claude.com/code", "type claude once to sign in", "Check the internet connection"].allSatisfy { line in
                   (try? String(contentsOfFile: #filePath.replacingOccurrences(of: "AgentTests.swift", with: "AgentLoop.swift"), encoding: .utf8))?.contains(line) ?? true })
@@ -10243,7 +10286,9 @@ extension FeatureTests {
         check("r18f2 meter: the agents' meter is not touched", AgentSpend(defaults: UserDefaults(suiteName: agentSuite)!).today == 0)
         // The day limit: no call is made, and the fallback is used.
         spend.add(SpokenLimits.dayUSD)
+        MoneyGates.testOverride = true // S2b: the day limit refuses only with the money switch ON
         let capped = run(.success(SpokenRoute.Reply(text: "TALK", costUSD: 0)))
+        MoneyGates.testOverride = nil
         check("r18f2 fallback: at the day limit no route call is made and no label comes back", capped.calls == 0 && capped.label == nil)
         dd.removePersistentDomain(forName: suite)
 
@@ -10406,7 +10451,9 @@ extension FeatureTests {
         check("r18f5 meter: two timeouts = two fail costs ($0.010): \(twice.meter)", abs(twice.meter - 2 * AgentRules.failCostUSD) < 1e-9)
         // F5.3: no retry past the spoken day limit (the first try's charge leaves less than a short command needs).
         let edge = SpokenLimits.dayUSD - SpokenLimits.quickMinUSD
+        MoneyGates.testOverride = true // S2b: the day limit refuses only with the money switch ON
         let capped = run([.failure(stalled), .success(ok)], spentBefore: edge)
+        MoneyGates.testOverride = nil
         check("r18f5: no retry starts when the spoken day limit is reached after the first try (fallback)",
               capped.calls == 1 && capped.label == nil && capped.dones == 1 && capped.log == ["show", "call", "hide", "done"])
         let room = run([.failure(stalled), .success(ok)], spentBefore: edge - 0.01)
@@ -10542,9 +10589,11 @@ extension FeatureTests {
         // MARK: (3) The spoken note's day gate
         final class Note { var said: [String] = []; var runs = 0 }
         let full = Note()
+        MoneyGates.testOverride = true // S2b: the day limit refuses only with the money switch ON
         VoiceNote.startSpoken("make this a note of a list of SUVAT equations", spentToday: SpokenLimits.dayUSD,
                               say: { full.said.append($0) }, run: { _ in full.runs += 1; return "Wrote the note." })
         pump({ false }, 0.5)
+        MoneyGates.testOverride = nil
         let fullSaid: [String] = full.said
         let fullRuns: Int = full.runs
         check("r19r1 fault 3: at the day limit a spoken note says the limit line and makes no model call (said \(fullSaid), runs \(fullRuns))",
@@ -10642,6 +10691,13 @@ extension FeatureTests {
         check("r19s2b: talk about the screen goes to a chat; an open chat keeps talk; a clear request leaves the chat",
               path("what does this paragraph say") == .chat && path(trivia, chat: true) == .chat
               && path("email my tutor about the essay", chat: true) == .spoken)
+        // R1: with a chat open, an undecided question stays in the chat; an undecided wish that is not a question acts.
+        check("r19s2b: with a chat open, an undecided question stays in the chat; an order-shaped wish goes to the spoken run",
+              AgentRequest.verdict("what is a good amount of memory for a laptop", chatOpen: true, context: ctx) == .undecided
+              && path("what is a good amount of memory for a laptop", chat: true) == .chat
+              && path("can you remind me to call Sam", chat: true) == .spoken
+              && !AgentRequest.chatOpenActs("what is a good amount of memory for a laptop", context: ctx)
+              && AgentRequest.chatOpenActs("can you remind me to call Sam", context: ctx))
         check("r19s2b: Local mode keeps talk the old way and still runs a request",
               path(trivia, local: true) == .quick && path("email my tutor about the essay", local: true) == .spoken
               && path(advice, local: true) == .chat)
