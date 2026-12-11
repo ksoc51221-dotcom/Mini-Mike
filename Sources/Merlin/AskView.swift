@@ -254,8 +254,10 @@ final class AskModel: ObservableObject {
             guard turns.isEmpty else { return }
             ask(display: Prompts.emptySubmit, prompt: Prompts.emptySubmit)
         } else {
-            // A blank chat's first words may be a command ("open microeconomics note"): it acts, and Claude isn't asked.
-            if turns.isEmpty, attachments.isEmpty, onCommand?(q) == true {
+            // Words typed in the box may be a command ("open microeconomics note", "set a timer for 10 minutes"): it acts,
+            // and Claude isn't asked. Round 19 (S2): a box with turns too (the panel lets only exact rules and clear
+            // orders through: `AgentRequest.typedPath`).
+            if attachments.isEmpty, !isStreaming, onCommand?(q) == true {
                 draft = ""
                 return
             }
@@ -274,6 +276,19 @@ final class AskModel: ObservableObject {
         }
         speech.autoPlayNext = true // if the answer speaks, play the first clip once
         onAsk?(prompt)
+    }
+
+    /// Round 19 (S2): a typed command's result line as a finished turn in this box (no Claude call). `id` nil adds the
+    /// turn; otherwise that turn's line is replaced (an agent run's later lines). Returns the turn's id.
+    @discardableResult
+    func commandTurn(id: UUID?, question: String, line: String) -> UUID {
+        if let id, let i = turns.firstIndex(where: { $0.id == id }) {
+            turns[i].answer = line
+            return id
+        }
+        let turn = Turn(question: question, answer: line, done: true)
+        withAnimation(Motion.animation(Motion.functional)) { turns.append(turn) }
+        return turn.id
     }
 
     /// For `--voicedemo`: a finished turn without calling Claude.

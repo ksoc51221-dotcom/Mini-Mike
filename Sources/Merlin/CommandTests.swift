@@ -48,7 +48,7 @@ extension FeatureTests {
         // MARK: Not commands
         let questions = ["what is an open economy", "open economy", "show me how supply shifts", "add 5 and 7",
                          "make a table of terms", "create a study plan", "explain my notes on elasticity",
-                         "show my notes on elasticity", "how do I open a note", "can you show my notes", "is my note saved",
+                         "show my notes on elasticity", "how do I open a note", "is my note saved",
                          "does open source mean free", "make a note", "make a new note", "start a new note",
                          "create a note about photosynthesis", "make notes on chapter 4", "make a note of this",
                          "save this to my notes", "add this to the list", "open the notes app",

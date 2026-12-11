@@ -154,6 +154,7 @@ enum AgentRequest {
         let words = core(text).split(separator: " ").map(String.init)
         guard let first = words.first else { return .talk }
         guard words.count <= maxWords else { return .talk } // long words: a chat, as before
+        if notAnOrder(words) { return .talk } // Round 19 (S2): "don't set …", "should I set a timer", "what does … mean"
         let macThing = words.contains(where: macThings.contains)
         let thing = macThing || words.contains(where: toolNouns.contains) || namesAppOrRoutine(words, context: context)
         let own = all.contains { ["my", "i", "me", "mine", "i'm"].contains($0) }
@@ -390,10 +391,53 @@ enum AgentRequest {
         return head.range(of: finished, options: .regularExpression) == nil
     }
 
+    /// Round 19 (S2): words that are never an order, whatever follows (read after the polite opener): a negation ("can
+    /// you not …", "don't …", "do not …", "never …"), advice ("should I …"), a "why did you …" question, or a question
+    /// about what something means. Talk, with no model call.
+    static func notAnOrder(_ words: [String]) -> Bool {
+        guard let first = words.first else { return false }
+        // A remember cue is not a negated order: "don't forget I'm vegetarian", "never call me Bob" (as before).
+        let next = words.count > 1 ? words[1] : "", third = words.count > 2 ? words[2] : ""
+        if ["don't", "dont"].contains(first) && next == "forget" || first == "do" && next == "not" && third == "forget"
+            || first == "never" && next == "call" && third == "me" { return false }
+        if ["not", "don't", "dont", "never"].contains(first) { return true }
+        if first == "do", next == "not", third != "disturb" { return true }
+        if ["should", "shall"].contains(first), words.count > 1, ["i", "we"].contains(words[1]) { return true }
+        if first == "why", words.count > 2, ["did", "do", "does", "would", "will", "are", "were", "have"].contains(words[1]),
+           words[2] == "you" { return true }
+        let asks = NoteCommand.questionWords.contains(first) || ["what's", "whats"].contains(first)
+        return asks && words.contains { ["mean", "means", "meaning"].contains($0) }
+    }
+
+    /// Round 19 (S2): where words typed in a chat box go. `blocked`: a selection, a picture, a video or a document is with
+    /// them (a chat, as before). `hasTurns`: the box already holds a chat: only an exact rule of two words or more and a
+    /// clear order shape (`looksLikeRequest` and a sure `.act` with the chat open) leave it; "make it shorter", "next"
+    /// stay in the chat. `local`: Local mode: nothing goes to the agent loop or the note writer (exact rules run on this
+    /// Mac and still act). No model call here.
+    enum TypedPath: String { case rule, note, agent, chat }
+
+    static func typedPath(_ typed: String, context: ActionContext, sheets: [String] = [], hasTurns: Bool, blocked: Bool,
+                          local: Bool, agentNamed: Bool = false) -> TypedPath {
+        guard !blocked else { return .chat }
+        let text = CommandCenter.cleaned(typed)
+        let route = CommandCenter.route(text, sheets: sheets, actions: context)
+        if route.isNoteCommand {
+            let short = CommandCenter.ruleWords(text).split(whereSeparator: \.isWhitespace).count < 2
+            return hasTurns && short ? .chat : .rule
+        }
+        guard !local, CalendarIntent.parse(text) == nil else { return .chat }
+        if hasTurns {
+            return looksLikeRequest(text, context: context) && verdict(text, chatOpen: true, context: context) == .act ? .agent : .chat
+        }
+        if VoiceNote.parse(text) != nil { return .note }
+        return looksLikeRequest(text, context: context) || agentNamed ? .agent : .chat
+    }
+
     /// True when the words ask Merlin to do something on this Mac (then they go to the loop, not to a chat).
+    /// Round 19 (S2): read through the shared normaliser (`CommandCenter.ruleWords`), as the exact rules are.
     static func looksLikeRequest(_ text: String, context: ActionContext) -> Bool {
-        let words = core(text).split(separator: " ").map(String.init)
-        guard let first = words.first, words.count <= maxWords else { return false }
+        let words = core(CommandCenter.ruleWords(text)).split(separator: " ").map(String.init)
+        guard let first = words.first, words.count <= maxWords, !notAnOrder(words) else { return false }
         // A question about the user's own things ("what's on my calendar tomorrow", "do I have new emails"): the agent
         // can read them; a chat can't.
         if NoteCommand.questionWords.contains(first) || ["what's", "whats", "who's", "any"].contains(first) {
@@ -632,8 +676,8 @@ final class AgentLoop {
         case failed(String)
     }
 
-    /// A request typed in a blank chat: (words, where to show the lines). Set by the app.
-    nonisolated(unsafe) static var typedHook: ((String, NSPoint) -> Void)?
+    /// A request typed in a chat box: (words, where to show the lines, or a box that shows them: Round 19, S2). Set by the app.
+    nonisolated(unsafe) static var typedHook: ((String, NSPoint, ((String) -> Void)?) -> Void)?
 
     private(set) var isRunning = false
     private var process: Process?

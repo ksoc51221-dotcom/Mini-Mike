@@ -357,7 +357,12 @@ enum FeatureTests {
             // A command typed into a blank chat acts and never reaches Claude; in a chat that has a turn it is a question.
             let (cmdChat, cmdSent) = chat(learn: learn)
             var offered: [String] = []
-            cmdChat.onCommand = { offered.append($0); return CommandCenter.route(CommandCenter.cleaned($0), sheets: ["Microeconomics terms"]) != .ask }
+            cmdChat.onCommand = { [unowned cmdChat] text in
+                offered.append(text)
+                // Round 19 (S2): the panel's own decision (`AgentRequest.typedPath`); only `.rule` is run in this fake.
+                return AgentRequest.typedPath(text, context: ActionContext(), sheets: ["Microeconomics terms"], hasTurns: !cmdChat.turns.isEmpty,
+                                              blocked: false, local: false) == .rule
+            }
             cmdChat.draft = "open microeconomics note"
             cmdChat.submit()
             check("typed command, learn \(learn ? "on" : "off"): in a blank chat it acts, nothing goes to Claude, no turn is made",
@@ -369,8 +374,14 @@ enum FeatureTests {
             finish(cmdChat)
             cmdChat.draft = "open microeconomics note"
             cmdChat.submit()
-            check("typed command, learn \(learn ? "on" : "off"): once the chat has a turn, the same words are a question for Claude",
-                  offered.count == 2 && cmdSent().last == "open microeconomics note" && cmdChat.turns.count == 2)
+            // Round 19 (S2): a box with turns offers its words to the same typed path: an exact rule still acts; chat words
+            // ("make it shorter") still go to Claude.
+            check("typed command, learn \(learn ? "on" : "off"): once the chat has a turn, an exact rule still acts and chat words stay a question",
+                  offered.count == 3 && cmdSent().last == "what is an open economy" && cmdChat.turns.count == 1)
+            cmdChat.draft = "make it shorter"
+            cmdChat.submit()
+            check("typed command, learn \(learn ? "on" : "off"): in a chat with a turn, \"make it shorter\" goes to Claude",
+                  offered.count == 4 && cmdSent().last == "make it shorter" && cmdChat.turns.count == 2)
             finish(m)
             check("learn \(learn ? "on" : "off"): Go deeper is there", m.canGoDeeper)
             let (e, eSent) = chat(learn: learn)

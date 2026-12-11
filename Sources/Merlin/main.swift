@@ -95,10 +95,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if MerlinUITest.isOn() { DispatchQueue.main.async { AgentsWindow.open() } } // a UI-test copy opens it once at launch
         LibraryAssistant.actionHook = commands.actions
         // A request typed in a blank chat goes to the same agent loop; its lines show where the chat was.
-        AgentLoop.typedHook = { [weak self] text, spot in
+        AgentLoop.typedHook = { [weak self] text, spot, box in
             guard let self else { return }
             self.pendingTask = AgentRequest.pending(self.pendingTask, after: .typedCommand) // Repair A1 (E, G)
-            self.runAgent(text, followUp: false) { line in Toast.show(line, near: NSRect(x: spot.x, y: spot.y, width: 1, height: 1)) }
+            self.runAgent(text, followUp: false) { line in
+                if let box { return box(line) } // Round 19 (S2): typed in a box with turns: the line shows in that box
+                Toast.show(line, near: NSRect(x: spot.x, y: spot.y, width: 1, height: 1))
+            }
         }
         // Timers and reminders: banners show while Merlin is in front too; one that ends while Merlin runs also says so here.
         NotificationPresenter.install()

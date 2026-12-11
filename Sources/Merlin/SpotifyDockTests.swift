@@ -41,7 +41,25 @@ private final class FakeDesk: @unchecked Sendable {
     private(set) var hides = 0, activations = 0, reopens = 0
 
     var front: pid_t? { lock.lock(); defer { lock.unlock() }; return current }
-    func set(_ pid: pid_t?) { lock.lock(); current = pid; changes.append((Date(), pid)); lock.unlock() }
+    func set(_ pid: pid_t?) {
+        lock.lock()
+        if pid == Self.spotify, current != Self.spotify { beneath = current }
+        current = pid; changes.append((Date(), pid)); lock.unlock()
+    }
+    /// The app in front just before Spotify came forward (`nextAfterHide == nil` fronts it again on hide).
+    private var beneath: pid_t?
+    /// The app macOS fronts when Spotify hides: Zalo ("the next app", seen live), or nil: the app that was in front
+    /// before Spotify (the usual order).
+    var nextAfterHide: pid_t? = zalo
+    /// Round 19 (S2): the user's own click on an app (a real click time, so "input since arming" reads it).
+    private var clickedAt: Date?
+    /// The newest click or key went to Merlin's own panels.
+    var ownInput = false
+    func click(_ pid: pid_t) { lock.lock(); clickedAt = Date(); lock.unlock(); set(pid) }
+    var lastInputAgo: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return clickedAt.map { Date().timeIntervalSince($0) } ?? inputAgo
+    }
     func name(_ pid: pid_t?) -> String { pid == Self.chrome ? "Chrome" : pid == Self.spotify ? "Spotify" : pid == Self.zalo ? "Zalo" : "none" }
 
     /// The longest time Spotify stayed in front, and the total, in seconds.
@@ -60,7 +78,10 @@ private final class FakeDesk: @unchecked Sendable {
             hideSpotify: { [unowned self] in
                 self.lock.lock(); self.hides += 1; let fail = self.stuck > 0; if fail { self.stuck -= 1 }; self.lock.unlock()
                 if fail { return false }
-                if self.front == Self.spotify { self.set(Self.zalo) } // macOS fronts "the next app"
+                if self.front == Self.spotify { // macOS fronts "the next app"
+                    self.lock.lock(); let next = self.nextAfterHide ?? self.beneath; self.lock.unlock()
+                    self.set(next)
+                }
                 return true
             },
             activate: { [unowned self] pid in
@@ -71,7 +92,8 @@ private final class FakeDesk: @unchecked Sendable {
             },
             reopen: { [unowned self] pid in self.lock.lock(); self.reopens += 1; self.lock.unlock(); self.set(pid); return true },
             hasWindow: { _ in true },
-            lastInputAgo: { [unowned self] in self.inputAgo })
+            lastInputAgo: { [unowned self] in self.lastInputAgo },
+            inputIsOwn: { [unowned self] in self.ownInput })
     }
     /// Seconds since the newest click or key (the user typing in the front app: about 0.1).
     var inputAgo: TimeInterval = .infinity
@@ -187,6 +209,17 @@ extension FeatureTests {
             check("spotify focus: a click before the give-back is not user input; a click after it is",
                   !G.userActed(sinceMark: 0.4, lastInputAgo: 0.45) && !G.userActed(sinceMark: 0.4, lastInputAgo: 0.38)
                   && G.userActed(sinceMark: 0.4, lastInputAgo: 0.1))
+            // Round 19 (S2): the user took over (a click or key outside Merlin after arming): Spotify is only hidden.
+            check("spotify focus: after the user took over, Spotify in front is only hidden (no app gets the front back)",
+                  G.step(fromApp, activated: .spotify, sinceRepair: nil, userInput: false, reclaims: 0, tookOver: true) == .giveBack(to: nil)
+                  && G.step(fromApp, activated: .spotify, sinceRepair: 0.3, userInput: false, reclaims: 0, tookOver: false) == .giveBack(to: finder))
+            check("spotify focus: after the user took over, a third app is never taken back from (not even just after a hide)",
+                  G.step(fromApp, activated: .other, sinceRepair: 0.2, userInput: false, reclaims: 0, tookOver: true) == .none)
+            check("spotify focus: the user takes over only with a click or key after arming that did not go to Merlin's own panels",
+                  G.userTookOver(sinceArm: 1.0, lastInputAgo: 0.2, inputIsOwn: false)
+                  && !G.userTookOver(sinceArm: 1.0, lastInputAgo: 0.2, inputIsOwn: true)
+                  && !G.userTookOver(sinceArm: 1.0, lastInputAgo: 1.2, inputIsOwn: false)
+                  && !G.userTookOver(sinceArm: 1.0, lastInputAgo: .infinity, inputIsOwn: false))
             check("spotify focus: the workspace open is used only when activate() failed, the app shows a window, and no input",
                   G.shouldOpen(frontIsBefore: false, beforeHasWindow: true, stillGuarding: true, userInput: false)
                   && !G.shouldOpen(frontIsBefore: true, beforeHasWindow: true, stillGuarding: true, userInput: false)
@@ -217,7 +250,7 @@ extension FeatureTests {
             var timing = SpotifyFocusGuard.Timing.live
             timing.window = 0.8; timing.quiet = 0.3; timing.ceiling = 2.5; timing.poll = 0.01
             timing.repairGap = 0.05; timing.reclaimWindow = 0.3; timing.fallbackDelay = 0.05
-            func pick(running: Bool, configure: (FakeDesk, FakeDesk.Runner) -> Void)
+            func pick(running: Bool, afterTap: @escaping (FakeDesk) -> Void = { _ in }, configure: (FakeDesk, FakeDesk.Runner) -> Void)
                 -> (before: String, after: String, longest: TimeInterval, desk: FakeDesk, runner: FakeDesk.Runner, ws: FixtureDockWorkspace,
                     guarding: Bool) {
                 let desk = FakeDesk(), runner = FakeDesk.Runner(running: running)
@@ -240,6 +273,7 @@ extension FeatureTests {
                 let before = desk.name(desk.front)
                 model.tapSong(SpotifySong(uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC", name: "S", artist: "A", artworkURL: nil,
                                           lastPlayed: Date(), starred: false))
+                afterTap(desk)
                 wait(running ? 4 : 6) { !focus.isGuarding && !runner.scripts.filter { $0.contains("play track") }.isEmpty }
                 let guarding = focus.isGuarding
                 try? FileManager.default.removeItem(at: log.url)
@@ -269,11 +303,34 @@ extension FeatureTests {
             check("spotify focus live: Spotify closed -> the guard ends by itself; no workspace open of Spotify",
                   !cold.guarding && cold.ws.opened.isEmpty)
 
-            // The user keeps typing in the front app during the cold start: the late jump is still given back.
-            let typing = pick(running: false) { desk, runner in runner.jumps = [0.6]; desk.inputAgo = 0.1 }
-            check(String(format: "spotify focus live: typing in the front app during a cold start -> the late jump is still given back (%@ -> %@, longest %.0f ms)",
+            // The user keeps typing in the front app during the cold start. Round 19 (S2): a key press outside Merlin ends
+            // the give-back part, so the late jump is hidden only; the front app comes back by macOS's own order (cost: if
+            // macOS fronts another app after the hide, the guard leaves it there).
+            let typing = pick(running: false) { desk, runner in runner.jumps = [0.6]; desk.inputAgo = 0.1; desk.nextAfterHide = nil }
+            check(String(format: "spotify focus live: typing in the front app during a cold start -> the late jump is hidden only, no activate (%@ -> %@, longest %.0f ms)",
                          typing.before, typing.after, typing.longest * 1000),
-                  typing.before == "Chrome" && typing.after == "Chrome" && typing.longest < 0.15 && typing.desk.hides >= 1)
+                  typing.before == "Chrome" && typing.after == "Chrome" && typing.longest < 0.15 && typing.desk.hides >= 1
+                  && typing.desk.activations == 0 && typing.desk.reopens == 0)
+
+            // Round 19 (S2): the user clicks another app 1 s after a pick (scaled: 0.2 s): that app stays in front.
+            func clickZalo(_ desk: FakeDesk) {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { desk.click(FakeDesk.zalo) }
+            }
+            let clicked = pick(running: true, afterTap: clickZalo) { desk, runner in runner.jumps = []; desk.nextAfterHide = nil }
+            check("spotify focus live: the user clicks another app 1 s after a pick -> that app stays in front (\(clicked.before) -> \(clicked.after))",
+                  clicked.after == "Zalo" && clicked.desk.activations == 0 && clicked.desk.reopens == 0 && !clicked.guarding)
+            // Then Spotify raises itself: it is hidden, and the user's app stays (no activate of the app in front before).
+            let raised = pick(running: true, afterTap: clickZalo) { desk, runner in runner.jumps = [0.5]; desk.nextAfterHide = nil }
+            check(String(format: "spotify focus live: the user clicked another app, then Spotify raises itself -> hidden, the user's app stays (%@ -> %@, longest %.0f ms)",
+                         raised.before, raised.after, raised.longest * 1000),
+                  raised.after == "Zalo" && raised.desk.hides >= 1 && raised.desk.activations == 0 && raised.desk.reopens == 0
+                  && raised.longest < 0.15)
+            // A click on Merlin's own panel (a second click on the mini player) is not a take-over: the give-back stays.
+            let own = pick(running: true, afterTap: { desk in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { desk.ownInput = true; desk.click(FakeDesk.chrome) }
+            }) { _, runner in runner.jumps = [0.5] }
+            check("spotify focus live: a click in Merlin's own panel, then Spotify raises itself -> the app in front before gets the front back (\(own.before) -> \(own.after))",
+                  own.after == "Chrome" && own.desk.hides >= 1 && own.desk.activations >= 1)
         }
 
         let fake = FakeSpotify()

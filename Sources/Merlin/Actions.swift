@@ -92,9 +92,9 @@ enum ActionCommand {
         // Timers and reminders.
         if match(#"^(?:cancel|stop|end|clear) (?:the |my |all |all my )?(?:timers?|reminders?)$"#, s) != nil { return Action(type: "timer_cancel") }
         if let g = match(#"^(?:start|set|make)(?: me)?(?: a| an)? "# + num + " " + unit + #" timer$"#, s)
-            ?? match(#"^(?:start|set|make)(?: me)?(?: a| an)? timer for "# + num + " " + unit + "$", s)
+            ?? match(#"^(?:start|set|make)(?: me)?(?: a| an)? timer(?: for me)? for "# + num + " " + unit + "$", s)
             ?? match(#"^(?:a |an )?"# + num + " " + unit + " timer$", s)
-            ?? match(#"^timer (?:for )?"# + num + " " + unit + "$", s),
+            ?? match(#"^(?:a |an )?timer(?: for me)? (?:for )?"# + num + " " + unit + "$", s),
            let secs = seconds(g[0], g[1]) {
             return Action(type: "timer_start", value: String(secs))
         }

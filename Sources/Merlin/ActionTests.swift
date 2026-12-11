@@ -71,7 +71,7 @@ extension FeatureTests {
         check("actions: 'what is a dock' stays a question", r("what is a dock") == .ask && r("What is a dock?") == .ask)
         check("actions: questions and other words stay questions",
               r("add 5 and 7") == .ask && r("how do I quit vim") == .ask && r("open the cheat sheet") == .ask
-              && r("play a game with me") == .ask && r("quit smoking tips") == .ask && r("can you open Safari") == .ask
+              && r("play a game with me") == .ask && r("quit smoking tips") == .ask
               && r("explain how to set a timer in python") == .ask)
         check("actions: 'add lunch to my calendar at 3' is still a calendar request", r("add lunch to my calendar at 3pm tomorrow") == .calendar)
         check("actions: 'add this to my macro note' is still a note command", r("add this to my macro note") == .addToNote("macro"))

@@ -44,14 +44,46 @@ enum CommandCenter {
     /// and routines the fixed actions may name. A fixed action comes first, with strict anchors ("add Calendar to the dock"
     /// would read as a calendar request otherwise), but "open X" opens a sheet called X before an app called X. Then
     /// calendar and video, exactly as before; a note command is checked last and only with strict rules (`NoteCommand`).
+    /// Round 19 (S2): the plain form first (every earlier route stays). Only when it is a question for Claude, the exact
+    /// rules read the words again without the wake and polite parts (`ruleWords`): "can you set a timer for ten minutes".
+    /// Calendar and video read only the plain form. The words that go on (to the agent loop, a chat, the own-words
+    /// checks) are never changed: this is for matching only.
     static func route(_ text: String, now: Date = Date(), sheets: [String] = [], actions: ActionContext = ActionContext()) -> Route {
-        if let a = ActionCommand.parse(text, context: actions) {
-            if a.type == "app_open", let note = NoteCommand.parse(text, sheets: sheets) { return note }
-            return .act(a)
-        }
+        if let a = actionRoute(text, sheets: sheets, actions: actions) { return a }
+        // The exact fixed actions on the plain words come before the calendar card ("can you remind me in ten minutes").
+        let plain = ruleWords(text)
+        let stripped = !plain.isEmpty && plain != text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped, let a = actionRoute(plain, sheets: sheets, actions: actions) { return a }
         if CalendarIntent.looksLikeRequest(text, now: now) { return .calendar }
         if let video = VideoIntent.parse(text) { return .video(video) }
-        return NoteCommand.parse(text, sheets: sheets) ?? .ask
+        if let note = NoteCommand.parse(text, sheets: sheets) { return note }
+        if stripped, let note = NoteCommand.parse(plain, sheets: sheets), note.isNoteCommand { return note }
+        return .ask
+    }
+
+    /// The fixed action (or, for "open X", a sheet called X) these exact words name.
+    private static func actionRoute(_ text: String, sheets: [String], actions: ActionContext) -> Route? {
+        guard let a = ActionCommand.parse(text, context: actions) else { return nil }
+        if a.type == "app_open", let note = NoteCommand.parse(text, sheets: sheets) { return note }
+        return .act(a)
+    }
+
+    /// Round 19 (S2): wake and polite parts in front, in any stack ("hey merlin, can you please …", "i need you to …",
+    /// "would you mind …"), and "please", "for me", "thanks" at the end.
+    static let leadParts = #"^[\s,.:;!]*(?:(?:hey|hi|ok|okay)[\s,]+(?:merlin|margin)|merlin|please|would you mind|(?:can|could|would|will) you|i (?:need|want) you to|i['’]d like you to|i would like you to|go ahead and)\b[\s,.:;!]*"#
+    static let tailParts = #"[\s,.:;!]*\b(?:please|for me|thanks|thank you)[\s,.:;!?]*$"#
+
+    /// Round 19 (S2): the one normaliser before the exact rules, for every spoken and typed entry: the words without the
+    /// wake and polite parts (`leadParts`, `tailParts`), case kept. For matching only.
+    static func ruleWords(_ text: String) -> String {
+        var s = cleaned(text)
+        while true {
+            let next = s.replacingOccurrences(of: leadParts, with: "", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: tailParts, with: "", options: [.regularExpression, .caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if next == s { return s }
+            s = next
+        }
     }
 }
 

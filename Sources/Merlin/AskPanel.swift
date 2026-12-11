@@ -1040,38 +1040,57 @@ final class AskPanelController {
         }
     }
 
-    /// Typed and sent in a blank chat (nothing highlighted, no picture, no video or document, no earlier turns): a command
-    /// such as "open microeconomics note" runs here, no Claude session starts, this empty chat closes, and the result line
-    /// shows where the chat was. False for anything else, which is asked as usual.
+    /// Typed and sent in a chat box (nothing highlighted, no picture, no video or document): a command such as "open
+    /// microeconomics note" runs here and no Claude session starts. Round 19 (S2): the same normaliser, rules and
+    /// `looksLikeRequest` gate as spoken words (`AgentRequest.typedPath`), in a blank box AND in a box with turns. A blank
+    /// box closes and the result line shows where it was; a box with turns stays open and the line shows in it as a
+    /// finished turn. Local mode: exact rules only. False for anything else, which is asked as usual.
     private func runTypedCommand(_ text: String) -> Bool {
-        guard selection.isBlank, model.video == nil, docIndex == nil, model.turns.isEmpty, model.attachments.isEmpty,
-              let runner = CommandRunner.shared else { return false }
-        guard let route = runner.commandRoute(text) else {
-            // Not a fixed command, but a request to act ("create a reminder in 30 minutes to eat lunch"): the agent loop.
-            if CalendarIntent.parse(text) == nil, VoiceNote.parse(text) != nil {
-                // "make a note of the SUVAT equations": Merlin writes the note; the lines show where the chat was.
-                let at = NSRect(x: panel.frame.minX + 12, y: panel.frame.maxY - 4, width: 1, height: 1)
-                close()
-                Toast.show("Writing the note…", near: at)
-                Task {
-                    let line = await VoiceNote.live(text) ?? "I couldn't write that note."
-                    await MainActor.run { Toast.show(line, near: at) }
-                }
-                return true
-            }
-            guard CalendarIntent.parse(text) == nil,
-                  AgentRequest.looksLikeRequest(CommandCenter.cleaned(text), context: runner.actionContext) || AgentBots.shared?.route(text) != nil,
-                  let start = AgentLoop.typedHook else { return false }
-            let spot = panel.frame
+        guard let runner = CommandRunner.shared else { return false }
+        let hasTurns = !model.turns.isEmpty
+        let blocked = !selection.isBlank || model.video != nil || docIndex != nil || !model.attachments.isEmpty
+        let local = effectiveLocalMode || plan?.isLocal == true || model.engine.isLocal
+        let path = AgentRequest.typedPath(text, context: runner.actionContext, sheets: runner.library.sheets.map(\.name),
+                                          hasTurns: hasTurns, blocked: blocked, local: local,
+                                          agentNamed: !hasTurns && AgentBots.shared?.route(text) != nil)
+        let spot = panel.frame
+        let at = NSRect(x: spot.minX + 12, y: spot.maxY - 4, width: 1, height: 1)
+        // Where the result line shows: a toast where the closed blank box was, or a finished turn in this box.
+        var turnID: UUID?
+        let show: (String) -> Void = { [weak self] line in
+            guard hasTurns else { return Toast.show(line, near: at) }
+            guard let self else { return }
+            turnID = self.model.commandTurn(id: turnID, question: text, line: line)
+            self.phase = .done
+            self.touch()
+            self.onUpdate?()
+        }
+        switch path {
+        case .chat:
+            return false
+        case .rule:
+            guard let route = runner.commandRoute(text) else { return false }
+            if !hasTurns { close() } // first, so "add this to …" takes the answer of the chat you used before this blank one
+            guard let line = runner.run(route) else { return true }
+            show(line)
+            return true
+        case .note:
+            // "make a note of the SUVAT equations": Merlin writes the note; the lines show where the chat was.
             close()
-            start(CommandCenter.cleaned(text), NSPoint(x: spot.minX + 12, y: spot.maxY - 4))
+            Toast.show("Writing the note…", near: at)
+            Task {
+                let line = await VoiceNote.live(text) ?? "I couldn't write that note."
+                await MainActor.run { Toast.show(line, near: at) }
+            }
+            return true
+        case .agent:
+            // Not a fixed command, but a request to act ("create a reminder in 30 minutes to eat lunch"): the agent loop,
+            // with the same yes dialogs, caps and own-words checks as a spoken task.
+            guard let start = AgentLoop.typedHook else { return false }
+            if !hasTurns { close() }
+            start(CommandCenter.cleaned(text), NSPoint(x: at.minX, y: at.minY), hasTurns ? { line in DispatchQueue.main.async { show(line) } } : nil)
             return true
         }
-        let spot = panel.frame
-        close() // first, so "add this to …" takes the answer of the chat you used before this blank one
-        guard let line = runner.run(route) else { return true }
-        Toast.show(line, near: NSRect(x: spot.minX + 12, y: spot.maxY - 4, width: 1, height: 1))
-        return true
     }
 
     private func send(_ prompt: String) {

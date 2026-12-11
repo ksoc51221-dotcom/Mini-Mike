@@ -160,6 +160,9 @@ struct LiveSpotifyBackend: SpotifyBackend {
 /// out of the front for `quiet` seconds. One front app per pick: a later send (the cold start's retry) never notes a new one.
 /// After a give-back, a third app can take the front late (macOS fronts "the next app" after the hide): within
 /// `reclaimWindow` the guard gives the front back once more, unless the user clicked or typed since the give-back.
+/// Round 19 (S2): the user takes over. A click or key outside Merlin's own panels after the guard armed (a click on
+/// another app, Cmd+Tab, a key press, a Dock click) ends the give-back part at once: from then on, Spotify in front is
+/// only hidden (no `activate()`, no reclaim, no workspace open), so the app the user went to stays in front.
 /// Cost: Spotify can show for a moment, and a Spotify window that was open behind other apps is hidden too.
 enum SpotifyFocusGuard {
     /// What was true just before the command.
@@ -218,16 +221,18 @@ enum SpotifyFocusGuard {
 
     /// The repair for the app now in front (`reclaims` done so far, `sinceRepair` since the last give-back, nil before the
     /// first). Spotify is always given back. A real click or key since the last give-back (`userInput`) stops a reclaim.
+    /// `tookOver` (Round 19, S2): the user clicked or typed outside Merlin since the guard armed: Spotify is only hidden
+    /// (`.giveBack(to: nil)`) and a third app is never taken back from.
     static func step(_ before: Before, activated: Activated, sinceRepair: TimeInterval?, userInput: Bool,
-                     reclaims: Int, timing: Timing = .live) -> Repair {
+                     reclaims: Int, tookOver: Bool = false, timing: Timing = .live) -> Repair {
         guard !before.spotifyWasFront else { return .none }
         switch activated {
         case .spotify:
-            return .giveBack(to: before.front)
+            return .giveBack(to: tookOver ? nil : before.front)
         case .before:
             return .none
         case .other:
-            guard reclaims < maxReclaims, !userInput, let pid = before.front, let since = sinceRepair,
+            guard !tookOver, reclaims < maxReclaims, !userInput, let pid = before.front, let since = sinceRepair,
                   since >= 0, since <= timing.reclaimWindow else { return .none }
             return .reclaim(to: pid)
         }
@@ -249,6 +254,13 @@ enum SpotifyFocusGuard {
     /// ago) is newer than it.
     static func userActed(sinceMark: TimeInterval, lastInputAgo: TimeInterval) -> Bool {
         lastInputAgo + inputSlack < sinceMark
+    }
+
+    /// Round 19 (S2): the user took over: the newest click or key came after the guard armed (`sinceArm` seconds ago;
+    /// the pick's own click is older) and did not go to Merlin's own panels (`inputIsOwn`: a second click on the mini
+    /// player, a new pick).
+    static func userTookOver(sinceArm: TimeInterval, lastInputAgo: TimeInterval, inputIsOwn: Bool) -> Bool {
+        userActed(sinceMark: sinceArm, lastInputAgo: lastInputAgo) && !inputIsOwn
     }
 
     /// After `activate()` the app in front before is still not in front: open it through the workspace (works from a
@@ -297,6 +309,8 @@ struct SpotifyDesk {
     /// The front app noted at the click (nil: `front`). Live: `frontmostApplication` only (read on the main thread, fresh
     /// there): a Spotify window on top behind another app in front must not count as "Spotify was in front".
     var baseline: (() -> App?)? = nil
+    /// Round 19 (S2): the newest click or key went to Merlin's own panels (not to another app). Called off the main thread.
+    var inputIsOwn: () -> Bool = { false }
 
     static let live = SpotifyDesk(
         front: {
@@ -334,7 +348,30 @@ struct SpotifyDesk {
             guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
             return App(pid: app.processIdentifier, name: app.localizedName ?? app.bundleIdentifier ?? "?",
                        isSpotify: app.bundleIdentifier == LiveSpotifyBackend.bundleID)
-        })
+        },
+        inputIsOwn: { SpotifyDesk.liveInputIsOwn() })
+
+    /// Round 19 (S2): the newest click or key went to Merlin itself. A key: Merlin is the app in front (keys go to the
+    /// front app's key window). A click: the top window under the pointer is Merlin's (window owner, layer and bounds
+    /// only; no titles, no permission; a see-through or screen-sized window is skipped). No main thread.
+    static func liveInputIsOwn() -> Bool {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let clicks: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let click = clicks.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? .infinity
+        let key = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        if key < click { return NSWorkspace.shared.frontmostApplication?.processIdentifier == me }
+        guard let at = CGEvent(source: nil)?.location else { return false }
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            guard let dict = w[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary), rect.contains(at) else { continue }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            if rect.width >= screen.width * 0.9 && rect.height >= screen.height * 0.9 { continue }
+            return (w[kCGWindowOwnerPID as String] as? pid_t) == me
+        }
+        return false
+    }
 
     /// The owner of the top normal window on screen (window owner and layer only; no titles, no permission needed).
     static func topWindowOwner() -> pid_t? {
@@ -396,6 +433,14 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
     /// and the guard must keep looking meanwhile.
     private let actions = DispatchQueue(label: "merlin.spotify.focus.actions", qos: .userInteractive)
     private var acting = false
+    /// Round 19 (S2): the user took over (`SpotifyFocusGuard.userTookOver`). Read on `actions` too, just before an
+    /// `activate()`, so a give-back already queued never fires after the user's click.
+    private let overLock = NSLock()
+    private var over = false
+    private var tookOver: Bool {
+        get { overLock.lock(); defer { overLock.unlock() }; return over }
+        set { overLock.lock(); over = newValue; overLock.unlock() }
+    }
 
     // Only on `queue`.
     private var timer: DispatchSourceTimer?
@@ -455,6 +500,7 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
         armedAt = now
         lastFront = front?.pid
         lastRepairAt = nil
+        tookOver = false
         reclaims = 0; repairs = 0
         spotifyOutSince = front?.isSpotify == true ? nil : now
         spotifyIn = front?.isSpotify == true ? now : nil
@@ -491,6 +537,14 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
         let changed = app?.pid != lastFront
         lastFront = app?.pid
         if changed { write("\(t(now)): front \(app?.name ?? "none")") }
+        // Round 19 (S2): a click or key outside Merlin since arming ends the give-back part (latched for this pick).
+        if !tookOver, !before.spotifyWasFront,
+           SpotifyFocusGuard.userActed(sinceMark: now.timeIntervalSince(armedAt), lastInputAgo: desk.lastInputAgo()),
+           SpotifyFocusGuard.userTookOver(sinceArm: now.timeIntervalSince(armedAt), lastInputAgo: desk.lastInputAgo(),
+                                          inputIsOwn: desk.inputIsOwn()) {
+            tookOver = true
+            write("\(t(now)): a click or key outside Merlin; no more give-backs, Spotify is only hidden")
+        }
 
         if isSpotify, !before.spotifyWasFront {
             // The user's own switch to Spotify (a click or key well after the send), once the minimum window is over (a
@@ -509,18 +563,19 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
             let input = kind == .other && lastRepairAt.map { SpotifyFocusGuard.userActed(sinceMark: now.timeIntervalSince($0),
                                                                                        lastInputAgo: desk.lastInputAgo()) } == true
             let repair = SpotifyFocusGuard.step(before, activated: kind, sinceRepair: lastRepairAt.map { now.timeIntervalSince($0) },
-                                                userInput: input, reclaims: reclaims, timing: timing)
+                                                userInput: input, reclaims: reclaims, tookOver: tookOver, timing: timing)
             if case .reclaim(let pid) = repair, !acting {
                 reclaims += 1
                 acting = true
                 let desk = desk, name = beforeName, line = "\(t(now)): \(app.name) took the front right after the give-back"
                 actions.async { [weak self] in
-                    let ok = desk.activate(pid)
+                    let skip = self?.tookOver ?? true
+                    let ok = skip ? nil : desk.activate(pid)
                     self?.queue.async {
                         guard let self else { return }
                         self.acting = false
-                        self.write(line + "; activate \(name) -> \(ok)")
-                        if self.timer != nil { self.fallback(to: pid) }
+                        self.write(line + (ok.map { "; activate \(name) -> \($0)" } ?? "; the user took over, no activate"))
+                        if ok != nil, self.timer != nil { self.fallback(to: pid) }
                     }
                 }
             }
@@ -534,12 +589,16 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
 
     private func giveBack(at now: Date) {
         guard let before, !acting else { return } // one give-back at a time (the last one may wait for the main thread)
+        // Round 19 (S2): after the user took over, Spotify is only hidden (`step` gives back to nil).
+        guard case .giveBack(let target) = SpotifyFocusGuard.step(before, activated: .spotify, sinceRepair: nil, userInput: false,
+                                                                  reclaims: 0, tookOver: tookOver, timing: timing) else { return }
         repairs += 1
         lastRepairAt = now
         acting = true
-        let desk = desk, pid = before.front, name = beforeName, stamp = t(now)
+        let desk = desk, name = beforeName, stamp = t(now)
         actions.async { [weak self] in
             let hid = desk.hideSpotify()
+            let pid = (self?.tookOver ?? true) ? nil : target
             let ok = pid.map { desk.activate($0) }
             let took = String(format: "%.0f ms", Date().timeIntervalSince(now) * 1000)
             self?.queue.async {
@@ -560,13 +619,13 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
             let frontIsBefore = self.desk.front()?.pid == pid
             let open = SpotifyFocusGuard.shouldOpen(frontIsBefore: frontIsBefore, beforeHasWindow: self.desk.hasWindow(pid),
                                                     stillGuarding: self.timer != nil,
-                                                    userInput: SpotifyFocusGuard.userActed(sinceMark: Date().timeIntervalSince(asked),
+                                                    userInput: self.tookOver || SpotifyFocusGuard.userActed(sinceMark: Date().timeIntervalSince(asked),
                                                                                            lastInputAgo: self.desk.lastInputAgo()))
             guard open, !self.acting else { return }
             self.acting = true
             let desk = self.desk, line = "\(self.t()): activate() was not enough; open \(self.beforeName) through the workspace"
             self.actions.async { [weak self] in
-                let fired = desk.reopen(pid)
+                let fired = (self?.tookOver ?? true) ? false : desk.reopen(pid)
                 self?.queue.async { self?.acting = false; self?.write(line + " -> \(fired)") }
             }
         }

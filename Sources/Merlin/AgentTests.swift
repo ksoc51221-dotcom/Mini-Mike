@@ -596,6 +596,7 @@ extension FeatureTests {
         agentR18F4RouteChecks(check)
         agentR18F5RetryChecks(check)
         agentR19R1Checks(check)
+        agentR19S2Checks(check)
         agentR18R2ChatOrderChecks(check)
         agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
@@ -1773,7 +1774,17 @@ extension FeatureTests {
             let sentence = "read my newest email from my tutor, put the deadline in my calendar and remind me the day before"
             var order: [String] = []
             var eventAsks = 0, reminderAsks = 0
-            let cMail = MailBackend(read: { _, _ in order.append("mail_read"); return AgentToolResult(text: "FROM: tutor@school.test\nDATE: Tuesday 1 December 2026\nSUBJECT: Essay deadline\nTEXT: Your economics essay is due on Friday 11 December 2026 at 17:00.\n---", isError: false) },
+            // The mail's dates follow the test clock (sent 3 days ago, due in 10 days), so "the day before" is never in
+            // the past, whatever the day the review runs.
+            let chainFmt = DateFormatter()
+            chainFmt.locale = Locale(identifier: "en_US_POSIX")
+            chainFmt.dateFormat = "EEEE d MMMM yyyy"
+            let chainNow = Date()
+            let chainSent: String = chainFmt.string(from: chainNow.addingTimeInterval(-3 * 86_400))
+            let chainDue: String = chainFmt.string(from: chainNow.addingTimeInterval(10 * 86_400))
+            let chainMail: String = "FROM: tutor@school.test\nDATE: " + chainSent + "\nSUBJECT: Essay deadline\nTEXT: Your economics essay is due on "
+                + chainDue + " at 17:00.\n---"
+            let cMail = MailBackend(read: { _, _ in order.append("mail_read"); return AgentToolResult(text: chainMail, isError: false) },
                                     compose: { _, send in order.append(send ? "mail_send" : "mail_draft"); return AgentToolResult(text: "x", isError: false) },
                                     confirmSend: { _, _ in order.append("ask_send"); return false })
             let cMac = MacBackend(contacts: { _ in order.append("contacts"); return AgentToolResult(text: "", isError: false) },
@@ -1828,6 +1839,9 @@ extension FeatureTests {
                            mail: mail, messages: hMsg, mac: mac)
             }, saveNote: { _, _ in "Saved" }, report: { _ in }, spend: AgentSpend(defaults: hd), store: hd)
             let hBots = AgentBots(pool: hPool, folder: hDir)
+            // A fixed clock at 15:00 local: the sleep window (04:00-12:00) must not depend on the real time of day.
+            let hNoon: Date = FeatureTests.fixedAfternoon()
+            hPool.now = { hNoon }
             let texter = hBots.create(name: "Texter", role: "sends short texts for the user", model: "haiku")!
             let sched = AgentSchedule(botID: texter.id, task: "Text +1 415 555 0100 that I'm running late", when: .daily(hour: 18, minute: 0), created: Date())
             _ = hBots.schedules.add(sched)
@@ -8814,7 +8828,8 @@ extension FeatureTests {
         func asks(_ t: String) -> Bool { if case .ask = after(t) { return true }; return false }
         let reminder = "hey Merlin can you set a reminder for me"
         let timer = "Merlin can you set a timer for me for five minutes"
-        check("r17 repro: the timer sentence goes to the agent loop", path(timer) == .agent)
+        // Round 19 (S2): the shared normaliser lets the exact timer rule read it (0 model calls); it used to go to the loop.
+        check("r17 repro: the timer sentence acts by the timer rule", path(timer) == .rule)
         check("r17 repro: the reminder sentence goes to the agent loop", path(reminder) == .agent)
         check("r17 repro: a reminder with no details handed back as QUESTION asks one question, not a plain chat",
               after(reminder) == .ask("What should I remind you about, and when? For example: “remind me to call Mum in 20 minutes”."))
@@ -9064,6 +9079,9 @@ extension FeatureTests {
               && typedMade.starter == nil && typedMade.creatorRules == nil)
         _ = rBots.schedules.add(made)
         func stored() -> AgentSchedule? { rBots.schedules.schedules.first { $0.id == made.id } }
+        // A fixed clock at 15:00 local: the sleep window (04:00-12:00) must not depend on the real time of day.
+        let afternoon: Date = FeatureTests.fixedAfternoon()
+        rPool.now = { afternoon }
         let first = run { _ = rBots.runRoutine(stored() ?? made, data: nil, catchUp: false) }
         let got = Set(first?.tools?.rules ?? [])
         check("r17c3 (a) 6 + 6: all 12 rules reach the run, with the target's: \(got.count)",
@@ -9123,7 +9141,7 @@ extension FeatureTests {
             (30, "open my school Teams page", "decide"), (31, "find my economics essay", "agent"),
             (32, "Merlin, open my downloads folder", "agent"), (33, "create a folder called physics on my desktop", "agent"),
             (34, "move the screenshots on my desktop into a folder", "agent"), (35, "please empty the trash", "agent"),
-            (36, "play Sugar by Maroon 5", "agent"), (37, "skip this song", "rule"), (38, "hey Merlin can you pause the music", "agent"),
+            (36, "play Sugar by Maroon 5", "agent"), (37, "skip this song", "rule"), (38, "hey Merlin can you pause the music", "rule"),
             (39, "turn it up", "decide"), (40, "make a note that the mock is on 3 December", "agent"),
             (41, "Merlin, what is the capital of Australia", "quick"), (42, "explain Newton's second law", "chat"),
             (43, "teach me how supply and demand work", "chat"), (44, "please translate good morning into Russian", "chat"),
@@ -10435,5 +10453,78 @@ extension FeatureTests {
         let whyClosed: Bool = AgentRequest.verdict("why did you pick that one?", chatOpen: false, context: ctx) == .talk
         let shorterClosed: Bool = AgentRequest.verdict("make the second part shorter", chatOpen: false, context: ctx) == .undecided
         check("r18r2: with no chat open, talk verdicts are unchanged", whyClosed && shorterClosed)
+    }
+}
+
+extension FeatureTests {
+    /// 15:00 local today: a fixed clock outside the sleep window (04:00-12:00), so checks do not depend on the real time.
+    static func fixedAfternoon() -> Date {
+        let cal: Calendar = .autoupdatingCurrent
+        let at: Date? = cal.date(bySettingHour: 15, minute: 0, second: 0, of: Date())
+        return at ?? Date()
+    }
+}
+
+
+// MARK: - Round 19, S2: one normaliser before the exact rules (spoken and typed); negations and non-orders never act.
+extension FeatureTests {
+    static func agentR19S2Checks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        func timer(_ s: String) -> Int? {
+            if case .act(let a) = CommandCenter.route(CommandCenter.cleaned(s), actions: ctx), ["timer_start", "reminder_start"].contains(a.type) { return Int(a.value ?? "") }
+            return nil
+        }
+        // The normaliser: wake and polite parts off in any stack, the end parts off, case kept; for matching only.
+        check("r19s2: the normaliser strips stacked wake and polite parts and the end parts, case kept",
+              CommandCenter.ruleWords("Hey Merlin, can you please set a timer for me, thanks") == "set a timer"
+              && CommandCenter.ruleWords("merlin could you please open Notes please") == "open Notes"
+              && CommandCenter.ruleWords("I need you to start a 5 minute timer for me") == "start a 5 minute timer"
+              && CommandCenter.ruleWords("would you mind, please, pausing") == "pausing"
+              && CommandCenter.ruleWords("I'd like you to remind me in ten minutes") == "remind me in ten minutes")
+        // Timer forms: act by rule, 0 model calls, spoken and typed, chat open and closed.
+        let timers: [(String, Int)] = [("can you set a timer for me for ten minutes", 600), ("could you please set a timer for 5 minutes", 300),
+                                       ("set a timer for me for ten minutes", 600), ("start a timer for me for ten minutes", 600),
+                                       ("a ten minute timer", 600), ("timer 10 min", 600), ("hey merlin, will you set a 10 minute timer for me please", 600),
+                                       ("can you remind me in ten minutes", 600)]
+        var calls = 0
+        let spy: (String) -> RouteLabel? = { _ in calls += 1; return .talk }
+        let spokenMiss = timers.filter { s, secs in
+            [false, true].contains { open in AgentRequest.spokenPath(s, context: ctx, chatOpen: open, label: spy) != .rule } || timer(s) != secs }
+        check("r19s2: the timer forms act by rule when spoken, chat open and closed, 0 model calls (missed: \(spokenMiss.map(\.0)))",
+              spokenMiss.isEmpty && calls == 0)
+        let typedMiss = timers.filter { s, _ in
+            [false, true].contains { turns in AgentRequest.typedPath(s, context: ctx, hasTurns: turns, blocked: false, local: false) != .rule } }
+        check("r19s2: the timer forms act by rule when typed, blank box and box with turns (missed: \(typedMiss.map(\.0)))", typedMiss.isEmpty)
+        // The plain-word action pass runs before the calendar card; a polite calendar sentence must still reach the card.
+        check("r19s2: a polite calendar sentence still goes to the calendar card",
+              CommandCenter.route("could you add lunch with Sam to my calendar on Friday at 1pm", actions: ctx) == .calendar)
+        check("r19s2: polite forms the rules used to miss now act by rule (\"can you open Safari\", \"can you show my notes\")",
+              CommandCenter.route("can you open Safari", actions: ctx).isNoteCommand && CommandCenter.route("can you show my notes") == .openNotes)
+        check("r19s2: a selection, a picture, a video or a document keeps typed words a chat; Local mode still runs exact rules",
+              AgentRequest.typedPath("set a timer for 5 minutes", context: ctx, hasTurns: false, blocked: true, local: false) == .chat
+              && AgentRequest.typedPath("set a timer for 5 minutes", context: ctx, hasTurns: false, blocked: false, local: true) == .rule
+              && AgentRequest.typedPath("take a screenshot of my desktop and save it to downloads", context: ctx, hasTurns: false, blocked: false, local: true) == .chat)
+        check("r19s2: a box with turns keeps chat words in the chat (\"make it shorter\", a lone \"next\")",
+              AgentRequest.typedPath("make it shorter", context: ctx, hasTurns: true, blocked: false, local: false) == .chat
+              && AgentRequest.typedPath("next", context: ctx, hasTurns: true, blocked: false, local: false) == .chat
+              && AgentRequest.typedPath("next", context: ctx, hasTurns: false, blocked: false, local: false) == .rule)
+
+        // Negation and non-orders: never act (no rule, no agent, no wide run), even when the route model would say act.
+        let never = ["can you not set a timer for ten minutes", "don't set a timer for ten minutes", "do not set a timer for 5 minutes",
+                     "never set a timer for me", "should I set a timer", "how do I set a timer", "why did you set a timer",
+                     "what does set a timer mean", "please don't pause the music", "could you not remind me in ten minutes"]
+        let act: (String) -> RouteLabel? = { _ in .act }
+        let leaked = never.filter { s in
+            [false, true].contains { open in
+                ![.chat, .quick].contains(AgentRequest.spokenPath(s, context: ctx, chatOpen: open, label: act))
+                    || ![.chat, .quick].contains(AgentRequest.spokenPath(s, context: ctx, chatOpen: open) { _ in nil })
+            } }
+        check("r19s2: negations and non-orders never act when spoken, chat open and closed, any route label (leaked: \(leaked))", leaked.isEmpty)
+        let typedLeaked = never.filter { s in
+            [false, true].contains { turns in AgentRequest.typedPath(s, context: ctx, hasTurns: turns, blocked: false, local: false) != .chat } }
+        check("r19s2: negations and non-orders never act when typed, blank box and box with turns (leaked: \(typedLeaked))", typedLeaked.isEmpty)
+        check("r19s2: \"switch do not disturb on\" and \"is my wifi on\" are not read as negations or talk",
+              !AgentRequest.notAnOrder(["switch", "do", "not", "disturb", "on"]) && !AgentRequest.notAnOrder(["do", "not", "disturb"])
+              && AgentRequest.spokenPath("is my wifi on", context: ctx, label: { _ in nil }) != .chat)
     }
 }
