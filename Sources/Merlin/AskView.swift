@@ -97,6 +97,9 @@ final class AskModel: ObservableObject {
     var onToggleStar: (() -> Void)?
     var onQuizFinished: ((QuizResult) -> Void)?
     var onAsk: ((_ prompt: String) -> Void)?
+    /// S2b: words the user typed in this box or spoke to it (`submit`'s typed branch, `AgentDock.openChat`'s spoken ask).
+    /// Only these may hand an order to Merlin's tools. nil: they go to `onAsk` like every other question.
+    var onUserAsk: ((_ prompt: String) -> Void)?
     /// Typed text in a blank chat: true when it was a command and has run (see `CommandRunner`).
     var onCommand: ((_ text: String) -> Bool)?
     /// The Learn toggle was used: remember it for the next chat.
@@ -262,11 +265,12 @@ final class AskModel: ObservableObject {
                 return
             }
             draft = ""
-            ask(display: q, prompt: q)
+            ask(display: q, prompt: q, userAuthored: true) // S2b: the user's own typed words
         }
     }
 
-    func ask(display: String, prompt: String, spoken: Bool = false) {
+    /// `userAuthored`: S2b, true only for the user's own typed or spoken words (never a chip, a board node, a retry).
+    func ask(display: String, prompt: String, spoken: Bool = false, userAuthored: Bool = false) {
         guard canSubmit else { return }
         let shown = attachments.isEmpty ? display : display + Self.screenshotSuffix
         withAnimation(Motion.animation(Motion.functional)) {
@@ -275,18 +279,21 @@ final class AskModel: ObservableObject {
             status = nil
         }
         speech.autoPlayNext = true // if the answer speaks, play the first clip once
+        if userAuthored, let onUserAsk { return onUserAsk(prompt) }
         onAsk?(prompt)
     }
 
     /// Round 19 (S2): a typed command's result line as a finished turn in this box (no Claude call). `id` nil adds the
     /// turn; otherwise that turn's line is replaced (an agent run's later lines). Returns the turn's id.
     @discardableResult
-    func commandTurn(id: UUID?, question: String, line: String) -> UUID {
+    func commandTurn(id: UUID?, question: String, line: String, isError: Bool = false) -> UUID {
         if let id, let i = turns.firstIndex(where: { $0.id == id }) {
             turns[i].answer = line
+            turns[i].isError = isError // S2b: a refused or failed hand-off shows as an error turn
             return id
         }
-        let turn = Turn(question: question, answer: line, done: true)
+        var turn = Turn(question: question, answer: line, done: true)
+        turn.isError = isError
         withAnimation(Motion.animation(Motion.functional)) { turns.append(turn) }
         return turn.id
     }
@@ -378,6 +385,24 @@ final class AskModel: ObservableObject {
             if let i = turns.indices.last, !turns[i].done { turns[i].answer = "" }
             status = label
         }
+    }
+
+    /// S2b: ends the newest turn at once with `line` (a chat hand-off: the held token is never shown, nothing still
+    /// typing in can land after it). Returns the turn's id, for `commandTurn(id:)`.
+    @discardableResult
+    func settleNewestTurn(_ line: String) -> UUID? {
+        finishWhenDrained = false
+        stopAnimations()
+        pending = ""
+        guard let i = turns.indices.last else { return nil }
+        withAnimation(Motion.animation(Motion.functional)) {
+            turns[i].answer = line
+            turns[i].done = true
+            turns[i].isError = false
+            isStreaming = false
+            status = nil
+        }
+        return turns[i].id
     }
 
     func finishTurn() {

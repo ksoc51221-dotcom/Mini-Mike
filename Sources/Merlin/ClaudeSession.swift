@@ -66,8 +66,12 @@ final class ClaudeSession: AnswerSession {
     private var lastTotalCost = 0.0
     private var lastTotalApi = 0.0
 
+    /// S2b: this chat may hand an order to Merlin's tools (its prompt has `Prompts.handoffRule`). Fixed at start.
+    let handoff: Bool
+
     init(model: ModelChoice, webSearch: Bool, features: Prompts.Features = .all,
-         modelID: String? = nil, effort: String? = nil, system: String? = nil) {
+         modelID: String? = nil, effort: String? = nil, system: String? = nil, handoff: Bool = false) {
+        self.handoff = handoff
         self.model = model
         self.modelID = modelID
         self.effort = effort
@@ -86,7 +90,7 @@ final class ClaudeSession: AnswerSession {
     var startingSystemPrompt: String { fixedSystemPrompt ?? currentSystemPrompt }
     private var fixedSystemPrompt: String?
     private var currentSystemPrompt: String {
-        systemPrompt ?? Prompts.personalized(Prompts.system(webSearch: webSearch, sectors: Library.shared.sectorsForPrompt, sectorHints: Library.shared.sectorHintsForPrompt, features: features))
+        systemPrompt ?? Prompts.personalized(Prompts.system(webSearch: webSearch, sectors: Library.shared.sectorsForPrompt, sectorHints: Library.shared.sectorHintsForPrompt, features: features, handoff: handoff))
     }
 
     /// Settles the system prompt this session starts with (called by `start()`; tests call it without starting a process).

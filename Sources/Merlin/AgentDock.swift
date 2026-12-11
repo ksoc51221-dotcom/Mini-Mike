@@ -162,11 +162,12 @@ final class AgentDock {
         if let current = target, !current.isEmptyChat {
             markOpen(current)
             syncPanel()
-            current.ask(question, display: question, spoken: true)
+            current.ask(question, display: question, spoken: true, userAuthored: true) // S2b: the user's own spoken words
             return
         }
         let m = selection.mouse
-        open(selection, iconFrame: NSRect(x: m.x + 6, y: m.y - 32, width: 26, height: 26))?.ask(question, display: question, spoken: true)
+        open(selection, iconFrame: NSRect(x: m.x + 6, y: m.y - 32, width: 26, height: 26))?
+            .ask(question, display: question, spoken: true, userAuthored: true) // S2b: the user's own spoken words
     }
 
     /// A chat about some saved text that starts by asking `prompt` (the History window's "Quiz me on this").
