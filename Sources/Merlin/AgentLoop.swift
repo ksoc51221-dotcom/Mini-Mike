@@ -1033,7 +1033,7 @@ final class AgentLoop {
                                                                  "hooks": [["type": "command", "timeout": 300, "command": cmd]]]],
                                                  "PostToolUse": [["matcher": "mcp__claude-in-chrome__read_page|mcp__claude-in-chrome__find",
                                                                   "hooks": [["type": "command", "timeout": 30, "command": seen]]]]]]
-        return String(decoding: (try? JSONSerialization.data(withJSONObject: settings, options: [.withoutEscapingSlashes])) ?? Data(), as: UTF8.self)
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: settings, options: [.withoutEscapingSlashes, .sortedKeys])) ?? Data(), as: UTF8.self)
     }
 
     /// The prompt of a quick answer (the answer profile).
@@ -1101,7 +1101,8 @@ final class AgentLoop {
                           moneyGates: Bool = MoneyGates.on, chatSoFar: String? = nil) -> [String] {
         let config: [String: Any] = ["mcpServers": ["merlin": ["type": "http", "url": "http://127.0.0.1:\(port)/mcp",
                                                               "headers": ["Authorization": "Bearer \(token)"]]]]
-        let json = String(decoding: (try? JSONSerialization.data(withJSONObject: config, options: [.withoutEscapingSlashes])) ?? Data(), as: UTF8.self)
+        // S2b: sorted keys, so the same run always gets the same arguments (a dictionary's order differs per instance).
+        let json = String(decoding: (try? JSONSerialization.data(withJSONObject: config, options: [.withoutEscapingSlashes, .sortedKeys])) ?? Data(), as: UTF8.self)
         // Chrome only for a worker that has Merlin's tools (so the gate hook is on) and only while the switch is on.
         let chrome = profile.chrome && profile.worker && profile.merlinTools && chromeSwitch
         // Clicks and typing: only on top of Chrome, and only with the second switch on (the gate checks every call).
