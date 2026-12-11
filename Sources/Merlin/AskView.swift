@@ -402,7 +402,9 @@ final class AskModel: ObservableObject {
             isStreaming = false
             status = nil
         }
-        return turns[i].id
+        let id = turns[i].id
+        onTurnComplete?() // S2b repair 6c: saved like any finished turn
+        return id
     }
 
     func finishTurn() {

@@ -157,17 +157,18 @@ final class AgentDock {
 
     /// A spoken question. It goes to the chat you're typing in as a follow-up; with nothing highlighted it goes to the chat
     /// you used last; otherwise (new text highlighted) a new chat opens about it and asks.
-    func openChat(_ selection: Selection, asking question: String) {
+    /// `userAuthored` (S2b repair 6c): true only for the user's raw spoken words, never a joined follow-up or model text.
+    func openChat(_ selection: Selection, asking question: String, userAuthored: Bool = false) {
         let target = stayOpen ? (openAgents.last(where: \.isFocused) ?? (selection.isBlank ? front : nil)) : front
         if let current = target, !current.isEmptyChat {
             markOpen(current)
             syncPanel()
-            current.ask(question, display: question, spoken: true, userAuthored: true) // S2b: the user's own spoken words
+            current.ask(question, display: question, spoken: true, userAuthored: userAuthored) // S2b: only the caller's raw words
             return
         }
         let m = selection.mouse
         open(selection, iconFrame: NSRect(x: m.x + 6, y: m.y - 32, width: 26, height: 26))?
-            .ask(question, display: question, spoken: true, userAuthored: true) // S2b: the user's own spoken words
+            .ask(question, display: question, spoken: true, userAuthored: userAuthored) // S2b: only the caller's raw words
     }
 
     /// A chat about some saved text that starts by asking `prompt` (the History window's "Quiz me on this").

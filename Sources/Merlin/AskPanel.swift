@@ -245,6 +245,8 @@ final class AskPanelController {
     private var handoffWords = ""
     private var handoffSeq = 0
     private var taskNotes: [ChatHandoff.Note] = []
+    /// S2b repair 6c: the notes sent with the newest message; dropped from `taskNotes` only once Claude answers it.
+    private var notesInFlight: [ChatHandoff.Note] = []
     /// This video chat's answers come from the model on this Mac (it reads the transcript in parts), and the task doing so.
     private var videoLocal = false
     private var videoTask: Task<Void, Never>?
@@ -1144,6 +1146,7 @@ final class AskPanelController {
             // S2b: a box closed while the run worked: the run goes on and ends with a Toast.
             guard !closed else { return Toast.show(line, near: at) }
             _ = model.commandTurn(id: turnID, question: words, line: line, isError: isError)
+            turnCompleted() // S2b repair 6c: the result is saved like a normal answer
         case .question:
             taskNotes.removeAll { $0.seq == seq }
             guard !closed else { return }
@@ -1153,6 +1156,13 @@ final class AskPanelController {
         if !model.isStreaming { phase = .done } // a newer turn may still be answering
         touch()
         onUpdate?()
+    }
+
+    /// S2b repair 6c: Claude answers the message the notes went with: the finished ones leave the queue.
+    private func noteAccepted() {
+        guard !notesInFlight.isEmpty else { return }
+        taskNotes = ChatHandoff.afterAnswer(taskNotes, sent: notesInFlight)
+        notesInFlight = []
     }
 
     /// S2b: the words were a question after all: this chat answers them in the same turn. The token check is off for
@@ -1512,7 +1522,8 @@ final class AskPanelController {
         // S2b: what Merlin did for earlier hand-offs goes before this message, as data (no extra Claude turn).
         let notes = session is ClaudeSession ? ChatHandoff.notesBlock(taskNotes) : ""
         session?.send(notes + text, images: images)
-        if !notes.isEmpty { taskNotes.removeAll { !$0.running } }
+        // S2b repair 6c: the notes leave the queue only when Claude answers this message (`noteAccepted`).
+        notesInFlight = notes.isEmpty || session == nil ? [] : taskNotes
     }
 
     private func startLocal(_ prompt: String, earlier: [(question: String, answer: String)] = []) {
@@ -1701,6 +1712,7 @@ final class AskPanelController {
         if (session as? ClaudeSession)?.handoff != true { handoffGate = HandoffGate() }
         switch event {
         case .delta(let text):
+            noteAccepted()
             guard let shown = handoffGate.feed(text) else { break } // held: it may be the whole token
             let wasResearching = model.status != nil
             model.append(shown)
@@ -1711,6 +1723,7 @@ final class AskPanelController {
             onUpdate?()
         case .turnDone:
             stopWatchdog()
+            noteAccepted()
             switch handoffGate.result(ok: true) {
             case .handoff:
                 handOff()
@@ -1729,6 +1742,7 @@ final class AskPanelController {
         case .error(let message):
             stopWatchdog()
             if case .show(let held) = handoffGate.result(ok: false), !held.isEmpty { model.append(held) } // never a hand-off
+            notesInFlight = [] // S2b repair 6c: not answered: the notes go with the next message
             model.fail(message, sessionDead: !(session?.isAlive ?? false))
             phase = .failed
         case .unavailable(let reason):
@@ -2091,6 +2105,12 @@ enum ChatHandoff {
         exchanges.suffix(3).flatMap { q, a in
             ["User: " + AgentEvents.inline(String(q.prefix(600))), "Merlin: " + AgentEvents.inline(String(a.prefix(600)))]
         }.joined(separator: "\n")
+    }
+
+    /// S2b repair 6c: the notes left after Claude answered a message that carried `sent`: a finished note that went
+    /// with it is dropped; a running one, or one that came in after the send, stays.
+    static func afterAnswer(_ notes: [Note], sent: [Note]) -> [Note] {
+        notes.filter { $0.running || !sent.contains($0) }
     }
 
     /// The TASK RESULT and TASK RUNNING lines that go before the next message ("" with no note).

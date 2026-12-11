@@ -318,12 +318,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         guard !request && verdict == .talk else { return run() }
-        if AgentRequest.pointsAtScreen(text) { return askSpoken(text) }
+        if AgentRequest.pointsAtScreen(text) { return askSpoken(text, userAuthored: true) } // raw spoken words
         let mouse = NSEvent.mouseLocation
         guard let app = NSWorkspace.shared.frontmostApplication else { return run() }
         SelectionReader.read(app: app, mouse: mouse, allowCopy: false) { [weak self] found in
             if let found, !found.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self?.dock.openChat(found, asking: text)
+                self?.dock.openChat(found, asking: text, userAuthored: true) // raw spoken words
                 return
             }
             run()
@@ -349,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingSpoken = text // the picture isn't taken yet: `finishPoint` picks the words up
             return
         }
-        askSpoken(text)
+        askSpoken(text, userAuthored: true) // raw spoken words
     }
 
     /// The agent loop (C1b): Claude gets the words and Merlin's tools and does the task; `report` shows the status lines
@@ -380,7 +380,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mouse = NSEvent.mouseLocation, app = NSWorkspace.shared.frontmostApplication
         guard let runner = commands.actions else {
             if let onQuestion { return onQuestion() } // S2b: a chat hand-off never opens a second chat
-            return askSpoken(text, mouse: mouse, app: app)
+            // S2b repair 6c: with `ownWords` the text is joined (Merlin's question is in it): never the user's own words.
+            return askSpoken(text, mouse: mouse, app: app, userAuthored: ownWords == nil)
         }
         // Round 18, W3: today's spoken money. A wide task needs a full run's cap left; a short command a little. A refused
         // run says so in one line and never moves to the agents' meter.
@@ -452,7 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     report(line)
                 case .chat:
                     if let onQuestion { return onQuestion() } // S2b: never a second chat
-                    self.askSpoken(text, mouse: mouse, app: app)
+                    self.askSpoken(text, mouse: mouse, app: app, userAuthored: ownWords == nil) // joined text: false
                 }
             }
         }
@@ -462,13 +463,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Claude says needs more, or a failure, goes to a chat too.
     private func quickAnswer(_ text: String) {
         let mouse = NSEvent.mouseLocation, app = NSWorkspace.shared.frontmostApplication
-        guard let app, !answerer.isRunning, let runner = commands.actions else { return askSpoken(text, mouse: mouse, app: app) }
+        guard let app, !answerer.isRunning, let runner = commands.actions else { return askSpoken(text, mouse: mouse, app: app, userAuthored: true) }
         // Round 18, W3: with today's spoken money used, the question goes to a chat instead (not a spoken run).
-        guard SpokenLimits.gate(wide: false, spentToday: spokenSpend.today) == .run else { return askSpoken(text, mouse: mouse, app: app) }
+        guard SpokenLimits.gate(wide: false, spentToday: spokenSpend.today) == .run else { return askSpoken(text, mouse: mouse, app: app, userAuthored: true) }
         SelectionReader.read(app: app, mouse: mouse, allowCopy: false) { [weak self] found in
             guard let self else { return }
             if let found, !found.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return self.dock.openChat(found, asking: text)
+                return self.dock.openChat(found, asking: text, userAuthored: true) // raw spoken words
             }
             self.voice.say("Looking it up…")
             let tools = AgentTools(runner: runner, confirmScript: { _, _ in false })
@@ -482,7 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let words = Double(line.split(separator: " ").count)
                     Toast.show(line, near: NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1), seconds: min(20, 3 + words / 3))
                 } else {
-                    self.askSpoken(text, mouse: mouse, app: app)
+                    self.askSpoken(text, mouse: mouse, app: app, userAuthored: true) // raw spoken words
                 }
             }
         }
@@ -490,14 +491,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A spoken question with no picture: to the open chat, or a new one about what's highlighted.
     /// `mouse` and `app`: read when the words came (the agent loop hands a question back seconds later).
+    /// `userAuthored` (S2b repair 6c): true only when `text` is the user's raw spoken or typed words (a chat may then
+    /// hand the words to Merlin's tools); a joined follow-up or any other text passes false.
     private func askSpoken(_ text: String, mouse: NSPoint = NSEvent.mouseLocation,
-                           app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) {
+                           app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication, userAuthored: Bool = false) {
         guard let app else { return }
         SelectionReader.read(app: app, mouse: mouse, allowCopy: false) { [weak self] found in
             let selection = found ?? Selection(text: "", appName: app.localizedName ?? "your screen",
                                                context: ContextBox(resolved: nil), pid: app.processIdentifier,
                                                mouse: mouse, bundleID: app.bundleIdentifier)
-            self?.dock.openChat(selection, asking: text)
+            self?.dock.openChat(selection, asking: text, userAuthored: userAuthored)
         }
     }
 
@@ -577,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func flushSpoken() {
         guard let text = pendingSpoken else { return }
         pendingSpoken = nil
-        askSpoken(text)
+        askSpoken(text, userAuthored: true) // raw spoken words
     }
 
     /// "Summarize this video" said aloud: the same summarizer as the menu's.
