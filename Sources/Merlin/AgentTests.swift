@@ -10777,8 +10777,9 @@ extension FeatureTests {
         func src(_ f: String) -> String { (try? String(contentsOf: dir.appendingPathComponent(f), encoding: .utf8)) ?? "" }
         let panel = src("AskPanel.swift"), view = src("AskView.swift"), dock = src("AgentDock.swift"), board = src("BoardView.swift")
         func count(_ s: String, _ of: String) -> Int { s.components(separatedBy: of).count - 1 }
-        check("r19s2b chat-b: only the typed box and the spoken ask set userAuthored; every retried turn turns the check off",
-              count(view, "userAuthored: true)") == 1 && count(dock, "userAuthored: true)") == 2 && !board.contains("userAuthored")
+        check("r19s2b chat-b: only the typed box and the spoken ask set userAuthored (the dock passes its caller's flag on); every retried turn turns the check off",
+              count(view, "userAuthored: true)") == 1 && count(dock, "userAuthored: true)") == 0
+              && count(dock, "userAuthored: userAuthored) // S2b: only the caller's raw words") == 2 && !board.contains("userAuthored")
               && count(panel, "handoffGate = HandoffGate() // S2b: a retried turn never hands off") == 4)
         // The local guard: the token alone never starts a loop.
         let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
