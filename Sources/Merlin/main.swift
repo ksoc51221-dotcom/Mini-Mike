@@ -6,7 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AgentScheduler.shared?.stop()
         agents.stopAllNow()
-        agent.stop(force: true)
+        for loop in spokenLoops.values { loop.stop(force: true) } // S2b: every spoken or typed run stops
         answerer.stop(force: true)
         MainActor.assumeIsolated { NoteWindow.flush() } // the last typed words of an open note are saved
     }
@@ -35,7 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dropComingPicture = false
     /// "Open microeconomics note", "show my chats": commands that act and open no chat (spoken here, typed in a blank chat).
     private lazy var commands = CommandRunner.live(dock: dock)
-    private let agent = AgentLoop()
+    /// S2b: one `AgentLoop` per spoken or typed run, up to `maxSpokenRuns` at once (apart from the pool's 3). Each
+    /// run's finish reads its own captured loop, never a shared one.
+    private var spokenLoops: [ObjectIdentifier: AgentLoop] = [:]
+    static let maxSpokenRuns = 3
+    static let spokenRunsFullLine = "Three tasks are running. Say it again when one ends."
     /// Quick answers (a spoken fact question): their own loop, so a running command never blocks one.
     private let answerer = AgentLoop()
     /// Round 18, W3: the spoken loops' own day meter (never the agents' `AgentSpend`).
@@ -98,7 +102,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentLoop.typedHook = { [weak self] text, spot, box in
             guard let self else { return }
             self.pendingTask = AgentRequest.pending(self.pendingTask, after: .typedCommand) // Repair A1 (E, G)
-            self.runAgent(text, followUp: false) { line in
+            // S2b: the spoken run's profile too (it acts or answers; sure talk gets no Merlin tool). The box or a Toast shows every line.
+            self.runAgent(text, followUp: false, profile: AgentRequest.spokenProfile(text, context: self.commands.actionContext),
+                          spokenToast: false) { line in
                 if let box { return box(line) } // Round 19 (S2): typed in a box with turns: the line shows in that box
                 Toast.show(line, near: NSRect(x: spot.x, y: spot.y, width: 1, height: 1))
             }
@@ -269,39 +275,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.voice.say(line)
             }
         case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && AgentRequest.looksLikeRequest(text, context: commands.actionContext):
-            // No rule fits, but it asks Merlin to do something: the agent loop (Claude with Merlin's tools).
-            return runAgent(text) { [weak self] line in
-                guard let self, !self.voice.isTalking else { return }
-                self.voice.say(line)
-            }
-        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing
-                        && AgentRequest.verdict(text, chatOpen: dock.hasOpenChat, context: commands.actionContext) == .act:
-            // Round 18 (W1, F2): a sure order to this Mac that no rule reads: the same loop, wide (Sonnet, more steps).
-            return runAgent(text, profile: .wide) { [weak self] line in
-                guard let self, !self.voice.isTalking else { return }
-                self.voice.say(line)
-            }
-        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing
-                        && AgentRequest.verdict(text, chatOpen: dock.hasOpenChat, context: commands.actionContext) == .undecided:
-            // Round 18 (F2): the lists can't tell act from talk: one short Haiku call (`SpokenRoute`) decides. A newer
-            // press drops this answer; the chat, picture and pointing state are read again when it comes.
-            let seq = routeSeq
-            SpokenRoute.decide(text, cue: routeCue) { [weak self] label in
-                guard let self, seq == self.routeSeq else { return }
-                let free = self.pendingPicture == nil && !self.pointAsk.isActive && !self.pointCapturing
-                if free, AgentRequest.decided(text, label: label, chatOpen: self.dock.hasOpenChat) == .wide {
-                    return self.runAgent(text, profile: .wide) { [weak self] line in
-                        guard let self, !self.voice.isTalking else { return }
-                        self.voice.say(line)
-                    }
-                }
-                self.spokenTalk(text)
-            }
-            return
+            // No rule fits, but it asks Merlin to do something: the spoken run, with a chat open too (as before).
+            return spokenRun(text)
+        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && dock.hasOpenChat
+                        && AgentRequest.verdict(text, chatOpen: true, context: commands.actionContext) != .talk:
+            // Round 18 (R2), kept: with a chat open, a sure order or an order-shaped wish ("remind me …", "turn off my …")
+            // still acts: the spoken run decides it, as the route model did. Talk about the chat's answer stays there.
+            return spokenRun(text)
+        case .ask where pendingPicture == nil && !pointAsk.isActive && !pointCapturing && !dock.hasOpenChat:
+            // Round 19 (S2b): every other spoken sentence with no chat open: ONE loop run that acts or answers
+            // (`spokenRun`). The route model (`SpokenRoute`) and the quick answer leave the spoken path.
+            return spokenRun(text)
         case .calendar, .ask:
             break
         }
         spokenTalk(text, quickOK: route == .ask) // a calendar sentence never gets a quick answer (as before)
+    }
+
+    /// Round 19 (S2b): the spoken run. Local mode keeps talk that is not a sure order the old way (a local chat). Sure
+    /// talk that points at the screen, or said with text highlighted, goes to a chat as before (the AX read only for
+    /// talk). Then one loop run with `AgentRequest.spokenProfile` (model pick and the no-tools guard for talk).
+    private func spokenRun(_ text: String) {
+        let context = commands.actionContext, chatOpen = dock.hasOpenChat
+        let request = AgentRequest.looksLikeRequest(text, context: context)
+        let verdict = AgentRequest.verdict(text, chatOpen: chatOpen, context: context)
+        if Settings.shared.localMode && !request && verdict != .act { return spokenTalk(text) }
+        let run = { [weak self] in
+            guard let self else { return }
+            self.runAgent(text, profile: AgentRequest.spokenProfile(text, context: context, chatOpen: chatOpen)) { [weak self] line in
+                guard let self, !self.voice.isTalking else { return }
+                self.voice.say(line)
+            }
+        }
+        guard !request && verdict == .talk else { return run() }
+        if AgentRequest.pointsAtScreen(text) { return askSpoken(text) }
+        let mouse = NSEvent.mouseLocation
+        guard let app = NSWorkspace.shared.frontmostApplication else { return run() }
+        SelectionReader.read(app: app, mouse: mouse, allowCopy: false) { [weak self] found in
+            if let found, !found.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self?.dock.openChat(found, asking: text)
+                return
+            }
+            run()
+        }
     }
 
     /// Spoken talk: a short fact question with no chat open gets a quick answer; otherwise the words go with a
@@ -330,13 +346,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// and the last line. If Claude reads the words as a question, they go to a chat as before.
     /// Repair A1 (E, F): the follow-up waits for the next press only on a spoken run whose line is really spoken (the
     /// voice report drops a line while you talk). Called just before `report` shows the question.
-    private func askedFollowUp(_ text: String, spoken: Bool, wide: Bool = false, question: String? = nil) {
-        pendingTask = AgentRequest.pending(pendingTask, after: .asked(text, Date(), shown: spoken && !voice.isTalking, wide: wide, question: question))
+    /// S2b: `model`: a spoken run's model, so the joined answer runs spoken again (`AgentRequest.followUpProfile`).
+    private func askedFollowUp(_ text: String, spoken: Bool, wide: Bool = false, question: String? = nil, model: ModelChoice? = nil) {
+        pendingTask = AgentRequest.pending(pendingTask, after: .asked(text, Date(), shown: spoken && !voice.isTalking, wide: wide,
+                                                                      question: question, spoken: model))
     }
 
     /// `followUp` false (a typed request, or a joined answer): Merlin may show the question but waits for no answer.
+    /// S2b: `spokenToast`: a spoken run's last line shows in a Toast near the mouse (and in the pill when short); false
+    /// (a typed run): `report` shows every line, the box or its own Toast.
     private func runAgent(_ text: String, followUp: Bool = true, profile: AgentLoop.Profile = .quick, ownWords: String? = nil,
-                          report: @escaping (String) -> Void) {
+                          spokenToast: Bool = true, report: @escaping (String) -> Void) {
         if let bots = AgentBots.shared, let named = bots.route(text) {
             return report(bots.send(named.task, to: named.bot.id))
         }
@@ -345,6 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Round 18, W3: today's spoken money. A wide task needs a full run's cap left; a short command a little. A refused
         // run says so in one line and never moves to the agents' meter.
         if case .refuse(let line) = SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today) { return report(line) }
+        // S2b: up to 3 spoken or typed runs at once; a fourth says so in one line.
+        guard spokenLoops.count < Self.maxSpokenRuns else { return report(Self.spokenRunsFullLine) }
         let tools = AgentTools(runner: runner, confirmScript: AgentTools.liveConfirmScript)
         tools.onStep = { line in report(line + "…") }
         if let ownWords { tools.userWords = ownWords } // F1.3: a joined run's prompt holds Merlin's question; the user's words do not
@@ -356,25 +378,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentBots.wireQuickHandoff(tools, text: text, ownWords: ownWords, bots: { AgentBots.shared },
                                    pool: { [weak self] in self?.agents }, onOther: report)
         report(AgentLoop.onItLine) // Round 17: the line names who took the task (the default agent, Merlin)
-        agent.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
-            if let self, !self.agent.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
-                self.spokenSpend.add(SpokenLimits.charge(cost: self.agent.lastCostUSD,
-                                                         estimate: self.agent.liveCostUSD, review: tools.reviewSpentUSD))
+        let loop = AgentLoop(), key = ObjectIdentifier(loop)
+        spokenLoops[key] = loop
+        loop.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) }) { [weak self] outcome in
+            self?.spokenLoops[key] = nil
+            if let self, !loop.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
+                self.spokenSpend.add(SpokenLimits.charge(cost: loop.lastCostUSD,
+                                                         estimate: loop.liveCostUSD, review: tools.reviewSpentUSD))
             }
             switch outcome {
             case .done(let line):
                 // Repair A1 (C): only a bare request's line becomes the one question; every other line is shown exactly.
-                guard let self else { return report(line) }
+                guard let self else { return report(AgentRequest.spokenAsk(line) ?? line) }
+                if profile.spoken {
+                    // S2b: the line is shown without its "ASK:" mark. The next press answers it only on the ASK: mark
+                    // (or a question line, fallback) of a run with no tool, no web and no stop, after words that were
+                    // not a question (`spokenDone`).
+                    let shown = AgentRequest.spokenDone(line, request: text, context: self.commands.actionContext, toolCalls: tools.steps,
+                                                        toolsOK: tools.okCalls, web: tools.marks.web, stopped: loop.lastStopped)
+                    if shown.awaitAnswer {
+                        self.askedFollowUp(text, spoken: followUp, question: shown.line, model: ModelChoice(rawValue: profile.model))
+                    }
+                    guard spokenToast else { return report(shown.line) }
+                    let words = shown.line.split(separator: " ").count
+                    Toast.show(shown.line, near: NSRect(x: mouse.x, y: mouse.y, width: 1, height: 1), seconds: min(20, 3 + Double(words) / 3))
+                    if words <= 12 { report(shown.line) }
+                    return
+                }
                 if profile.wide {
                     // Round 18 (W1): the line is shown exactly. W1r (R1): only a question to the user (no tool, no web)
                     // makes the next press its answer; a full answer never waits.
-                    if AgentRequest.wideAwaitsAnswer(line: line, toolCalls: tools.steps, web: tools.marks.web, stopped: self.agent.lastStopped) {
+                    if AgentRequest.wideAwaitsAnswer(line: line, toolCalls: tools.steps, web: tools.marks.web, stopped: loop.lastStopped) {
                         self.askedFollowUp(text, spoken: followUp, wide: true, question: line)
                     }
                     return report(line)
                 }
                 let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext,
-                                                   toolsOK: tools.okCalls, stopped: self.agent.lastStopped) // Repair A2-2
+                                                   toolsOK: tools.okCalls, stopped: loop.lastStopped) // Repair A2-2
                 if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp, question: shown.line) }
                 report(shown.line)
             case .failed(let line): report(line)
@@ -383,7 +423,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 switch AgentRequest.afterQuestion(text, context: self.commands.actionContext) {
                 case .ask(let line):
-                    self.askedFollowUp(text, spoken: followUp, question: line)
+                    self.askedFollowUp(text, spoken: followUp, question: line,
+                                       model: profile.spoken ? ModelChoice(rawValue: profile.model) : nil) // S2b: joins spoken again
                     report(line)
                 case .chat:
                     self.askSpoken(text, mouse: mouse, app: app)

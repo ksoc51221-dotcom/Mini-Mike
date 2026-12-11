@@ -282,8 +282,10 @@ struct AgentsView: View {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "shield.lefthalf.filled").font(.system(size: 10)).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(String(format: "$%.2f a task · $%.2f a day", pool.profile.budgetUSD ?? 0, AgentPool.dailyCapUSD))
-                    Text("\(AgentPool.size) at once · asks before it acts")
+                    // S2b: dollars only while the money switch is on; off, the time and the slots are the limits.
+                    Text(MoneyGates.on ? String(format: "$%.2f a task · $%.2f a day", pool.profile.budgetUSD ?? 0, AgentPool.dailyCapUSD)
+                         : "\(Int(AgentLoop.taskTimeLimit / 60)) min a task, \(AgentPool.size) at once")
+                    Text(MoneyGates.on ? "\(AgentPool.size) at once · asks before it acts" : "asks before it acts")
                 }
             }
             .font(Font.geist(10.5).monospacedDigit())

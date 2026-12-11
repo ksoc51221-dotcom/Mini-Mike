@@ -260,7 +260,10 @@ final class AgentPool: ObservableObject {
 
     var running: Int { jobs.filter { $0.state == .working || $0.state == .waiting }.count }
     var limitsLine: String {
-        "Limits: \(Int(profile.timeLimit / 60)) min" + (profile.budgetUSD.map { String(format: ", $%.2f", $0) } ?? "") + "."
+        // S2b: the dollar part only while `MoneyGates.on`; off, money limits nothing ("Limits: 10 min a task, 3 at once.").
+        MoneyGates.on
+            ? "Limits: \(Int(profile.timeLimit / 60)) min" + (profile.budgetUSD.map { String(format: ", $%.2f", $0) } ?? "") + "."
+            : "Limits: \(Int(profile.timeLimit / 60)) min a task, \(Self.size) at once."
     }
 
     /// Starts a job, or queues it. The line goes back to whoever asked (the quick loop, the card).
@@ -288,10 +291,10 @@ final class AgentPool: ObservableObject {
             launch(job.id)
             return "Agent “\(job.name)” started."
         }
-        guard Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) != nil else {
+        guard !MoneyGates.on || Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) != nil else {
             return String(format: "The agents can spend $%.2f a day, and the rest of today's money is taken. Try again tomorrow, or stop a running agent first.", Self.dailyCapUSD)
         }
-        guard !origin.isUnattended || unattendedBudget() != nil else {
+        guard !MoneyGates.on || !origin.isUnattended || unattendedBudget() != nil else {
             return String(format: "Routines and agent-started tasks can spend $%.2f a day, and that share is used up. Nothing ran.", Self.unattendedCapUSD)
         }
         guard jobs.filter({ $0.state == .queued }).count < Self.maxQueue else {
@@ -393,7 +396,8 @@ final class AgentPool: ObservableObject {
         if let t = opts.timeCap { limit = min(limit, t) }
         let time = limit - (loops[caller]?.elapsed ?? 0)
         return AgentAskCaller(origin: opts.origin ?? .user, botID: job.botID, chain: opts.chain, busy: callees[caller] != nil,
-                              moneyLeft: money, timeLeft: time, name: job.name, rules: opts.rules, rulesUnchecked: opts.rulesUnchecked)
+                              // S2b: with the money switch off, the money left never reads below the ask floor.
+                              moneyLeft: MoneyGates.on ? money : max(money, AgentAsk.minMoney), timeLeft: time, name: job.name, rules: opts.rules, rulesUnchecked: opts.rulesUnchecked)
     }
 
     /// The marks of a job that ended (once): its caller takes them.
@@ -441,12 +445,15 @@ final class AgentPool: ObservableObject {
         // An asked agent's money is moved out of its caller's reserve (it counts in the caller's share, once).
         let parent = opts.parent
         let moneyUnattended = parent.flatMap { unattendedMoney[$0] } ?? origin.isUnattended
-        guard var budget = parent != nil ? min(opts.budgetCap ?? 0, profile.budgetUSD ?? 0)
+        // S2b: with the money switch off, every job gets its task cap as a number for the log (nil reads as 0) and
+        // money never fails a job.
+        guard var budget = !MoneyGates.on ? profile.budgetUSD ?? 0
+                : parent != nil ? min(opts.budgetCap ?? 0, profile.budgetUSD ?? 0)
                 : Self.jobBudget(cap: Self.dailyCapUSD, today: spend.today, reserved: reserves.values.reduce(0, +), task: profile.budgetUSD ?? 0) else {
             finish(id, state: .failed, line: String(format: "The agents' $%.2f for today is used up. Try again tomorrow.", Self.dailyCapUSD))
             return
         }
-        if origin.isUnattended && parent == nil {
+        if MoneyGates.on && origin.isUnattended && parent == nil {
             guard let share = unattendedBudget() else {
                 finish(id, state: .failed, line: String(format: "The $%.2f a day for routines and agent-started tasks is used up. Nothing ran.", Self.unattendedCapUSD))
                 return
@@ -520,7 +527,7 @@ final class AgentPool: ObservableObject {
             if moneyUnattended { unattendedReserves[parent] = (unattendedReserves[parent] ?? 0) - budget }
         }
         reserves[id] = budget
-        if profile.budgetUSD != nil {
+        if MoneyGates.on, profile.budgetUSD != nil { // off: no money left to run out of, so no `noBudgetLine`
             let cap = budget
             tools.reviewBudgetLeft = { [weak loop, weak tools] in
                 cap - (loop?.liveCostUSD ?? 0) - (loop?.extraSpentUSD ?? 0) - (tools?.reviewSpentUSD ?? 0)
@@ -535,7 +542,8 @@ final class AgentPool: ObservableObject {
             let asked = self.calleeSpent.removeValue(forKey: id) ?? 0
             // Round 13, slice 4: the rule checks' cost is the run's own spend too (the CLI's cost doesn't hold it).
             let reviewed = tools.reviewSpentUSD
-            let own = (cost ?? max(0, budget - asked - reviewed)) + reviewed
+            // S2b: off, a stopped run logs its estimate, not its full cap (the cap limits nothing then).
+            let own = (cost ?? (MoneyGates.on ? max(0, budget - asked - reviewed) : loop.liveCostUSD)) + reviewed
             self.spend.add(own, unattended: moneyUnattended)
             self.reserves[id] = nil
             self.unattendedReserves[id] = nil
@@ -679,7 +687,7 @@ final class AgentPool: ObservableObject {
                 job("Phone plans compared", .queued, "Waiting for a free agent", 0),
                 job("Printing press history", .done, "Wrote in the note History", 312, cost: 0.12, note: "History"),
                 job("Laptop prices", .stopped, "Stopped: you stopped it.", 40, cost: 0.03),
-                job("Concert tickets", .failed, "It took over 600 s", 600, cost: 0.41)]
+                job("Concert tickets", .failed, "It took over 10 min", 600, cost: 0.41)]
     }
 }
 

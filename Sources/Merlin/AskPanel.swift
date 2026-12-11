@@ -1058,8 +1058,8 @@ final class AskPanelController {
         // Where the result line shows: a toast where the closed blank box was, or a finished turn in this box.
         var turnID: UUID?
         let show: (String) -> Void = { [weak self] line in
-            guard hasTurns else { return Toast.show(line, near: at) }
-            guard let self else { return }
+            // S2b: a box closed while its run still works: the run goes on and its lines show as a Toast.
+            guard hasTurns, let self, !self.closed else { return Toast.show(line, near: at) }
             turnID = self.model.commandTurn(id: turnID, question: text, line: line)
             self.phase = .done
             self.touch()

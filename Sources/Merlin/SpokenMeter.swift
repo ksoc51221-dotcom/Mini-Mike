@@ -4,6 +4,15 @@ import Foundation
 // meter. It never takes from the agents' meter (`AgentSpend`, $3.00 a day in `AgentPool`), and the agents never take
 // from it. Same rates table (`AgentLoop.Reader.rates`) and the same day boundary (this Mac's calendar day).
 
+/// S2b: the one switch for every money check (the spoken gate, the run's money stop, `--max-budget-usd`, the pool's day
+/// and unattended caps, an asked agent's money floor). Default OFF: no dollar number stops, refuses or limits anything;
+/// the meters still count, as a log. Hidden UserDefaults key `moneyGatesOn`, no settings row.
+enum MoneyGates {
+    /// Tests set this to pin a side (`nil` = read the key).
+    nonisolated(unsafe) static var testOverride: Bool? = nil
+    static var on: Bool { testOverride ?? (UserDefaults.standard.object(forKey: "moneyGatesOn") as? Bool ?? false) }
+}
+
 /// The spoken loops' money and size limits, in one place.
 /// The master's decision of 2026-12-07; Merlin can change these numbers. There is no settings row for them.
 enum SpokenLimits {
@@ -16,8 +25,8 @@ enum SpokenLimits {
     /// The wide run's token stop. It counts cache reads on every turn, so it sits above what 15 steps need; the
     /// money stop (`wideRunUSD`) is the real limit.
     static let wideTokenCap = 1_500_000
-    /// The wide run's clock (not counted while a yes dialog waits).
-    static let wideTimeLimit: TimeInterval = 300
+    /// The wide run's clock (not counted while a yes dialog waits): the same 10 minutes as every task.
+    static let wideTimeLimit: TimeInterval = AgentLoop.taskTimeLimit
 
     /// The line when today's spoken money is used.
     static let dayLine = "Today's limit for spoken tasks is used. Short commands still work if a little money is left; "
@@ -32,6 +41,7 @@ enum SpokenLimits {
     /// May a spoken run start with `spentToday` already spent? A wide run needs a full `wideRunUSD` left; a quick
     /// command (or a quick answer) needs `quickMinUSD`. A refused run is never moved to the agents' meter.
     static func gate(wide: Bool, spentToday: Double) -> Gate {
+        guard MoneyGates.on else { return .run } // the switch is off: money refuses nothing
         let left = dayUSD - spentToday
         return left >= (wide ? wideRunUSD : quickMinUSD) ? .run : .refuse(dayLine)
     }

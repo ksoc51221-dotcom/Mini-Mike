@@ -109,7 +109,7 @@ extension AgentBots {
             guard !info.busy else { return no("One agent at a time: an answer you asked for is still coming.") }
             guard runningJob(b.id) == nil else { return no("\(b.name) is busy, try later.") }
             guard pool.running < AgentPool.size else { return no("All agents are busy, try later.") }
-            guard info.moneyLeft >= AgentAsk.minMoney else { return no("This task has too little money left to ask another agent.") }
+            guard !MoneyGates.on || info.moneyLeft >= AgentAsk.minMoney else { return no("This task has too little money left to ask another agent.") }
             guard info.timeLeft - AgentAsk.margin >= AgentAsk.minTime else { return no("This task has too little time left to ask another agent.") }
             let from = info.botID.flatMap { id in bots.first { $0.id == id }?.name } ?? info.name
             let setup = AskSetup(from: from, parent: caller, chain: info.chain + [info.botID].compactMap { $0 }, marks: marks,

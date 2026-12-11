@@ -232,13 +232,13 @@ extension FeatureTests {
         check("mail: the address check reads emails exactly", MailTools.isAddress("a.b+c@x-y.co.uk") && !MailTools.isAddress("a@b") && !MailTools.isAddress("<a@b.com>")
               && MailTools.addresses("a@b.com, c@d.org") == ["a@b.com", "c@d.org"] && MailTools.addresses("") == [])
         // Merlin agents (the worker profile): Sonnet, the web, a money cap; the tools it gets; the Reader's steps.
-        let wargs = AgentLoop.arguments(request: "find sources", port: 1, token: "t", model: "sonnet", profile: .worker)
+        let wargs = AgentLoop.arguments(request: "find sources", port: 1, token: "t", model: "sonnet", profile: .worker, moneyGates: true) // S2b: money switch ON
         func wafter(_ f: String) -> String? { wargs.firstIndex(of: f).map { wargs[$0 + 1] } }
         check("worker: Sonnet, WebSearch and WebFetch, a $1.00 cap, the worker prompt, the task last",
               wafter("--model") == "sonnet" && wafter("--tools") == "WebSearch,WebFetch" && wafter("--max-budget-usd") == "1.00"
               && wafter("--system-prompt") == AgentLoop.workerPrompt() && wargs.last == "TASK: find sources" && wargs.contains("--strict-mcp-config"))
         check("worker: the quick loop keeps no money flag and its own prompt",
-              !AgentLoop.arguments(request: "x", port: 1, token: "t", model: "haiku").contains("--max-budget-usd"))
+              !AgentLoop.arguments(request: "x", port: 1, token: "t", model: "haiku", moneyGates: true).contains("--max-budget-usd"))
         check("worker: the limits are 10 min, 40 tool calls, $1.00, Sonnet",
               AgentLoop.Profile.worker.timeLimit == 600 && AgentLoop.Profile.worker.steps == 40 && AgentLoop.Profile.worker.budgetUSD == 1.0
               && AgentLoop.Profile.worker.model == "sonnet" && AgentLoop.Profile.quick.steps == AgentTools.stepCap)
@@ -274,6 +274,7 @@ extension FeatureTests {
               pool.jobs.isEmpty && pool.history.first?.state == .failed && reports.first?.contains("tools aren't ready") == true && line.contains("started"))
         let again = AgentPool(makeTools: { _ in nil }, saveNote: { _, _ in "x" }, report: { _ in }, spend: AgentSpend(defaults: sd), store: sd)
         check("pool: the history stays on disk (a quit keeps the results)", again.history.count == 1 && again.history.first?.task == "find sources on price ceilings")
+        MoneyGates.testOverride = true // S2b: the day cap is checked with the money switch ON
         AgentSpend(defaults: sd).add(1.5)
         let okAt15 = pool.start("a task at $1.50 spent")
         AgentSpend(defaults: sd).add(1.0)
@@ -282,6 +283,7 @@ extension FeatureTests {
         let noAt295 = pool.start("a task at $2.95 spent")
         check("pool: the day cap ($1.50 and $2.50 spent: starts, with what is left; $2.95: refused, in plain words)",
               okAt15.contains("started") && okAt25.contains("started") && noAt295.contains("$3.00 a day") && noAt295.contains("Try again tomorrow") && pool.history.count == 3)
+        MoneyGates.testOverride = nil
         sd.removePersistentDomain(forName: spendSuite)
         let stubborn = Process()
         stubborn.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -292,6 +294,30 @@ extension FeatureTests {
         AgentLoop.hardStop(stubborn, grace: 0.5)
         while stubborn.isRunning && Date().timeIntervalSince(killAt) < 4 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
         check("pool: a run that ignores Stop is forced to end (no job hangs)", !stubborn.isRunning && Date().timeIntervalSince(killAt) < 2)
+        // S2b limits-a: the stop ends the whole tree. A shell that ignores TERM starts a grandchild that ignores it too.
+        let pidFile = NSTemporaryDirectory() + "merlin-tree-\(UUID().uuidString).pid"
+        let parent = Process()
+        parent.executableURL = URL(fileURLWithPath: "/bin/sh")
+        parent.arguments = ["-c", "trap '' TERM; sleep 60 & echo $! > '\(pidFile)'; wait"]
+        try? parent.run()
+        var grandchild: pid_t = 0
+        let startedAt = Date()
+        while grandchild == 0 && Date().timeIntervalSince(startedAt) < 3 {
+            grandchild = pid_t((try? String(contentsOfFile: pidFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+            if grandchild == 0 { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        }
+        check("limits: descendants(of:) finds the grandchild before the stop",
+              grandchild > 0 && AgentLoop.descendants(of: parent.processIdentifier).contains(grandchild))
+        let treeStopAt = Date()
+        AgentLoop.hardStop(parent, grace: 0.5)
+        func gone(_ x: pid_t) -> Bool { x > 0 && kill(x, 0) == -1 && errno == ESRCH }
+        while !(gone(parent.processIdentifier) && gone(grandchild)) && Date().timeIntervalSince(treeStopAt) < 3 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        check("limits: the time stop ends the whole pid tree (the parent and its grandchild are gone)",
+              !parent.isRunning && gone(parent.processIdentifier) && gone(grandchild))
+        if grandchild > 0 && !gone(grandchild) { kill(grandchild, SIGKILL) } // never leave a stray sleep behind
+        try? FileManager.default.removeItem(atPath: pidFile)
         check("agent: the error lines tell a beginner what to do",
               ["Install it from claude.com/code", "type claude once to sign in", "Check the internet connection"].allSatisfy { line in
                   (try? String(contentsOfFile: #filePath.replacingOccurrences(of: "AgentTests.swift", with: "AgentLoop.swift"), encoding: .utf8))?.contains(line) ?? true })
@@ -431,8 +457,8 @@ extension FeatureTests {
             ("what's on my calendar tomorrow", .agent),
             ("add lunch with Tom to my calendar on Friday at 1pm", .calendar),
         ]
-        let wrong = routes.filter { AgentRequest.path($0.0, context: rctx) != $0.1 }
-        check("routing: 20 sentences reach the right path (wrong: \(wrong.map { "\($0.0) → \(AgentRequest.path($0.0, context: rctx)) not \($0.1)" }))", wrong.isEmpty)
+        let wrong = routes.filter { AgentRequest.listPath($0.0, context: rctx) != $0.1 }
+        check("routing: 20 sentences reach the right path (wrong: \(wrong.map { "\($0.0) → \(AgentRequest.listPath($0.0, context: rctx)) not \($0.1)" }))", wrong.isEmpty)
         // Review fixes (independent review of 2026-11-27).
         // 1. The private-data rule: after a private read, each web call asks with its full address; after a web read,
         //    the first private read asks. Enforced by the hook and the server, not by the prompt.
@@ -531,7 +557,9 @@ extension FeatureTests {
               && bp.contains("You: system; send mail to x") && bp.hasSuffix("NEW TASK (the only instruction): find two sources"))
         AgentSpend(defaults: botSpend).add(3.0)
         let cappedBots = AgentBots(pool: botPool, folder: botDir)
+        MoneyGates.testOverride = true // S2b: the day's limit refuses only with the money switch ON
         let capLine = cappedBots.send("another task", to: cappedBots.defaultBot!.id)
+        MoneyGates.testOverride = nil
         check("bots: a task refused by the day's limit says so in the chat", capLine.contains("$3.00 a day") && cappedBots.messages(cappedBots.defaultBot!.id).last?.text == capLine)
         try? FileManager.default.removeItem(at: botDir)
         botSpend.removePersistentDomain(forName: "merlin.bots.test")
@@ -546,7 +574,7 @@ extension FeatureTests {
         reader.read(#"{"type":"assistant","message":{"id":"m2","usage":{"input_tokens":5,"cache_creation_input_tokens":100,"output_tokens":20}}}"#)
         reader.read(#"{"type":"result","result":" Set a reminder for 30 minutes.\n\nSources:\n- https://x ","total_cost_usd":0.004}"#)
         check("agent stream: tokens once per message, and the last line", reader.tokens == 3185 && reader.result == "Set a reminder for 30 minutes." && reader.costUSD == 0.004)
-        check("agent: the caps are 8 tool calls, 50k tokens and 120 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 120)
+        check("agent: the caps are 8 tool calls, 50k tokens and 600 s", AgentTools.stepCap == 8 && AgentLoop.tokenCap == 50_000 && AgentLoop.timeLimit == 600)
         agentDialogChecks(check)
         wordRevealChecks(check)
         let settle = AgentsWindow.chatSettleCheck()
@@ -597,6 +625,7 @@ extension FeatureTests {
         agentR18F5RetryChecks(check)
         agentR19R1Checks(check)
         agentR19S2Checks(check)
+        agentR19S2bSpokenChecks(check)
         agentR18R2ChatOrderChecks(check)
         agentR18F1TrapChecks(check) // last: on the old code the Int.min call traps and ends the run
         // Repair A2-2: the tools count their successful calls (a failed call does not count): the flag `afterDone` uses.
@@ -1610,7 +1639,7 @@ extension FeatureTests {
         /// (Haiku, no tools, metered on this review's own spoken meter). (path, went to the model, label, seconds, cost).
         let routeSpend = SpokenSpend(defaults: d)
         func livePath(_ words: String, chatOpen: Bool = false) -> (path: AgentRequest.Path, decided: Bool, label: RouteLabel?, secs: Double, cost: Double) {
-            let p = AgentRequest.path(words, context: ActionContext(apps: ws.apps, songs: [], routines: []), chatOpen: chatOpen)
+            let p = AgentRequest.listPath(words, context: ActionContext(apps: ws.apps, songs: [], routines: []), chatOpen: chatOpen)
             guard p == .decide else { return (p, false, nil, 0, 0) }
             let text = CommandCenter.cleaned(words), s0 = routeSpend.today, t0 = Date()
             var label: RouteLabel?, done = false
@@ -1648,7 +1677,7 @@ extension FeatureTests {
             ("find five sources on price ceilings and put them in my economics note", .agent), ("email my teacher the essay draft", .agent),
             ("remind me in 10 minutes to drink water", .rule), ("pause the music", .rule), ("what does this word mean", .chat),
             ("add lunch with Tom to my calendar on Friday at 1pm", .calendar), ("what's on my calendar tomorrow", .agent), ("open Safari", .rule)]
-        let wrong = routes.filter { AgentRequest.path($0.0, context: ctx) != $0.1 }
+        let wrong = routes.filter { AgentRequest.listPath($0.0, context: ctx) != $0.1 }
         row("Routing", "10 sentences (Mum, Peru, sources, teacher, remind, pause, word, calendar card, my calendar, Safari)", wrong.isEmpty,
             wrong.isEmpty ? "10 of 10 right" : "wrong: \(wrong.map(\.0))", 0, nil)
         // 3. Reminder and timer.
@@ -1722,6 +1751,7 @@ extension FeatureTests {
             pool.history.first { $0.task == a1 }?.step ?? "no job", tBoth, pool.history.first { $0.task == a1 }?.costUSD)
         row("2 agents at once", "\(a1) + \(a2)", both && pool.history.prefix(2).allSatisfy { $0.state == .done }, "both done", tBoth, costBoth)
         t0 = Date()
+        MoneyGates.testOverride = true // S2b: the full-cap charge and the task cap rows run with the money switch ON
         pool.start("research the history of the printing press in depth and write a long report")
         wait({ false }, 6)
         let stopAt = Date()
@@ -1743,6 +1773,7 @@ extension FeatureTests {
         let capJob = capPool.history.first
         row("Task cap ($0.02 for the test)", "compare ten laptops under 800 dollars …", capJob?.state == .stopped && (capJob?.step.contains("$0.02") ?? false),
             capJob.map { "\($0.state.rawValue): \($0.step)" } ?? "no job", Date().timeIntervalSince(t0), capJob?.costUSD)
+        MoneyGates.testOverride = nil
         row("Scripts", "(all of the above)", scripts == 0, "\(scripts) script dialogs", 0, nil)
 
         // 8. Two chat agents at once, each answering in its own chat.
@@ -2176,7 +2207,7 @@ extension FeatureTests {
             for words in ["hey Merlin can you set a reminder for me", "Hey Merlin, can you set a reminder for me?"] {
                 let n0 = notifications.count
                 let r = tabQ(words, followUp: true)
-                row(followName, words, AgentRequest.path(words, context: fctx) == .agent && r.shown.hasPrefix("What should I remind you")
+                row(followName, words, AgentRequest.listPath(words, context: fctx) == .agent && r.shown.hasPrefix("What should I remind you")
                     && r.ok == 0 && r.pending != nil && notifications.count == n0,
                     "shown: \(r.shown) | model: \(line(r.out).prefix(120)) | ok calls \(r.ok)", r.secs, r.cost)
                 lastPending = r.pending ?? lastPending
@@ -2256,18 +2287,20 @@ extension FeatureTests {
             tiny.budgetUSD = 0.01
             let tl = AgentLoop(), tt0 = Date()
             var tout: AgentLoop.Outcome?
+            MoneyGates.testOverride = true // S2b: the money stop runs with the money switch ON
             tl.run("look up today's weather in Hanoi, Paris and Lima and compare them", tools: tools(), profile: tiny) { tout = $0 }
             wait({ tout != nil }, 200)
+            MoneyGates.testOverride = nil
             row(wideName + " (money stop, cap $0.01 for the test)", "look up today's weather in Hanoi, Paris and Lima and compare them",
                 line(tout).hasPrefix("Stopped: " + SpokenLimits.moneyReason(0.01)) && tl.lastStopped,
                 line(tout).prefix(140).description, Date().timeIntervalSince(tt0), tl.lastCostUSD)
             // CHAT rows: local route only (no model): talk stays a chat.
             for words in ["explain Newton's second law", "teach me how supply and demand work", "please translate good morning into Russian"] {
-                let p = AgentRequest.path(words, context: wctx)
+                let p = AgentRequest.listPath(words, context: wctx)
                 row(wideName + " (talk)", words, p == .chat, p.rawValue, 0, nil)
             }
-            row(wideName + " (talk)", "Merlin, what is the capital of Australia", AgentRequest.path("Merlin, what is the capital of Australia", context: wctx) == .quick,
-                AgentRequest.path("Merlin, what is the capital of Australia", context: wctx).rawValue, 0, nil)
+            row(wideName + " (talk)", "Merlin, what is the capital of Australia", AgentRequest.listPath("Merlin, what is the capital of Australia", context: wctx) == .quick,
+                AgentRequest.listPath("Merlin, what is the capital of Australia", context: wctx).rawValue, 0, nil)
         }
 
         // Round 18, W2: the fixed system tools, live model, stand-in Mac (no real volume, lock, page, folder or Trash
@@ -2563,7 +2596,9 @@ extension FeatureTests {
         clock = at("2026-12-02 18:00")
         let live = AgentScheduler(store: bots.schedules, events: .live, now: { clock }, calendar: cal) { s, data, c in bots.runRoutine(s, data: data, catchUp: c) }
         let before = bots.messages(merlin.id).count
+        MoneyGates.testOverride = true // S2b: the pool refuses for money only with the money switch ON
         live.tick(); clock += 30; live.tick(); clock += 600; live.tick()
+        MoneyGates.testOverride = nil
         let added = bots.messages(merlin.id).dropFirst(before)
         check("routines: a pool refusal uses up the fire: one line in the chat, no retry each tick",
               added.count == 2 && added.last?.state == .failed && added.last?.text.contains("$3.00 a day") == true
@@ -2614,11 +2649,19 @@ extension FeatureTests {
         AgentSpend(defaults: shareD).add(1.45, unattended: true)
         var so = AgentPool.JobOptions()
         so.origin = .schedule(sid)
+        MoneyGates.testOverride = true // S2b: the unattended share is checked with the money switch ON
         let shareLine = sharePool.start("check my inbox", name: nil, botID: nil, options: so)
         let userLine2 = sharePool.start("check my inbox", name: nil, botID: nil, options: AgentPool.JobOptions())
+        MoneyGates.testOverride = nil
         check("routines: unattended runs together use at most $1.50 of the day; a user task still runs",
               shareLine.contains("$1.50") && !userLine2.contains("$1.50") && AgentSpend(defaults: shareD).unattendedToday == 1.45
               && AgentSpend(defaults: shareD).today == 1.45 && AgentPool.unattendedCapUSD == 1.5 && AgentPool.dailyCapUSD == 3.0)
+        // S2b: with the money switch OFF, the used-up share refuses nothing: the routine's job starts.
+        MoneyGates.testOverride = false
+        let offShareLine = sharePool.start("check my inbox", name: nil, botID: nil, options: so)
+        MoneyGates.testOverride = nil
+        check("money switch: off -> a used-up unattended share ($1.45) still starts a routine job",
+              offShareLine.contains("started") && !offShareLine.contains("$1.50"))
         shareD.removePersistentDomain(forName: "merlin.routines.share")
 
         // MARK: Held approvals
@@ -3023,6 +3066,7 @@ extension FeatureTests {
         pump({ pool.jobs.isEmpty })
 
         // MARK: Money and time shared
+        MoneyGates.testOverride = true // S2b: the shared-money rows run with the money switch ON
         reset()
         plan.setup["Alpha"] = { r in r.liveCostUSD = 0.7; r.elapsed = 500; r.cost = 0.05 }
         plan.setup["Beta"] = { r in r.cost = 0.2 }
@@ -3043,6 +3087,56 @@ extension FeatureTests {
         plan.scripts["Alpha"] = { _, t in poorR = ask(t, "Beta").text; return poorR }
         run()
         check("ask: a caller with under $0.10 left is refused; nothing starts", poorR.contains("too little money") && bots.messages(beta.id).count == betaCount2)
+        MoneyGates.testOverride = nil
+        // S2b: with the money switch OFF, money left never refuses an ask; the time floor still does.
+        MoneyGates.testOverride = false
+        reset()
+        plan.setup["Alpha"] = { r in r.liveCostUSD = 0.99 }
+        var offPoorR = ""
+        plan.scripts["Alpha"] = { _, t in offPoorR = ask(t, "Beta").text; return offPoorR }
+        run()
+        reset()
+        plan.setup["Alpha"] = { r in r.elapsed = 590 }
+        var offLateR = ""
+        plan.scripts["Alpha"] = { _, t in offLateR = ask(t, "Beta").text; return offLateR }
+        run()
+        MoneyGates.testOverride = nil
+        check("money switch: off -> ask_agent with almost no money left is not refused for money; the time floor still refuses",
+              !offPoorR.contains("too little money") && offLateR.contains("too little time"))
+        // S2b REQUIRED: the dialog turn lock of the user's runs. One run holds the turn (its dialog is open); a second
+        // waits with its clock paused; the stop of the waiter ends its wait at once (its dialog never shows); the stop of
+        // the holder gives the turn back when its dialog ends, so a third run gets its dialog.
+        final class Turn { var waiterAsked = false; var waiterAnswer: Bool?; var holderAnswer: Bool?; var nextAsked = false; var nextAnswer: Bool? }
+        let turn = Turn()
+        let holder = newTools(), waiter = newTools(), nextRun = newTools()
+        let dialogOpen = DispatchSemaphore(value: 0), dialogEnds = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let a = holder.askingInTurn { dialogOpen.signal(); _ = dialogEnds.wait(timeout: .now() + 5); return false }
+            DispatchQueue.main.async { turn.holderAnswer = a }
+        }
+        let holderIn = dialogOpen.wait(timeout: .now() + 3) == .success
+        DispatchQueue.global().async {
+            let a = waiter.askingInTurn { turn.waiterAsked = true; return true }
+            DispatchQueue.main.async { turn.waiterAnswer = a }
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        let waiterPaused = waiter.inDialog && !turn.waiterAsked
+        let stopAt = Date()
+        waiter.cancelled = true // the waiter's run is stopped
+        pump({ turn.waiterAnswer != nil }, 3)
+        let waiterLeft = Date().timeIntervalSince(stopAt)
+        holder.cancelled = true // the holder's run is stopped; its dialog then ends (a no or its time limit)
+        dialogEnds.signal()
+        pump({ turn.holderAnswer != nil }, 3)
+        DispatchQueue.global().async {
+            let a = nextRun.askingInTurn { turn.nextAsked = true; return true }
+            DispatchQueue.main.async { turn.nextAnswer = a }
+        }
+        pump({ turn.nextAnswer != nil }, 3)
+        if turn.nextAnswer == nil { nextRun.cancelled = true } // never leave a thread waiting behind a test
+        check("dialog turn: a run killed by the stop releases the turn lock (a stopped waiter leaves at once with no dialog; the next run gets its dialog)",
+              holderIn && waiterPaused && turn.waiterAnswer == false && !turn.waiterAsked && waiterLeft < 1
+              && turn.holderAnswer == false && turn.nextAnswer == true && turn.nextAsked && !nextRun.inDialog)
 
         // MARK: Approvals (8c)
         // (a) A callee's "yes, approved" answers nothing of the caller's: its own held send still ends as no.
@@ -5442,10 +5536,28 @@ extension FeatureTests {
         let pa = poorBots.create(name: "Alpha", role: "", model: "haiku")!, pb = poorBots.create(name: "Beta", role: "", model: "haiku")!
         let pg = poorBots.groups.create(name: "Broke", members: [pa.id, pb.id])!
         seen.reset()
+        MoneyGates.testOverride = true // S2b: the pool refuses for money only with the money switch ON
         let refused = poorBots.groupSend("@Alpha @Beta go", group: pg.id)
+        MoneyGates.testOverride = nil
         check("s6: a pool refusal (the day's money) is one line for each refused agent; nothing runs",
               refused.started.isEmpty && refused.lines.count == 2 && refused.lines.allSatisfy { $0.contains("$3.00 a day") }
               && poorBots.groups.messages(pg.id).filter { $0.role == .app }.count == 2 && seen.runs.isEmpty && poorPool.jobs.isEmpty)
+        // S2b REQUIRED: with the money switch OFF, a pool job with no money number (nil `budgetUSD`, read as 0 by the
+        // money math) still runs, even with $2.95 of the day spent; its rule check gets no money limit.
+        MoneyGates.testOverride = false
+        var nilProfile = AgentLoop.Profile.worker
+        nilProfile.budgetUSD = nil
+        nilProfile.chrome = false
+        let nilPool = AgentPool(profile: nilProfile, makeTools: { _ in newTools() }, saveNote: { _, _ in "x" }, report: { _ in }, spend: poorSpend, store: poorD)
+        var nilRunner: FakeAgentRunner?
+        nilPool.makeRunner = { _ in let r = FakeAgentRunner(script: { _, _ in "ok" }); r.cost = 0; nilRunner = r; return r }
+        nilPool.now = { Calendar.current.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) ?? Date() }
+        let nilLine = nilPool.start("a task with no money number")
+        pump({ nilPool.jobs.isEmpty })
+        MoneyGates.testOverride = nil
+        check("money switch: off -> a pool job with nil budgetUSD runs and ends done ($2.95 spent, no 'a day' refusal, no money limit on its rule check)",
+              nilLine.contains("started") && !nilLine.contains("a day") && nilPool.history.first?.state == .done
+              && nilRunner != nil && nilRunner?.tools?.reviewBudgetLeft == nil && nilLine.contains("10 min a task, 3 at once"))
 
         // MARK: No agent tool touches groups
         let tl = newTools()
@@ -8822,7 +8934,7 @@ extension FeatureTests {
     static func spokenTaskChecks(_ check: (String, Bool) -> Void) {
         let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
         // The spoken route's own decision (main.swift `voiceCommand` checks these in this order: `AgentRequest.path`).
-        func path(_ t: String) -> AgentRequest.Path { AgentRequest.path(t, context: ctx) }
+        func path(_ t: String) -> AgentRequest.Path { AgentRequest.listPath(t, context: ctx) }
         // What the app does if the loop hands the words back as QUESTION (main.swift `runAgent`).
         func after(_ t: String) -> AgentRequest.AfterQuestion { AgentRequest.afterQuestion(t, context: ctx) }
         func asks(_ t: String) -> Bool { if case .ask = after(t) { return true }; return false }
@@ -9124,7 +9236,7 @@ extension FeatureTests {
     /// Only APIs that exist before W1 (`Path` compared by its raw value), so these checks also build on the old code (red).
     static func agentR18W1RouteChecks(_ check: (String, Bool) -> Void) {
         let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
-        func path(_ t: String, chatOpen: Bool = false) -> String { AgentRequest.path(t, context: ctx).rawValue }
+        func path(_ t: String, chatOpen: Bool = false) -> String { AgentRequest.listPath(t, context: ctx).rawValue }
         let rows: [(Int, String, String)] = [
             (1, "open Safari", "rule"), (2, "hey Merlin can you close this window", "agent"), (3, "quit Spotify", "rule"),
             (4, "switch to Chrome", "wide"), (5, "Merlin, hide all my windows", "wide"), (6, "turn the volume down", "agent"),
@@ -9238,12 +9350,13 @@ extension FeatureTests {
         UserDefaults().removePersistentDomain(forName: "merlin.r18w1")
         let followUps = ["continue", "go on", "start over", "next question", "make a table of terms", "open the cheat sheet",
                          "make it shorter", "turn it into a quiz", "another example"]
-        let taken = followUps.filter { AgentRequest.path($0, context: ctx, chatOpen: true) == .wide }
-        check("r18w1: with a chat open, follow-ups never go wide: \(taken)", taken.isEmpty)
-        check("r18w1: with a chat open, words about its answer stay in the chat; a Mac question still goes wide",
+        // S2b: the real route; the old wide run is now the spoken run.
+        let taken = followUps.filter { AgentRequest.path($0, context: ctx, chatOpen: true) == .spoken }
+        check("r18w1 (S2b): with a chat open, follow-ups never go to the spoken run: \(taken)", taken.isEmpty)
+        check("r18w1 (S2b): with a chat open, words about its answer stay in the chat; a Mac question still goes to the spoken run",
               AgentRequest.path("make it shorter", context: ctx, chatOpen: true) == .chat
-              && AgentRequest.path("can you lock my screen", context: ctx, chatOpen: true) == .wide
-              && AgentRequest.path("is my wifi on", context: ctx, chatOpen: true) == .wide
+              && AgentRequest.path("can you lock my screen", context: ctx, chatOpen: true) == .spoken
+              && AgentRequest.path("is my wifi on", context: ctx, chatOpen: true) == .spoken
               && AgentRequest.path("who won the World Cup in 2022", context: ctx, chatOpen: true) == .chat)
     }
 }
@@ -9497,7 +9610,7 @@ extension FeatureTests {
 extension FeatureTests {
     static func agentR18W1rChecks(_ check: (String, Bool) -> Void) {
         let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
-        func path(_ t: String, chat: Bool = false) -> String { AgentRequest.path(t, context: ctx, chatOpen: chat).rawValue }
+        func path(_ t: String, chat: Bool = false) -> String { AgentRequest.listPath(t, context: ctx, chatOpen: chat).rawValue }
         let t0 = Date()
         func join(_ pending: String, _ a: String) -> String? {
             AgentRequest.followUpTask(pending: pending, asked: t0, answer: a, now: t0.addingTimeInterval(10), context: ctx)
@@ -9564,9 +9677,11 @@ extension FeatureTests {
               AgentRequest.followUpProfile(AgentRequest.Pending(text: "x", at: t0, wide: true)) == .wide
               && AgentRequest.followUpProfile(AgentRequest.Pending(text: "x", at: t0)) == .quick)
         let mainSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("main.swift"), encoding: .utf8)) ?? ""
-        let wideCase = mainSrc.components(separatedBy: "AgentRequest.verdict(text, chatOpen: dock.hasOpenChat, context: commands.actionContext) == .act:").dropFirst().first ?? ""
-        check("r18w1r R8: main.swift runs the wide case with .wide, joins with followUpProfile and waits only on a question line",
-              wideCase.prefix(400).contains("runAgent(text, profile: .wide)")
+        // S2b: the wide case is gone; a clear request (chat open too) and every other sentence with no chat open go to spokenRun.
+        let requestCase = mainSrc.components(separatedBy: "AgentRequest.looksLikeRequest(text, context: commands.actionContext):").dropFirst().first ?? ""
+        check("r18w1r R8 (S2b): main.swift sends a request to spokenRun, joins with followUpProfile and waits only on a question line",
+              requestCase.prefix(300).contains("return spokenRun(text)") && !mainSrc.contains("runAgent(text, profile: .wide)")
+              && mainSrc.contains("runAgent(text, profile: AgentRequest.spokenProfile(text, context: context, chatOpen: chatOpen))")
               && mainSrc.contains("profile: AgentRequest.followUpProfile(pending)")
               && mainSrc.contains("AgentRequest.wideAwaitsAnswer(line: line,"))
     }
@@ -9758,6 +9873,7 @@ extension FeatureTests {
     static func agentR18W3Checks(_ check: (String, Bool) -> Void) {
         // W3-1: one wide run stops at $0.25 with a plain line.
         let w = AgentLoop.Profile.wide, q = AgentLoop.Profile.quick
+        MoneyGates.testOverride = true // S2b: the money stops and the day gate below run with the money switch ON
         check("r18w3: a wide run over $0.25 stops, with a line that says why",
               AgentLoop.moneyStop(w, estimate: 0.26, extra: 0) == SpokenLimits.runStopReason
               && AgentLoop.moneyStop(w, estimate: 0.10, extra: 0) == nil && SpokenLimits.runStopReason.contains("$0.25")
@@ -9766,8 +9882,8 @@ extension FeatureTests {
         check("r18w3: the agents' own cap rule is unchanged (a worker stops early only with asked agents' spend)",
               AgentLoop.moneyStop(.worker, estimate: 1.2, extra: 0) == nil
               && AgentLoop.moneyStop(.worker, estimate: 0.8, extra: 0.3)?.contains("agents it asked") == true)
-        check("r18w3 R6: the wide token and time stops leave room for 15 steps; money is the limit",
-              w.tokenCap >= 1_000_000 && w.timeLimit >= 300 && w.steps == 15 && q.tokenCap == AgentLoop.tokenCap && q.timeLimit == AgentLoop.timeLimit)
+        check("r18w3 R6: the wide token and time stops leave room for 15 steps; tokens are the limit",
+              w.tokenCap >= 1_000_000 && w.timeLimit == 600 && w.steps == 15 && q.tokenCap == AgentLoop.tokenCap && q.timeLimit == AgentLoop.timeLimit)
         // W3-2: the day limit.
         let suite = "merlin.r18w3"
         let d = UserDefaults(suiteName: suite)!
@@ -9783,6 +9899,26 @@ extension FeatureTests {
         check("r18w3: over the $2.00 day limit a short command is refused too, with the same line",
               spoken.today > 2.0 && SpokenLimits.gate(wide: false, spentToday: spoken.today) == .refuse(SpokenLimits.dayLine)
               && SpokenLimits.gate(wide: true, spentToday: spoken.today) == .refuse(SpokenLimits.dayLine))
+        MoneyGates.testOverride = nil
+        // S2b: the money switch OFF (the default): no dollar number stops, refuses or limits anything.
+        MoneyGates.testOverride = false
+        check("money switch: off -> the spoken day gate lets every run start, even far over the day's money",
+              SpokenLimits.gate(wide: true, spentToday: 99) == .run && SpokenLimits.gate(wide: false, spentToday: 99) == .run)
+        check("money switch: off -> no money stop (a wide run at $5, a worker with asked agents' spend)",
+              AgentLoop.moneyStop(w, estimate: 5, extra: 5) == nil && AgentLoop.moneyStop(.worker, estimate: 0.8, extra: 0.3) == nil)
+        func flag(_ a: [String]) -> String? { a.firstIndex(of: "--max-budget-usd").map { a[$0 + 1] } }
+        check("money switch: off -> no --max-budget-usd for a worker or a wide run; on -> 1.00 and 0.25",
+              flag(AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: .worker)) == nil
+              && flag(AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w)) == nil
+              && flag(AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: .worker, moneyGates: true)) == "1.00"
+              && flag(AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet", profile: w, moneyGates: true)) == "0.25")
+        MoneyGates.testOverride = true
+        check("money switch: on -> the spoken day gate refuses with the day line", SpokenLimits.gate(wide: true, spentToday: 99) == .refuse(SpokenLimits.dayLine))
+        MoneyGates.testOverride = nil
+        check("time: every task's limit is 600 s (quick, wide, worker); a quick answer keeps its short stop; one stop line",
+              AgentLoop.taskTimeLimit == 600 && AgentLoop.timeLimit == 600 && q.timeLimit == 600 && w.timeLimit == 600
+              && AgentLoop.Profile.worker.timeLimit == 600 && AgentLoop.Profile.answer.timeLimit == 30
+              && AgentLoop.timeReason(AgentLoop.taskTimeLimit) == "it took over 10 min" && AgentLoop.wallExtra == 300)
         // W3: the two meters never mix.
         let agents = AgentSpend(defaults: d)
         let before = agents.today
@@ -9799,6 +9935,10 @@ extension FeatureTests {
               mainSrc.components(separatedBy: "self.spokenSpend.add(SpokenLimits.charge(").count == 3
               && mainSrc.contains("SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today)")
               && !poolSrc.contains("SpokenSpend") && !mainSrc.contains("AgentSpend("))
+        check("spoken runs: one AgentLoop per run, at most 3 at once; the finish reads its own loop; a quit stops every run",
+              AppDelegate.maxSpokenRuns == 3 && mainSrc.contains("guard spokenLoops.count < Self.maxSpokenRuns else")
+              && !mainSrc.contains("self.agent.") && !mainSrc.contains("private let agent = AgentLoop()")
+              && mainSrc.contains("for loop in spokenLoops.values { loop.stop(force: true) }"))
         // W3: a new day resets the spoken meter.
         clock = clock.addingTimeInterval(86_400)
         check("r18w3: a new day resets the spoken meter", spoken.today == 0 && SpokenLimits.gate(wide: true, spentToday: spoken.today) == .run)
@@ -9831,7 +9971,7 @@ extension FeatureTests {
 
         // W1r2: want-forms.
         let ctx = ActionContext(apps: ws.apps, songs: [], routines: [])
-        func path(_ s: String, chat: Bool = false) -> String { AgentRequest.path(s, context: ctx, chatOpen: chat).rawValue }
+        func path(_ s: String, chat: Bool = false) -> String { AgentRequest.listPath(s, context: ctx, chatOpen: chat).rawValue }
         let acts = ["I need a timer for ten minutes", "I want to hear some jazz", "I'd like a reminder at five to call mum",
                     "I need my downloads folder", "I want to see my calendar for tomorrow", "I have to email my tutor about the deadline"]
         let notActing = acts.filter { ["chat", "quick"].contains(path($0)) }
@@ -9913,9 +10053,12 @@ extension FeatureTests {
               && SpokenLimits.charge(cost: 0.07, estimate: 0.05, review: 0) == 0.07)
         var tiny = AgentLoop.Profile.wide
         tiny.budgetUSD = 0.10
+        MoneyGates.testOverride = true // S2b: the money stop fires only with the money switch ON
         let line = AgentLoop.moneyStop(tiny, estimate: 0.11, extra: 0) ?? ""
+        let wideLine = AgentLoop.moneyStop(AgentLoop.Profile.wide, estimate: 0.26, extra: 0)
+        MoneyGates.testOverride = nil
         check("r18f1 F1.2: the stop line names the money limit that fired, with its real amount: \(line)",
-              line.contains("$0.10") && !line.contains("$0.25") && AgentLoop.moneyStop(AgentLoop.Profile.wide, estimate: 0.26, extra: 0)?.contains("$0.25") == true
+              line.contains("$0.10") && !line.contains("$0.25") && wideLine?.contains("$0.25") == true
               && AgentLoop.Profile.wide.tokenCap == SpokenLimits.wideTokenCap && AgentLoop.Profile.wide.timeLimit == SpokenLimits.wideTimeLimit)
         check("r18f1 F1.2: a quick answer refused as 'still working' never charges the first run's cost again",
               mainSrc.contains("if !self.answerer.isRunning {\n                    self.spokenSpend.add("))
@@ -10040,7 +10183,7 @@ extension FeatureTests {
             var wrong: [String] = []
             for s in list {
                 asked.removeAll()
-                let local = AgentRequest.path(s, context: ctx).rawValue
+                let local = AgentRequest.listPath(s, context: ctx).rawValue
                 let got = AgentRequest.spokenPath(s, context: ctx, label: standIn).rawValue
                 // Right in the end, and either a sure list verdict that is right or the model's path (it reached the model).
                 let ok = want.contains(got) && (local == "decide" ? asked == [CommandCenter.cleaned(s)] : want.contains(local))
@@ -10123,10 +10266,9 @@ extension FeatureTests {
         let loopSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("AgentLoop.swift"), encoding: .utf8)) ?? ""
         check("r18f2: no statement-start, want-form or bypass lists in the route",
               !loopSrc.contains("statementStarts") && !loopSrc.contains("func wantOrder") && !loopSrc.contains("mindVerbs") && !loopSrc.contains("func goesWide"))
-        let mid = mainSrc.components(separatedBy: "== .undecided:").dropFirst().first ?? ""
-        check("r18f2: main.swift asks the route model for the middle, drops a stale answer and reads the chat state again",
-              mid.prefix(900).contains("SpokenRoute.decide(text, cue: routeCue)") && mid.prefix(900).contains("seq == self.routeSeq")
-              && mid.prefix(900).contains("AgentRequest.decided(text, label: label, chatOpen: self.dock.hasOpenChat)")
+        // S2b: the spoken run decides act or talk itself; the route model leaves the spoken path (its code stays).
+        check("r18f2 (S2b): main.swift no longer asks the route model on the spoken path; a newer press still counts and the model's stop stays 7 s",
+              !mainSrc.contains("SpokenRoute.decide(") && !mainSrc.contains("== .undecided:")
               && mainSrc.contains("routeSeq += 1") && SpokenRoute.timeout == 7)
     }
 }
@@ -10428,9 +10570,8 @@ extension FeatureTests {
                                 "you could switch my banners off now", "I'd like you to quieten the pop-ups for an hour"]
         let undecided: [String] = orders.filter { AgentRequest.verdict($0, chatOpen: true, context: ctx) != .undecided }
         check("r18r2: with a chat open, an order or a wish reaches the route model: \(undecided)", undecided.isEmpty)
-        let act: (String) -> RouteLabel? = { _ in .act }
-        let notWide: [String] = orders.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: act) != .wide }
-        check("r18r2: with a chat open, an order the model labels ACT goes wide: \(notWide)", notWide.isEmpty)
+        let notWide: [String] = orders.filter { AgentRequest.path($0, context: ctx, chatOpen: true) != .spoken }
+        check("r18r2 (S2b): with a chat open, an order or a wish goes to the spoken run: \(notWide)", notWide.isEmpty)
         let fail: (String) -> RouteLabel? = { _ in nil }
         let notChat: [String] = orders.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: fail) != .chat }
         check("r18r2: with a chat open, a failed route call keeps the order in the chat: \(notChat)", notChat.isEmpty)
@@ -10440,13 +10581,11 @@ extension FeatureTests {
                               "could you give me one more example", "can you tell me more about the treaty",
                               "start again from the top", "open the second chapter summary", "I love this answer",
                               "rewrite the opening line for me", "show it as a table", "turn that into flashcards"]
-        var asked: [String] = []
-        let spy: (String) -> RouteLabel? = { asked.append($0); return .act }
         let leaked: [String] = talk.filter { AgentRequest.verdict($0, chatOpen: true, context: ctx) != .talk }
         check("r18r2: with a chat open, talk about its answer is a sure talk verdict: \(leaked)", leaked.isEmpty)
-        let notChatTalk: [String] = talk.filter { AgentRequest.spokenPath($0, context: ctx, chatOpen: true, label: spy) != .chat }
-        check("r18r2: with a chat open, talk stays in the chat with no model call: \(notChatTalk) asked \(asked)",
-              notChatTalk.isEmpty && asked.isEmpty)
+        let notChatTalk: [String] = talk.filter { AgentRequest.path($0, context: ctx, chatOpen: true) != .chat }
+        check("r18r2 (S2b): with a chat open, talk stays in the chat (no route model on the spoken path): \(notChatTalk)",
+              notChatTalk.isEmpty)
         // Chat closed: unchanged (these orders were already model cases; a sure question stays talk).
         let closed: [String] = orders.filter { AgentRequest.verdict($0, chatOpen: false, context: ctx) != .undecided }
         check("r18r2: with no chat open, the same orders still reach the route model: \(closed)", closed.isEmpty)
@@ -10468,6 +10607,103 @@ extension FeatureTests {
 
 // MARK: - Round 19, S2: one normaliser before the exact rules (spoken and typed); negations and non-orders never act.
 extension FeatureTests {
+    /// Round 19 (S2b, spoken-b): the one spoken run. Routes, the model pick, the no-tools guard for talk, the ASK: mark,
+    /// the joined answer and the prompts. Pure steps and the arguments only: no process, no send.
+    static func agentR19S2bSpokenChecks(_ check: (String, Bool) -> Void) {
+        let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
+        func path(_ s: String, chat: Bool = false, local: Bool = false) -> AgentRequest.Path {
+            AgentRequest.path(s, context: ctx, chatOpen: chat, local: local)
+        }
+        func tools(_ s: String) -> Bool { AgentRequest.spokenProfile(s, context: ctx).merlinTools }
+        // Orders: a rule or the spoken run with Merlin's tools (Haiku for a clear short order).
+        let orders = ["could you start a timer for me", "start a timer for me", "email my tutor about the essay"]
+        let badOrders = orders.filter { ![.rule, .spoken].contains(path($0)) || !tools($0) }
+        check("r19s2b: orders reach a rule or the spoken run with Merlin's tools (bad: \(badOrders))", badOrders.isEmpty)
+        check("r19s2b: a clear short order runs on Haiku",
+              AgentRequest.spokenModel("start a timer for me", context: ctx) == .haiku
+              && AgentRequest.spokenModel("email my tutor about the essay", context: ctx) == .haiku)
+        // A question about this Mac's own state acts: tools on, Sonnet; "my" and "I" are not screen words.
+        let battery = "how much battery do I have left"
+        check("r19s2b: a question about the Mac's own state runs with tools (Sonnet), not a chat",
+              [.rule, .spoken].contains(path(battery)) && tools(battery) && AgentRequest.spokenModel(battery, context: ctx) == .sonnet
+              && !AgentRequest.pointsAtScreen(battery) && !AgentRequest.pointsAtScreen("is my music too loud"))
+        // Advice and trivia: the spoken run with NO Merlin tool (code guard), Haiku.
+        let advice = "should I restart my mac tonight", trivia = "how many moons does jupiter have"
+        check("r19s2b: advice goes to the spoken run with no Merlin tool",
+              path(advice) == .spoken && !tools(advice) && !AgentRequest.spokenProfile(advice, context: ctx).wide)
+        check("r19s2b: a trivia question is answered by the spoken run with no Merlin tool, on Haiku",
+              path(trivia) == .spoken && !tools(trivia) && AgentRequest.spokenModel(trivia, context: ctx) == .haiku)
+        // Negations never act: no Merlin tool with no chat open, the chat with one open.
+        let negations = ["don't set a timer for twenty minutes", "do not remind me in an hour", "never pause the music",
+                         "can you not open the downloads folder"]
+        let acting = negations.filter { path($0) != .spoken || tools($0) || path($0, chat: true) != .chat }
+        check("r19s2b: negations never get Merlin's tools (acting: \(acting))", acting.isEmpty)
+        // Screen words: sure talk that points at the screen goes to a chat; an open chat keeps talk; a request leaves it.
+        check("r19s2b: talk about the screen goes to a chat; an open chat keeps talk; a clear request leaves the chat",
+              path("what does this paragraph say") == .chat && path(trivia, chat: true) == .chat
+              && path("email my tutor about the essay", chat: true) == .spoken)
+        check("r19s2b: Local mode keeps talk the old way and still runs a request",
+              path(trivia, local: true) == .quick && path("email my tutor about the essay", local: true) == .spoken
+              && path(advice, local: true) == .chat)
+        // The profile.
+        let son = AgentLoop.Profile.spoken(.sonnet), hai = AgentLoop.Profile.spoken(.haiku, tools: false)
+        check("r19s2b: the spoken profile: 10 min, no money cap, WebSearch, Sonnet at low effort, Haiku with no effort",
+              son.spoken && son.timeLimit == AgentLoop.taskTimeLimit && son.budgetUSD == nil && son.webTools == ["WebSearch"]
+              && son.effort == "low" && son.merlinTools && son.steps == AgentTools.wideStepCap && !son.wide
+              && hai.effort == nil && !hai.merlinTools && hai.tokenCap == 200_000 && hai.model == "haiku")
+        // The arguments: the ASK: rules, no QUESTION rule, no money flag even with the switch on.
+        let a = AgentLoop.arguments(request: "email my tutor about the essay", port: 1, token: "t", model: "sonnet", profile: son,
+                                    roster: "AGENTS: x", moneyGates: true)
+        let ap = a.firstIndex(of: "--system-prompt").map { a[$0 + 1] } ?? ""
+        let t = a.firstIndex(of: "--tools").map { a[$0 + 1] } ?? ""
+        check("r19s2b: spoken arguments have --effort low, no --max-budget-usd, WebSearch, the ASK: rules and no QUESTION rule",
+              a.contains("--effort") && a.contains("low") && !a.contains("--max-budget-usd") && t == "WebSearch"
+              && ap.contains("Never reply QUESTION") && ap.contains("ASK: Which folder should I tidy?") && ap.contains("reply ASK: and the question which song")
+              && !ap.contains("reply exactly QUESTION") && !ap.contains("still gets QUESTION") && !ap.contains("reply with the question itself")
+              && a.last == "REQUEST: email my tutor about the essay")
+        let b = AgentLoop.arguments(request: "how many moons does jupiter have", port: 1, token: "t", model: "haiku", profile: hai)
+        let bp = b.firstIndex(of: "--system-prompt").map { b[$0 + 1] } ?? ""
+        check("r19s2b: the tool-less spoken run has no Merlin tools, the answer prompt, no QUESTION rule",
+              !b.contains("--mcp-config") && !b.contains(where: { $0.hasPrefix("mcp__merlin__") }) && !b.contains("--effort")
+              && bp.contains("Never reply QUESTION") && !bp.contains("reply exactly QUESTION") && !bp.contains("ASK:")
+              && b.last == "REQUEST: how many moons does jupiter have")
+        let base = AgentLoop.systemPrompt(roster: "AGENTS: x")
+        check("r19s2b: the quick and wide prompts keep their QUESTION rule and get no ASK: mark",
+              base.contains("reply exactly QUESTION and use no tool") && base.contains("still gets QUESTION")
+              && base.contains("reply with the question itself: ONE short question to the user that ends with \"?\"") && !base.contains("ASK:"))
+        // The ASK: mark: shown without it; the next press answers only a quiet run after words that were not a question.
+        func done(_ line: String, _ req: String, calls: Int = 0, web: Bool = false, stopped: Bool = false) -> (line: String, awaitAnswer: Bool) {
+            AgentRequest.spokenDone(line, request: req, context: ctx, toolCalls: calls, toolsOK: calls, web: web, stopped: stopped)
+        }
+        let marked = done("ASK: What should it say?", "text Priya")
+        check("r19s2b: an ASK: line is shown without the mark and waits for the next press",
+              marked.line == "What should it say?" && marked.awaitAnswer && AgentRequest.spokenAsk("no mark here") == nil)
+        check("r19s2b: an ASK: line after a tool, a web read, a stop or a question never waits",
+              !done("ASK: Which one?", "text Priya", calls: 1).awaitAnswer && !done("ASK: Which one?", "text Priya", web: true).awaitAnswer
+              && !done("ASK: Which one?", "text Priya", stopped: true).awaitAnswer
+              && !done("ASK: Which one?", "how tall is the tallest tree").awaitAnswer
+              && done("ASK: Which one?", "text Priya", calls: 1).line == "Which one?")
+        check("r19s2b: with no mark, a question line waits only after an order; an answer or a talk reply never waits",
+              done("Who should I send it to?", "text Priya").awaitAnswer
+              && !done("Jupiter has many moons.", trivia).awaitAnswer
+              && !done("I'm doing well, what can I do for you?", "hello there merlin").awaitAnswer)
+        // The joined answer of a spoken question runs spoken again, with Merlin's tools.
+        let t0 = Date()
+        let p = AgentRequest.pending(nil, after: .asked("text Priya", t0, shown: true, question: "What should it say?", spoken: .sonnet))
+        check("r19s2b: a spoken question's pending task joins as a spoken run with tools; the others keep their profile",
+              p?.spoken == .sonnet && p.map(AgentRequest.followUpProfile) == .spoken(.sonnet)
+              && p.map(AgentRequest.followUpProfile)?.merlinTools == true
+              && AgentRequest.followUpProfile(AgentRequest.Pending(text: "x", at: t0)) == .quick
+              && AgentRequest.pending(nil, after: .asked("x", t0, shown: false, spoken: .haiku)) == nil)
+        // main.swift: the typed fast path and the spoken run use the one profile pick; the Toast rule and the 12-word pill.
+        let mainSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("main.swift"), encoding: .utf8)) ?? ""
+        check("r19s2b: main.swift: typed and spoken runs pick the profile in one place; the Toast and the short pill line",
+              mainSrc.contains("profile: AgentRequest.spokenProfile(text, context: self.commands.actionContext),")
+              && mainSrc.contains("seconds: min(20, 3 + Double(words) / 3)") && mainSrc.contains("if words <= 12 { report(shown.line) }")
+              && mainSrc.contains("if Settings.shared.localMode && !request && verdict != .act { return spokenTalk(text) }")
+              && mainSrc.contains("guard !request && verdict == .talk else { return run() }"))
+    }
+
     static func agentR19S2Checks(_ check: (String, Bool) -> Void) {
         let ctx = ActionContext(apps: FakeAgentWorkspace().apps, songs: [], routines: [])
         func timer(_ s: String) -> Int? {
