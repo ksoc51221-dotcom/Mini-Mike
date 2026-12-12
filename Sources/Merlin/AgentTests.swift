@@ -7633,7 +7633,7 @@ extension FeatureTests {
         let end = Date().addingTimeInterval(1)
         while fired.n == 0 && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         sub.cancel()
-        check("r16r1: a look saved in the sheet redraws the dock, and its moon reads the new picture",
+        check("r16r1: a look saved in the sheet redraws the dock, and the dock model reads the new picture",
               fired.n > 0 && m.agentBot(tutor.id)?.avatar == picked && m.agentBot(nil) == nil)
         let edge = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("EdgeAgents.swift"), encoding: .utf8)) ?? ""
         check("r16r1: the dock's view reads no agents outside its model", !edge.isEmpty && !edge.contains("AgentBots.shared"))

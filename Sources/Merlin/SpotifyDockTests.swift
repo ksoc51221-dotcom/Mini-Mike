@@ -486,5 +486,49 @@ extension FeatureTests {
         check("spotify: parse playing", LiveSpotifyBackend.parse("playing\(d)T\(d)A\(d)https://i.scdn.co/a") ==
               .track(SpotifyTrack(title: "T", artist: "A", artworkURL: URL(string: "https://i.scdn.co/a"), isPlaying: true)))
         check("spotify: parse stopped", LiveSpotifyBackend.parse("stopped") == .stopped)
+
+        // Round 19 S3: the Space probe (pure parts only; no row runs it, sends a script or opens a URL).
+        typealias P = SpotifyProbe
+        let ok = ["MERLIN_FOCUS_LOG": "/tmp/merlin-probe/probe-S1.log"]
+        check("probe: refuses with no MERLIN_FOCUS_LOG, an empty or blank one, a relative one, or one in Application Support",
+              P.refusal(env: [:]) != nil && P.refusal(env: ["MERLIN_FOCUS_LOG": ""]) != nil && P.refusal(env: ["MERLIN_FOCUS_LOG": "  "]) != nil
+              && P.refusal(env: ["MERLIN_FOCUS_LOG": "probe.log"]) != nil
+              && P.refusal(env: ["MERLIN_FOCUS_LOG": "/Users/x/Library/Application Support/Merlin/spotify-focus.log"]) != nil
+              && P.refusal(env: ok) == nil && P.config(env: [:]).config == nil)
+        let ceiling = SpotifyFocusGuard.Timing.live.ceiling
+        check("probe: the gap between picks is the guard ceiling + 1 s after the send (13 s live; V3 + its 1 s hide); a cold pick also waits for the launch",
+              P.gap(for: .v1, ceiling: ceiling) == ceiling + 1 && P.gap(for: .v1, ceiling: 12) == 13
+              && P.gap(for: .v2, ceiling: 12) == 13 && P.gap(for: .v3, ceiling: 12) == 14
+              && P.gap(for: .cold, ceiling: 12) == SpotifyService.launchLimit + 4 + 13)
+        check("probe: its own end time is max(seconds, delay + picks * gap + ceiling + 1)",
+              P.endTime(seconds: 3, delay: 3, picks: 3, gap: 13, ceiling: 12) == 55
+              && P.endTime(seconds: 100, delay: 3, picks: 3, gap: 13, ceiling: 12) == 100
+              && P.endTime(seconds: 3, delay: 3, gaps: [13, 13, 13], ceiling: 12) == 55
+              && P.endTime(seconds: 3, delay: 0, gaps: [], ceiling: 12) == 13)
+        let full = P.config(env: ok.merging(["MERLIN_PROBE_MODE": "guard", "MERLIN_PROBE_SEND": "v1,v2,v3", "MERLIN_PROBE_PICKS": "2",
+                                             "MERLIN_PROBE_DELAY": "4", "MERLIN_PROBE_ROW": "S2; rm"]) { $1 }).config
+        check("probe: the settings read mode, variants, picks, delay and a clean row label; no MERLIN_PROBE_SEND sends nothing",
+              full?.mode == .guarded && full?.variants == [.v1, .v2, .v3] && full?.picks == 2 && full?.delay == 4 && full?.row == "S2rm"
+              && full?.sends == [.v1, .v1, .v2, .v2, .v3, .v3]
+              && P.config(env: ok).config?.variants == [] && P.config(env: ok).config?.mode == .observe
+              && P.config(env: ok.merging(["MERLIN_PROBE_SEND": "1"]) { $1 }).config?.variants == [.v1]
+              && P.config(env: ok.merging(["MERLIN_PROBE_SEND": "v1,open"]) { $1 }).config == nil
+              && P.config(env: ok.merging(["MERLIN_PROBE_MODE": "fix"]) { $1 }).config == nil
+              && P.config(env: ok.merging(["MERLIN_PROBE_PICKS": "50"]) { $1 }).config?.picks == 5)
+        check("probe: the one fixed URI is a valid track URI, and V1 is today's play track script",
+              SpotifyTrackURI.isValid(P.probeURI)
+              && LiveSpotifyBackend.source(for: .playTrack(P.probeURI)) == "tell application id \"com.spotify.client\" to play track \"\(P.probeURI)\"")
+        check("probe: a pick line names only running and the error; -1743 or not running stops the row",
+              P.pickLine(1, .v1, running: true, error: nil) == "pick 1 (V1): running true, error none"
+              && P.pickLine(2, .v2, running: false, error: -1743) == "pick 2 (V2): running false, error -1743"
+              && P.aborts(running: true, error: -1743) && P.aborts(running: false, error: nil) && !P.aborts(running: true, error: nil)
+              && !P.aborts(running: true, error: -1728))
+        check("probe: a defaults value is one short word, unset when missing",
+              P.shortValue(nil) == "unset" && P.shortValue("1\n") == "1" && P.shortValue("") == "unset" && P.shortValue("0; x") == "0")
+        let probeSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("SpotifyProbe.swift"), encoding: .utf8)) ?? ""
+        check("probe: it reads the Mission Control keys with defaults read only, and never reads the library",
+              !probeSrc.isEmpty && probeSrc.contains("[\"read\"] + args") && !probeSrc.contains("\"write\"")
+              && !probeSrc.contains("SpotifySongs") && !probeSrc.contains("saved track") && !probeSrc.contains("fetchSource"))
     }
 }

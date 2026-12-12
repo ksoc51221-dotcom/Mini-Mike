@@ -648,23 +648,11 @@ final class LiveSpotifyFocus: SpotifyFocusKeeping {
         before = nil
     }
 
-    /// `Merlin --spotifyfocusprobe <seconds>`: arms this live guard (the app's own `keepFocus()`), sends no Apple event,
-    /// runs the app's run loop as an accessory app (as Merlin runs), then prints the front app's name and exits.
-    /// The test harness sends `play track` itself. No window.
+    /// `Merlin --spotifyfocusprobe <seconds>` (Round 19 S3): the Space probe in SpotifyProbe.swift. It refuses (exit 2)
+    /// unless MERLIN_FOCUS_LOG names a scratch log, sends only when MERLIN_PROBE_SEND names a variant, computes its own
+    /// end time (at least `seconds`), and writes only to that log. The owner starts it from Terminal; no test runs it.
     @MainActor static func runProbe(seconds: TimeInterval) -> Never {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        let guardian = LiveSpotifyFocus()
-        guardian.keepFocus()
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
-            let front = SpotifyDesk.live.front()?.name ?? "none"
-            guardian.log?.write("probe end: front is \(front)")
-            guardian.log?.flush()
-            print("front: \(front)")
-            exit(0)
-        }
-        app.run()
-        exit(0)
+        SpotifyProbe.run(seconds: seconds)
     }
 }
 

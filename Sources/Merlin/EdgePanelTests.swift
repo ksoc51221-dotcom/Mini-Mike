@@ -351,43 +351,109 @@ extension FeatureTests {
             check("edge dock: no rim control touches an orbit place at any turn",
                   column.allSatisfy { c, d in hypot(c.x - ringCentre.x, c.y - ringCentre.y) + d / 2 + 4 <= L.ringRadius - L.itemSize / 2 * L.liftScale }
                   && column.allSatisfy { c, d in orbit.prefix(L.visibleSlots).allSatisfy { hypot($0.x - c.x, $0.y - c.y) >= L.itemSize / 2 * L.liftScale + d / 2 + 4 } })
-            // The moons: up to 3 close round the Agents orb, on its left, clear of its ring, each other, "+", collapse and the orbit.
-            let ringOuter = (L.agentHubSize + 7 + 3) / 2 + 1.5
-            let sh = L.agentSatelliteSize / 2 * 1.25
-            for n in 1...L.agentSatelliteSlots {
-                let sats = (0..<n).map { L.agentSatelliteCentre($0, of: n) }
-                check("agents: \(n) moon(s) beside the Agents orb are clear of its ring, each other, the rim buttons and the orbit",
-                      sats.allSatisfy { m in
-                          let h = hypot(m.x - L.agentHubCentre.x, m.y - L.agentHubCentre.y)
-                          return h - sh > ringOuter && m.x < L.agentHubCentre.x
-                              && [L.plusCentre, L.searchCentre].allSatisfy { hypot($0.x - m.x, $0.y - m.y) >= L.plusSize / 2 + sh + 4 }
-                              && hypot(m.x - ringCentre.x, m.y - ringCentre.y) + sh + 4 <= L.ringRadius - L.itemSize / 2 * L.liftScale
-                      }
-                      && zip(sats, sats.dropFirst()).allSatisfy { hypot($0.x - $1.x, $0.y - $1.y) >= 2 * sh + 3 })
-            }
             check("agents: the hub is calm with no job, works with jobs, waits when a dialog is open, shows a check for 10 s",
                   DockAgents.hub(jobs: [], history: []).state == .idle
                   && DockAgents.hub(jobs: [AgentPool.fixtures[0]], history: []) == DockAgents.Hub(state: .working, running: 1)
                   && DockAgents.hub(jobs: Array(AgentPool.fixtures.prefix(3)), history: []) == DockAgents.Hub(state: .waiting, running: 2))
+            // Round 19 S3: the agent arc (pure model rows; no window, no clock).
+            typealias A = AgentArcModel
+            typealias S = AgentArcStyle
+            let t0 = Date()
+            func job(_ s: AgentJobView.State, ended ago: TimeInterval? = nil) -> AgentJobView {
+                AgentJobView(id: UUID(), name: "Job", task: "job", state: s, step: "", started: t0 - 60, ended: ago.map { t0 - $0 },
+                             tokens: 0, costUSD: nil, resultNote: nil)
+            }
+            let idleHub = DockAgents.hub(jobs: [], history: [], now: t0)
+            let idle = A.of(hub: idleHub, now: t0, live: true, reduceMotion: false)
+            check("arc: with zero active tasks the model reports no animation (no ring, no clock)",
+                  idle.ring == .none && !idle.animates && idle.period == nil
+                  && !A.of(phase: .idle, live: true, reduceMotion: false).animates)
+            let run = A.of(phase: .running, live: true, reduceMotion: false)
+            check("arc: running turns at 1.4 s, trim 0.28, line 2.5, accent, glow 6",
+                  run.ring == .arc && run.animates && run.period == 1.4 && run.trim == 0.28 && run.lineWidth == 2.5
+                  && run.tint == .accent && run.glow == 6 && !run.breathes)
+            let hidden = A.of(phase: .running, live: false, reduceMotion: false)
+            check("arc: running on a hidden view keeps the arc still (no clock)", hidden.ring == .arc && !hidden.animates)
+            let still = A.of(phase: .running, live: true, reduceMotion: true)
+            check("arc: running under Reduce Motion is a static ring with a dot (no clock, no period)",
+                  still.ring == .staticRingWithDot && !still.animates && still.period == nil)
+            let wait = A.of(phase: .waiting, live: true, reduceMotion: false)
+            let waitStill = A.of(phase: .waiting, live: true, reduceMotion: true)
+            check("arc: waiting is a slow amber arc (3.2 s) with a breathing track; under Reduce Motion a static amber ring with a dot",
+                  wait.ring == .arc && wait.animates && wait.period == 3.2 && wait.tint == .amber && wait.breathes
+                  && waitStill.ring == .staticRingWithDot && waitStill.tint == .amber && !waitStill.animates)
+            let queuedHub = DockAgents.hub(jobs: [job(.queued)], history: [], now: t0)
+            let queued = A.of(hub: queuedHub, now: t0, live: true, reduceMotion: false)
+            check("arc: a queued task gets a static dim ring and no clock (the hub stays working, 0 running)",
+                  queuedHub == DockAgents.Hub(state: .working, running: 0) && queued.ring == .track && !queued.animates
+                  && A.of(phase: .queued, live: true, reduceMotion: false) == queued)
+            check("arc: a waiting task beats a working one on the hub (both count as running)",
+                  DockAgents.hub(jobs: [job(.working), job(.waiting)], history: [], now: t0) == DockAgents.Hub(state: .waiting, running: 2))
+            let doneEnd = t0 - 0.1
+            let done = A.of(phase: .done, endedAt: doneEnd, now: t0, live: true, reduceMotion: false)
+            let doneLater = A.of(phase: .done, endedAt: doneEnd, now: doneEnd + 0.7, live: true, reduceMotion: false)
+            let doneHub = DockAgents.hub(jobs: [], history: [job(.done, ended: 0.1)], now: t0)
+            check("arc: done gives one settle ring for 0.6 s (no clock), then nothing; the cog keeps its check for 10 s",
+                  done.ring == .settlePulse && !done.animates && done.expires == doneEnd + 0.6 && doneLater.ring == .none
+                  && doneHub.state == .done && doneHub.flashUntil == doneEnd + S.doneHold
+                  && A.of(hub: doneHub, now: t0, live: true, reduceMotion: false).ring == .settlePulse
+                  && DockAgents.hub(jobs: [], history: [job(.done, ended: 0.1)], now: t0 + 10).state == .idle)
+            let failEnd = t0 - 0.5
+            let failed = A.of(phase: .failed, endedAt: failEnd, now: t0, live: true, reduceMotion: false)
+            let failLater = A.of(phase: .failed, endedAt: failEnd, now: failEnd + 1.3, live: true, reduceMotion: false)
+            let failHub = DockAgents.hub(jobs: [], history: [job(.failed, ended: 0.5)], now: t0)
+            check("arc: failed gives a short red ring until 1.2 s (no clock), then nothing; the hub is failed, then idle",
+                  failed.ring == .flash && failed.tint == .red && !failed.animates && failed.expires == failEnd + 1.2
+                  && failLater.ring == .none
+                  && failHub == DockAgents.Hub(state: .failed, running: 0, flashUntil: failEnd + S.failFlash)
+                  && A.of(hub: failHub, now: t0, live: true, reduceMotion: false).ring == .flash
+                  && DockAgents.hub(jobs: [], history: [job(.failed, ended: 0.5)], now: failEnd + 1.3).state == .idle)
+            let dates = (0..<50).map { Date(timeIntervalSinceReferenceDate: 800_000_000 + Double($0) * 0.37) }
+            check("arc: phase(at:period:) is in 0..<1, and every copy (dock and 3 strip circles) gets the same value for one date",
+                  dates.allSatisfy { d in
+                      let p = A.phase(at: d, period: S.period)
+                      return p >= 0 && p < 1 && (0..<4).allSatisfy { _ in A.phase(at: d, period: S.period) == p }
+                  } && A.phase(at: t0, period: 0) == 0)
+            let small = A.of(phase: .running, live: true, reduceMotion: false, small: true)
+            check("arc: a strip circle's arc has line 2 and glow 4 at the dock's speed; a hidden strip runs no clock",
+                  small.lineWidth == 2 && small.glow == 4 && small.period == run.period && small.animates
+                  && !A.of(phase: .running, live: false, reduceMotion: false, small: true).animates)
+            check("arc: only a running or waiting arc on a live view without Reduce Motion runs a clock",
+                  [AgentArcPhase.idle, .queued, .running, .waiting, .done, .failed].allSatisfy { ph in
+                      [true, false].allSatisfy { live in
+                          [true, false].allSatisfy { rm in
+                              A.of(phase: ph, endedAt: t0, now: t0, live: live, reduceMotion: rm).animates
+                                  == ((ph == .running || ph == .waiting) && live && !rm)
+                          }
+                      }
+                  })
+            check("arc: a task's arc phase: queued -> queued (static), working -> running, waiting, done, failed, stopped -> idle",
+                  job(.queued).arcPhase == .queued && job(.working).arcPhase == .running && job(.waiting).arcPhase == .waiting
+                  && job(.done).arcPhase == .done && job(.failed).arcPhase == .failed && job(.stopped).arcPhase == .idle)
+            check("arc: the tunables (1.4 s, 3.2 s, trim 0.28, line 2.5/2, glow 6 at 0.55, strip circle 30, spacing 8, the dock ring at size + 7)",
+                  S.period == 1.4 && S.waitPeriod == 3.2 && S.arcLength == 0.28 && S.lineWidth == 2.5 && S.stripLineWidth == 2
+                  && S.glowRadius == 6 && S.glowOpacity == 0.55 && S.stripCircle == 30 && S.stripSpacing == 8 && 2 * S.gap == 7
+                  && S.glowRadius < 20)
+            let dockSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("EdgeAgents.swift"), encoding: .utf8)) ?? ""
+            let arcSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("AgentArc.swift"), encoding: .utf8)) ?? ""
+            check("arc: the view builds a TimelineView only behind model.animates, and the old ring is gone",
+                  arcSrc.contains("if model.animates, let period = model.period {") && arcSrc.components(separatedBy: "TimelineView(").count == 2
+                  && !arcSrc.contains("Timer") && !dockSrc.isEmpty && !dockSrc.contains("EdgeHubRing") && dockSrc.contains("AgentArcView(model: arc"))
         }
         do {
             let (dA, nameA) = EdgeDockFixtures.defaults()
             defer { EdgeDockFixtures.forget(nameA) }
             let am = EdgePanelModel(apps: EdgeDockFixtures.appStore(FixtureDockWorkspace(), defaults: dA),
                                     spotify: EdgeDockFixtures.spotify(FixtureSpotifyBackend(.stopped)), songs: SpotifySongs(folder: nil))
-            check("agents: no pool: no moon, the calm orb", am.agentOrbs.isEmpty && am.agentHub.state == .idle)
+            check("agents: no pool: the calm cog", am.agentHub.state == .idle)
+            let edgeSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("EdgeAgents.swift"), encoding: .utf8)) ?? ""
+            check("agents: the dock button shows a cog (gearshape.fill), no sparkles and no moons",
+                  edgeSrc.contains("\"gearshape.fill\"") && !edgeSrc.contains("sparkles") && !edgeSrc.contains("EdgeAgentSatellite"))
             let fx = FixtureDockAgents.sample()
             am.agentSource = fx
-            let orbStates = am.agentOrbs.map(\.state)
-            check("agents: 3 orbs at most, working and waiting first, then queued", orbStates == [.working, .waiting, .queued])
-            let now = Date()
-            func ended(_ s: AgentJobView.State, _ ago: TimeInterval) -> AgentJobView {
-                AgentJobView(id: UUID(), name: "Job", task: "job", state: s, step: "", started: now - 60, ended: now - ago,
-                             tokens: 0, costUSD: nil, resultNote: nil)
-            }
-            let recent = DockAgents.orbs(jobs: [fx.jobs[0]], history: [ended(.done, 3), ended(.failed, 30), ended(.stopped, 9)], now: now)
-            check("agents: a job that ended in the last 10 s keeps its orb; an older one does not",
-                  recent.map(\.state) == [.working, .done, .stopped])
             var redraws = 0
             let sink = am.objectWillChange.sink { redraws += 1 }
             fx.jobs = Array(fx.jobs.dropLast())

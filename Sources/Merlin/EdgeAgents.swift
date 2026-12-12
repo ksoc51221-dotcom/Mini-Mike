@@ -3,8 +3,8 @@ import Combine
 import SwiftUI
 
 // Merlin agents on the dock (2026-11-27, round nine): the Agents orb, the largest control after the record, sits on the
-// rim's middle place (the record stays in the centre); up to 3 small moons beside it show the running agents. A click
-// opens the Agents window (`AgentsWindow`, the Merlin assistant session's; a moon opens its agent's chat).
+// rim's middle place (the record stays in the centre). Round 19 S3: it shows a cog, and the small moons beside it are
+// gone. A click opens the Agents window (`AgentsWindow`, the Merlin assistant session's).
 // The jobs come from `AgentPool` (the Merlin assistant session's API); the dock only shows them and calls start/stop.
 
 /// What the dock needs from the agents (`AgentPool` in the app; a fixture in the tests and pictures).
@@ -69,52 +69,32 @@ enum DockAgents {
         guard !["--unittest", "--uishots", "--settingsshots", "--edgeglasscheck"].contains(where: { args.contains($0) }) else { return nil }
         return (NSApp.delegate as? AppDelegate)?.agents
     }
-
-    /// The orbs on the disc: up to 3, the working and waiting jobs first, then the queued ones, then a job that ended in
-    /// the last 10 s (it shows its check or its grey mark for that long).
-    static func orbs(jobs: [AgentJobView], history: [AgentJobView], now: Date = Date()) -> [AgentJobView] {
-        let rank: (AgentJobView) -> Int = { $0.state == .working || $0.state == .waiting ? 0 : 1 }
-        var out = Array(jobs.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
-            .map(\.element).prefix(EdgePanelLayout.agentSatelliteSlots))
-        for h in history where out.count < EdgePanelLayout.agentSatelliteSlots {
-            if let e = h.ended, now.timeIntervalSince(e) < 10 { out.append(h) }
-        }
-        return out
-    }
-}
-
-extension EdgePanelLayout {
-    /// The satellites: up to 3 small moons close round the Agents orb, on its left (away from the record), so the
-    /// running agents show at a glance.
-    static let agentSatelliteSize: CGFloat = 14
-    static var agentSatelliteRadius: CGFloat { agentHubSize / 2 + 10 + agentSatelliteSize / 2 }
-    static let agentSatelliteSlots = 3
-    /// Satellite `i` of `count`, from the dock's top-left (y down): 1 straight left, 2 at ±20°, 3 at -40°, 0°, 40°.
-    static func agentSatelliteCentre(_ i: Int, of count: Int) -> CGPoint {
-        let n = min(max(count, 1), agentSatelliteSlots)
-        let spread: CGFloat = 40
-        let deg = n == 1 ? 0 : -spread / 2 * CGFloat(n - 1) + spread * CGFloat(min(max(i, 0), n - 1))
-        let a = deg * .pi / 180, h = agentHubCentre
-        return CGPoint(x: h.x - agentSatelliteRadius * cos(a), y: h.y + agentSatelliteRadius * sin(a))
-    }
 }
 
 extension DockAgents {
-    /// What the Agents orb shows: waiting (a yes/no dialog is open) beats working (or queued), then a check for 10 s after
-    /// a job ended done, else calm. `running`: the working and waiting jobs (the badge, 1 to 3).
+    /// What the Agents orb shows: waiting (a yes/no dialog is open) beats working (or queued), then a check for
+    /// `AgentArcStyle.doneHold` (10 s) after a job ended done, or a short red ring for `AgentArcStyle.failFlash` after a
+    /// job failed, else calm. `running`: the working and waiting jobs (the badge, 1 to 3). `flashUntil`: when the check
+    /// or the red ring ends (the dock redraws once then).
     struct Hub: Equatable {
-        enum State: Equatable { case idle, working, waiting, done }
+        enum State: Equatable { case idle, working, waiting, done, failed }
         var state: State
         var running: Int
-        var doneUntil: Date?
+        var flashUntil: Date? = nil
     }
 
     static func hub(jobs: [AgentJobView], history: [AgentJobView], now: Date = Date()) -> Hub {
         let running = jobs.filter { $0.state == .working || $0.state == .waiting }.count
         if jobs.contains(where: { $0.state == .waiting }) { return Hub(state: .waiting, running: running) }
         if !jobs.isEmpty { return Hub(state: .working, running: running) }
-        if let last = history.first, last.state == .done, let e = last.ended, now.timeIntervalSince(e) < 10 {
-            return Hub(state: .done, running: 0, doneUntil: e.addingTimeInterval(10))
+        if let last = history.first, let e = last.ended {
+            let ago = now.timeIntervalSince(e)
+            if last.state == .done, ago < AgentArcStyle.doneHold {
+                return Hub(state: .done, running: 0, flashUntil: e.addingTimeInterval(AgentArcStyle.doneHold))
+            }
+            if last.state == .failed, ago < AgentArcStyle.failFlash {
+                return Hub(state: .failed, running: 0, flashUntil: e.addingTimeInterval(AgentArcStyle.failFlash))
+            }
         }
         return Hub(state: .idle, running: 0)
     }
@@ -122,35 +102,27 @@ extension DockAgents {
 
 // MARK: - The Agents orb on the rim
 
-/// The Agents orb (the largest control after the record) with its badge, its ring and its satellites. A click on it or
-/// on a satellite opens the Agents window. Hidden while the disc's search is open (as the rim buttons are).
+/// The Agents orb (the largest control after the record): a cog with its badge and its ring. A click on it opens the
+/// Agents window. Hidden while the disc's search is open (as the rim buttons are).
 struct EdgeAgentHub: View {
     @ObservedObject var model: EdgePanelModel
     @State private var hovering = false
 
-    static let amber = Color(red: 1.0, green: 0.72, blue: 0.25)
+    /// The waiting colour (the badge's rim); the one value lives in `AgentArcStyle`.
+    static let amber = AgentArcStyle.amber
 
     var body: some View {
         let _ = DockPerf.tick("agentHub")
         let hub = model.agentHub
         let p = model.palette
-        let sats = model.agentOrbs
         let c = EdgePanelLayout.agentHubCentre
         let size = EdgePanelLayout.agentHubSize
-        // Motion only while the dock shows (a hidden dock draws nothing) and Reduce Motion is off.
-        let live = model.shown && !Motion.still && !Motion.reduceMotion
+        // Motion only while the dock shows (a hidden dock draws nothing); Reduce Motion gets a static ring with a dot.
+        let live = model.shown && !Motion.still
+        let arc = AgentArcModel.of(hub: hub, live: live, reduceMotion: Motion.reduceMotion)
         ZStack(alignment: .topLeading) {
-            ForEach(Array(sats.enumerated()), id: \.element.id) { i, job in
-                let at = EdgePanelLayout.agentSatelliteCentre(i, of: sats.count)
-                EdgeAgentSatellite(job: job, bot: model.agentBot(job.botID), photo: model.agentPhoto(job.botID), palette: p) {
-                    model.tapAgents(select: job.botID)
-                }
-                    .position(x: at.x, y: at.y)
-                    // motion.dev "spring pop": a new agent's moon springs out of the orb; an ended one shrinks back in.
-                    .transition(.scale(scale: 0.2, anchor: .center).combined(with: .opacity))
-            }
             ZStack {
-                EdgeHubRing(state: hub.state, palette: p, size: size, live: live)
+                AgentArcView(model: arc, palette: p, size: size)
                 Button { model.tapAgents() } label: {
                     ZStack {
                         Circle().fill(LinearGradient(colors: [p.accentColor, p.accentColor.opacity(0.72)],
@@ -159,7 +131,7 @@ struct EdgeAgentHub: View {
                         Circle().fill(LinearGradient(colors: [.white.opacity(0.30), .clear], startPoint: .top, endPoint: .center))
                         Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.55), .black.opacity(0.25)],
                                                              startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-                        Image(systemName: hub.state == .done ? "checkmark" : "sparkles")
+                        Image(systemName: hub.state == .done ? "checkmark" : "gearshape.fill")
                             .font(.system(size: 21, weight: .semibold))
                             .foregroundStyle(.white)
                             .contentTransition(.symbolEffect(.replace))
@@ -178,7 +150,8 @@ struct EdgeAgentHub: View {
                         .background(Circle().fill(p.baseDarkColor))
                         .overlay(Circle().strokeBorder(hub.state == .waiting ? Self.amber : p.accentColor, lineWidth: 1.5))
                         .offset(x: size * 0.36, y: -size * 0.36)
-                        .transition(.scale.combined(with: .opacity))
+                        // Never from scale 0 (Round 19 S3).
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                         .allowsHitTesting(false)
                 }
             }
@@ -190,12 +163,12 @@ struct EdgeAgentHub: View {
             .accessibilityLabel(helpText(hub))
             .accessibilityAddTraits(.isButton)
         }
-        .animation(Motion.still || Motion.reduceMotion ? nil : Motion.edgePop, value: sats.map(\.id))
         .animation(Motion.still || Motion.reduceMotion ? nil : Motion.edgePop, value: hub.running)
         .animation(Motion.still ? nil : Motion.edgeState, value: hovering)
-        // The check goes back to calm 10 s after the job ended (nothing else may redraw the dock then).
-        .task(id: hub.doneUntil) {
-            guard let until = hub.doneUntil else { return }
+        // The check (10 s) or the red ring (failed) goes back to calm once, when it ends (nothing else may redraw the
+        // dock then). One sleep, cancelled on change: no timer while nothing runs.
+        .task(id: hub.flashUntil) {
+            guard let until = hub.flashUntil else { return }
             try? await Task.sleep(nanoseconds: UInt64(max(0, until.timeIntervalSinceNow) * 1_000_000_000) + 50_000_000)
             model.objectWillChange.send()
         }
@@ -207,106 +180,12 @@ struct EdgeAgentHub: View {
         case .working: return "Agents: \(hub.running) working"
         case .waiting: return "Agents: one waits for your yes"
         case .done: return "Agents: done"
+        case .failed: return "Agents: a task failed"
         }
     }
 }
 
-/// Round the Agents orb: working = an arc that turns (a still arc under Reduce Motion); waiting = an amber ring that
-/// pulses; idle and done = nothing. It redraws only while it moves.
-private struct EdgeHubRing: View {
-    let state: DockAgents.Hub.State
-    let palette: DockPalette
-    let size: CGFloat
-    let live: Bool
-
-    var body: some View {
-        let d = size + 7
-        switch state {
-        case .working:
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !live)) { ctx in
-                let turn = live ? ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4 : 0.1
-                ZStack {
-                    Circle().stroke(palette.accentColor.opacity(0.18), lineWidth: 3)
-                    Circle().trim(from: 0, to: 0.3)
-                        .stroke(palette.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(turn * 360 - 90))
-                }
-                .frame(width: d, height: d)
-            }
-            .allowsHitTesting(false)
-        case .waiting:
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !live)) { ctx in
-                let t = live ? (sin(ctx.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.2) + 1) / 2 : 0.6
-                Circle().stroke(EdgeAgentHub.amber.opacity(0.35 + 0.55 * t), lineWidth: 2.5)
-                    .frame(width: d + 3 * t, height: d + 3 * t)
-            }
-            .allowsHitTesting(false)
-        case .idle, .done:
-            EmptyView()
-        }
-    }
-}
-
-/// A small moon: one agent's state colour. A hover shows its name and step line beside it.
-private struct EdgeAgentSatellite: View {
-    let job: AgentJobView
-    /// The chat agent that runs it (nil: a job of the quick loop): its picture shows in the hover label.
-    let bot: AgentBot?
-    /// Slice 3: the agent's own picture (nil: the drawn one).
-    var photo: NSImage? = nil
-    let palette: DockPalette
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        let size = EdgePanelLayout.agentSatelliteSize
-        Button(action: action) {
-            ZStack {
-                Circle().fill(palette.baseDarkColor.opacity(0.9))
-                Circle().strokeBorder(rim, lineWidth: 1.5)
-                core
-            }
-            .frame(width: size, height: size)
-            .scaleEffect(hovering && !Motion.reduceMotion ? 1.25 : 1)
-            .contentShape(Circle().inset(by: -4))
-        }
-        .buttonStyle(EdgePressStyle(scale: 0.9))
-        .overlay(alignment: .trailing) {
-            if hovering {
-                EdgeAgentLabel(job: job, bot: bot, photo: photo, palette: palette)
-                .offset(x: -(size + 6))
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
-        }
-        .zIndex(hovering ? 3 : 0)
-        .animation(Motion.still ? nil : Motion.edgeState, value: hovering)
-        .edgeHover { hovering = $0 }
-        .accessibilityLabel("\(job.name): \(job.step)")
-    }
-
-    private var rim: Color {
-        switch job.state {
-        case .working: return palette.accentColor
-        case .waiting: return EdgeAgentHub.amber
-        case .queued: return palette.accentColor.opacity(0.7)
-        case .done: return palette.accentColor.opacity(0.8)
-        case .stopped, .failed: return Color.gray.opacity(0.6)
-        }
-    }
-
-    @ViewBuilder private var core: some View {
-        switch job.state {
-        case .working: Circle().fill(palette.accentColor).frame(width: 6, height: 6)
-        case .waiting: Circle().fill(EdgeAgentHub.amber).frame(width: 6, height: 6)
-        case .queued: EmptyView()
-        case .done: Image(systemName: "checkmark").font(.system(size: 6, weight: .heavy)).foregroundStyle(palette.accentColor)
-        case .stopped, .failed: Circle().fill(Color.gray.opacity(0.7)).frame(width: 4, height: 4)
-        }
-    }
-}
-
-/// A moon's hover label: the agent's picture (round 16), then the job's name and step line.
+/// An agent job's hover label (the Agents window uses it): the agent's picture (round 16), then the job's name and step line.
 struct EdgeAgentLabel: View {
     let job: AgentJobView
     let bot: AgentBot?
