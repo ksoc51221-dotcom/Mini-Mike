@@ -2706,8 +2706,9 @@ extension FeatureTests {
         MoneyGates.testOverride = false
         let offShareLine = sharePool.start("check my inbox", name: nil, botID: nil, options: so)
         MoneyGates.testOverride = nil
-        check("money switch: off -> a used-up unattended share ($1.45) still starts a routine job",
-              offShareLine.contains("started") && !offShareLine.contains("$1.50"))
+        // In the quiet hours (04:00-12:00) a routine job that passes the money check sleeps: that line counts as started too.
+        check("money switch: off -> a used-up unattended share ($1.45) still starts a routine job (or puts it to sleep in the quiet hours)",
+              (offShareLine.contains("started") || offShareLine == AgentPool.sleepLine) && !offShareLine.contains("$1.50"))
         shareD.removePersistentDomain(forName: "merlin.routines.share")
 
         // MARK: Held approvals
