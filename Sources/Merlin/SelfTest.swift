@@ -608,6 +608,18 @@ enum SelfTest {
         // The checks must never write into the real Application Support folder: a stray "Merlin" folder there would
         // look like "already migrated" and stop the one-time copy of the old "Margin" data.
         UsageLog.url = FileManager.default.temporaryDirectory.appendingPathComponent("merlin-unittest-usage-\(UUID().uuidString).jsonl")
+        // Round 20 Group A: `--unittest --r20a` runs only its rows and the task rows beside them (a short check).
+        if CommandLine.arguments.contains("--r20a") {
+            MainActor.assumeIsolated { FeatureTests.r20aChecks(check) }
+            MainActor.assumeIsolated { FeatureTests.taskTrayChecks(check) }
+            MainActor.assumeIsolated { FeatureTests.taskMemoryChecks(check) }
+            FeatureTests.spokenTaskChecks(check)
+            FeatureTests.agentChecks(check)
+            FeatureTests.agentRosterChecks(check)
+            MainActor.assumeIsolated { FeatureTests.edgePanelChecks(check) }
+            print(failures == 0 ? "UNITTEST PASS" : "UNITTEST FAIL (\(failures))")
+            exit(failures == 0 ? 0 : 1)
+        }
         LocalTests.unit(check)
         GlowTests.run(check)
         OrbTests.run(check)

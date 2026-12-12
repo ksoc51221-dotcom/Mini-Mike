@@ -1076,6 +1076,14 @@ final class AskPanelController {
             self.touch()
             self.onUpdate?()
         }
+        // Round 20 (A4, F3): while Merlin's question waits, words typed in a blank box may be its answer (or end the wait).
+        // A fixed command or a note command goes its own way (as a spoken one does).
+        let answerable: Bool = { if case .rule = path { return false }; if case .note = path { return false }; return true }()
+        if answerable, !hasTurns, !blocked, !local, let answer = AgentLoop.typedAnswerHook,
+           answer(CommandCenter.cleaned(text), NSPoint(x: at.minX, y: at.minY), nil) {
+            close()
+            return true
+        }
         switch path {
         case .chat:
             return false

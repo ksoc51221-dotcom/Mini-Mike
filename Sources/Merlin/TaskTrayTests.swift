@@ -153,7 +153,7 @@ extension FeatureTests {
         let traySrc = src("TaskTray.swift")
         check("tray source: not main-actor bound, each mutator checks the main queue, nothing goes to disk",
               !traySrc.isEmpty && !traySrc.contains("@MainActor")
-              && traySrc.components(separatedBy: "dispatchPrecondition(condition: .onQueue(.main))").count - 1 == 8
+              && traySrc.components(separatedBy: "dispatchPrecondition(condition: .onQueue(.main))").count - 1 == 11 // R20: + resumeRun, endAsking, reply
               && !traySrc.contains("UserDefaults") && !traySrc.contains("FileManager") && !traySrc.contains("write(to"))
         let edgeSrc = src("EdgeAgents.swift")
         check("tray source: DockAgents.hub stays pure (no tray inside it)", !edgeSrc.isEmpty && !edgeSrc.contains("TaskTray"))
@@ -180,8 +180,11 @@ extension FeatureTests {
               body.contains("DispatchQueue.main.async { TaskTray.live()?.runStep(trayID, line) }")
               && body.contains("tools.onAsk = { asking in DispatchQueue.main.async { TaskTray.live()?.runAsking(trayID, asking) } }"))
         let finish = body.components(separatedBy: "chatSoFar: chatSoFar, pastTasks: past) { [weak self] outcome in\n").dropFirst().first ?? ""
-        check("tray wiring: the run's end is the finish closure's first line, not behind self",
-              finish.hasPrefix("            if let trayID { TaskTray.live()?.endRun(trayID, TaskTray.runEnd(outcome, stopped: loop.lastStopped)) }"))
+        // R20 A1: the end is the closure's first defer (after the armed-question slot), so the branches below set what it shows.
+        let lines = finish.components(separatedBy: "\n")
+        check("tray wiring: the run's end is the finish closure's first defer, not behind self",
+              lines.count > 2 && lines[0].hasPrefix("            var armedQuestion: String?")
+              && lines[1].hasPrefix("            defer { if let trayID { TaskTray.live()?.endRun(trayID, TaskTray.runEnd(outcome, stopped: loop.lastStopped, declined: tools.declined, armed: armedQuestion != nil, shown: armedQuestion"))
     }
 
     /// The work window (commit 4): its held card is the old card's copy, and it has no other path to a yes.

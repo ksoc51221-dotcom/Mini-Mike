@@ -688,8 +688,15 @@ final class AgentTools {
         guard holdTurn() else { return false }
         defer { Self.releaseTurn(origin) }
         guard !cancelled else { return false }
-        return asking(ask)
+        let yes = asking(ask)
+        if !yes && !cancelled { markDeclined() } // R20 A1: not a yes (No, Esc, a timeout, a hold): set by code here only
+        return yes
     }
+
+    /// Round 20 (A1): a yes dialog of this run got no yes. The run's end reads it (`TaskEnd.kind`); a stop wins.
+    private var declinedInRun = false
+    var declined: Bool { okLock.lock(); defer { okLock.unlock() }; return declinedInRun }
+    private func markDeclined() { okLock.lock(); declinedInRun = true; okLock.unlock() }
 
     /// Takes the dialog turn when this run needs it (a user run off the main thread); false: the run was stopped while
     /// it waited, so it has no turn and must not ask.
@@ -1795,10 +1802,14 @@ final class AgentTools {
         return AgentToolResult(text: "WhatsApp is open on the chat with \(name), with the message ready. The user presses Return in WhatsApp to send it. Tell the user that.", isError: false)
     }
 
+    static let noAddressLine = "An email needs an address, a draft too. Write nothing: ask the user who it is for (one short question)."
+
     /// A send never happens without a yes; a no leaves the draft open in Mail for the user.
     private func mailDraft(to: String, subject: String, body: String, send: Bool) -> AgentToolResult {
         guard let list = MailTools.addresses(to) else { return AgentToolResult(text: "“\(to)” is not a list of email addresses.", isError: true) }
         guard list.count <= MailTools.maxRecipients else { return AgentToolResult(text: "At most \(MailTools.maxRecipients) addresses.", isError: true) }
+        // R20 A4 (F6): never an email with no address, a draft too: the model asks the user (ASK:) and writes nothing.
+        guard !list.isEmpty else { return AgentToolResult(text: Self.noAddressLine, isError: true) }
         guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.count <= MailTools.maxBody, subject.count <= MailTools.maxSubject else {
             return AgentToolResult(text: "The email needs a text of at most \(MailTools.maxBody) characters and a subject of at most \(MailTools.maxSubject).", isError: true)
         }

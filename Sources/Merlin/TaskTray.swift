@@ -12,9 +12,11 @@ final class TaskTray: ObservableObject {
     static let maxCircles = 12
 
     enum Source: Equatable { case pool, run }
-    enum Phase: Equatable { case queued, running, asking, done, failed, stopped }
-    /// How a spoken or typed run ended.
-    enum RunEnd: Equatable { case done(String), failed(String), stopped(String) }
+    /// Round 20 (A1): `asking` is a yes dialog that is open, or Merlin's question that waits for the owner's answer
+    /// (`AgentJobView.needsAnswer`); `declined` is a run where a yes dialog got no yes (`AgentJobView.declined`).
+    enum Phase: Equatable { case queued, running, asking, done, declined, failed, stopped }
+    /// How a spoken or typed run ended. `asking`: Merlin's question (the shown line) and its choices.
+    enum RunEnd: Equatable { case done(String), failed(String), stopped(String), declined(String), asking(String, [String]) }
 
     struct Item: Identifiable, Equatable {
         var job: AgentJobView
@@ -28,9 +30,11 @@ final class TaskTray: ObservableObject {
             case .waiting: return .asking
             case .done: return .done
             case .failed: return .failed
-            case .stopped: return .stopped
+            case .stopped: return job.needsAnswer == true ? .asking : (job.declined == true ? .declined : .stopped)
             }
         }
+        /// Round 20 (A4): the circle waits for the owner's answer to Merlin's question (not a yes dialog).
+        var needsAnswer: Bool { !isActive && job.needsAnswer == true }
     }
 
     /// Active items by start time (oldest first), then finished items by end time (newest first).
@@ -116,16 +120,25 @@ final class TaskTray: ObservableObject {
         updateRun(id) { job in job.state = on ? .waiting : .working }
     }
 
-    /// A run ended: its circle shows the end until the owner clears it. Its Stop goes.
+    /// A run ended: its circle shows the end until the owner clears it. Its Stop goes. Round 20 (A1): an `asking` end
+    /// keeps the circle with Merlin's question as its last line (no Stop: the run has ended); a `declined` end marks it.
     func endRun(_ id: UUID, _ end: RunEnd) {
         dispatchPrecondition(condition: .onQueue(.main))
         runStops[id] = nil
         updateRun(id) { job in
             let line: String
+            job.needsAnswer = nil
+            job.declined = nil
+            job.choices = nil
             switch end {
             case .done(let l): job.state = .done; line = l
             case .failed(let l): job.state = .failed; line = l
             case .stopped(let l): job.state = .stopped; line = l
+            case .declined(let l): job.state = .stopped; job.declined = true; line = l
+            case .asking(let q, let choices):
+                job.state = .stopped; job.needsAnswer = true; line = q
+                job.choices = choices.isEmpty ? nil : choices
+                job.addStep(q)
             }
             job.step = AgentPool.firstLine(line)
             job.result = line
@@ -133,12 +146,73 @@ final class TaskTray: ObservableObject {
         }
     }
 
-    /// The run's outcome as a tray end (pure).
-    static func runEnd(_ outcome: AgentLoop.Outcome, stopped: Bool) -> RunEnd {
+    /// Round 20 (A4, F5): the owner answered Merlin's question: the follow-up run works in the SAME circle (its step
+    /// list goes on) with a new Stop. False when the circle is gone (closed) or does not wait for an answer.
+    @discardableResult
+    func resumeRun(_ id: UUID, stop: @escaping () -> Void) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].source == .run, items[i].needsAnswer else { return false }
+        var list = items
+        list[i].job.state = .working
+        list[i].job.needsAnswer = nil
+        list[i].job.choices = nil
+        list[i].job.ended = nil
+        list[i].job.result = nil
+        list[i].job.step = AgentLoop.onItLine
+        runStops[id] = stop
+        publish(list)
+        return true
+    }
+
+    /// Round 20 (A4): the owner ended Merlin's question ("no", "cancel"): the circle shows stopped.
+    func endAsking(_ id: UUID, _ line: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].needsAnswer else { return }
+        var list = items
+        list[i].job.needsAnswer = nil
+        list[i].job.choices = nil
+        list[i].job.step = line
+        list[i].job.result = line
+        publish(list)
+    }
+
+    /// Round 20 (A4): the work window's answer to Merlin's question (`TaskWorkView`): set by the app (main.swift).
+    /// The words, and whether they are a label the owner picked from Merlin's choices (model text, never own words).
+    var onReply: ((UUID, String, Bool) -> Void)?
+    func reply(_ id: UUID, _ words: String, picked: Bool) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let t = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, items.contains(where: { $0.id == id && $0.needsAnswer }) else { return }
+        onReply?(id, t, picked)
+    }
+
+    /// The ids of the circles that wait for the owner's answer.
+    var answerIDs: [UUID] { items.filter(\.needsAnswer).map(\.id) }
+
+    /// The run's outcome as a tray end (pure). Round 20 (A1): through `TaskEnd.kind`, the one end truth that the task
+    /// memory uses too. `armed`: the answer path waits for this question (A4); `shown`: the line the owner saw (the
+    /// code-written question of a bare order, or the ASK: line without its mark); `unclear`: a third question.
+    static func runEnd(_ outcome: AgentLoop.Outcome, stopped: Bool, declined: Bool = false, armed: Bool = false,
+                       shown: String? = nil, unclear: Bool = false) -> RunEnd {
+        let kind = TaskEnd.kind(outcome, stopped: stopped, declined: declined, armed: armed)
         switch outcome {
-        case .done(let line): return stopped ? .stopped(line) : .done(line)
+        case .question:
+            guard kind == .asking, let shown else { return .done("Continued as a question to you.") }
+            let a = AgentRequest.askChoices(shown)
+            return .asking(a.question, a.choices)
         case .failed(let line): return .failed(line)
-        case .question: return .done("Continued as a question to you.")
+        case .done(let line):
+            switch kind {
+            case .done: return .done(line)
+            case .failed: return .failed(line)
+            case .declined: return .declined(line)
+            case .asking:
+                let a = AgentRequest.askChoices(shown ?? AgentRequest.spokenAsk(line) ?? line)
+                return .asking(a.question, a.choices)
+            case .stopped:
+                guard let q = AgentRequest.spokenAsk(line) else { return .stopped(line) }
+                return .stopped(TaskEnd.askNote(q, unclear: unclear))
+            }
         }
     }
 
@@ -164,7 +238,8 @@ final class TaskTray: ObservableObject {
     /// The owner closed the task's window: a finished circle goes (for good); an active one stays.
     func seen(_ id: UUID) {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard let item = items.first(where: { $0.id == id }), !item.isActive else { return }
+        // Round 20 (A4): a circle that waits for the owner's answer stays (an answer, or "cancel", ends it).
+        guard let item = items.first(where: { $0.id == id }), !item.isActive, !item.needsAnswer else { return }
         dismissed.insert(id)
         publish(items.filter { $0.id != id })
     }
@@ -192,7 +267,7 @@ final class TaskTray: ObservableObject {
 
     private func publish(_ list: [Item]) {
         var sorted = Self.ordered(list, arrival: arrival)
-        while sorted.count > Self.maxCircles, let last = sorted.lastIndex(where: { !$0.isActive }) {
+        while sorted.count > Self.maxCircles, let last = sorted.lastIndex(where: { !$0.isActive && !$0.needsAnswer }) {
             dismissed.insert(sorted[last].id) // the oldest finished one
             sorted.remove(at: last)
         }
@@ -225,5 +300,40 @@ final class TaskTray: ObservableObject {
         let tray = TaskTray(source: DockAgents.live())
         shared = tray
         return tray
+    }
+}
+
+/// Round 20 (A1): the one end truth of a run, for the task circle AND the task memory (pure).
+/// - `stopped`: the Stop button, the time stop (`AgentLoop.lastStopped`) or a "Stopped:" line; also an ASK: end whose
+///   answer path is not armed ("Merlin asked a question", never done).
+/// - `failed`: an error end.
+/// - `asking`: an ASK: end (or the code-written question of a bare order) whose answer path is armed, or a dialog open.
+/// - `declined`: a yes dialog of this run got no yes (`AgentTools.declined`, set by code, never from model text).
+/// - `done`: everything else. Order: failed, stopped, asking, declined, an unarmed ASK:, done.
+enum TaskEnd {
+    enum Kind: Equatable { case done, asking, declined, stopped, failed }
+
+    static let askedNote = "Merlin asked a question"
+    static let unclearNote = "Merlin could not get a clear order"
+
+    static func kind(_ outcome: AgentLoop.Outcome, stopped: Bool, declined: Bool, armed: Bool, dialogOpen: Bool = false) -> Kind {
+        if dialogOpen { return .asking }
+        switch outcome {
+        case .failed: return .failed
+        case .question: return armed ? .asking : .done
+        case .done(let line):
+            if stopped || line.hasPrefix("Stopped:") { return .stopped }
+            let ask = AgentRequest.spokenAsk(line) != nil
+            if armed { return .asking }
+            if declined { return .declined }
+            return ask ? .stopped : .done
+        }
+    }
+
+    /// The circle's line for an ASK: end that no answer can reach: the note, then the question.
+    static func askNote(_ question: String, unclear: Bool = false) -> String {
+        let note = unclear ? unclearNote : askedNote
+        let q = AgentRequest.askChoices(question).question
+        return q.isEmpty ? note + "." : note + ": " + q
     }
 }

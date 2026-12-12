@@ -159,12 +159,16 @@ struct TaskWorkView: View {
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 ZStack {
-                    AgentArcView(model: arc, palette: .standard, size: 12)
-                    Image(systemName: Self.symbol(item.phase)).font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Self.tint(item.phase))
+                    if item.phase == .done {
+                        TaskDoneSeal(size: 14, checkSize: 7, settled: job.ended) // R20 A2: the strip's green seal
+                    } else {
+                        AgentArcView(model: arc, palette: .standard, size: 12)
+                        Image(systemName: Self.symbol(item.phase)).font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Self.tint(item.phase))
+                    }
                 }
                 .frame(width: 20, height: 20)
-                Text(Self.word(item.phase)).font(Font.geist(12, .medium)).foregroundStyle(Ink.onVariant)
+                Text(Self.word(item.phase)).font(Font.geist(12, .medium)).foregroundStyle(Self.wordTint(item.phase))
                 // The elapsed clock ticks once a second only while the task is active.
                 if item.isActive {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -196,6 +200,8 @@ struct TaskWorkView: View {
     @ViewBuilder private func asking(_ item: TaskTray.Item) -> some View {
         if let bots, let botID = item.job.botID {
             TaskHeldCard(bots: bots, job: item.job, botID: botID)
+        } else if item.needsAnswer {
+            TaskReplyCard(item: item, tray: tray) // R20 A4: Merlin's question, its choices and the owner's reply field
         } else if item.phase == .asking {
             Text("Merlin asks in a dialog on your screen.").font(Font.geist(12.5)).foregroundStyle(Ink.onVariant)
         }
@@ -205,8 +211,9 @@ struct TaskWorkView: View {
         switch phase {
         case .queued: return "Waiting for a free agent"
         case .running: return "Working"
-        case .asking: return "Waits for your yes"
+        case .asking: return "Needs you"
         case .done: return "Done"
+        case .declined: return "Not done: you said no"
         case .failed: return "Failed"
         case .stopped: return "Stopped"
         }
@@ -218,6 +225,7 @@ struct TaskWorkView: View {
         case .running: return "ellipsis"
         case .asking: return "questionmark"
         case .done: return "checkmark"
+        case .declined: return "xmark"
         case .failed: return "exclamationmark"
         case .stopped: return "stop.fill"
         }
@@ -227,9 +235,69 @@ struct TaskWorkView: View {
         switch phase {
         case .asking: return AgentArcStyle.amber
         case .failed: return AgentArcStyle.failRed
-        case .done: return Ink.accent
+        case .done: return AgentArcStyle.doneGreen
+        case .declined: return AgentArcStyle.endGrey
         default: return Ink.onVariant
         }
+    }
+
+    /// R20 A2: the header's state word takes the state colour where it has one (needs you, done, failed).
+    static func wordTint(_ phase: TaskTray.Phase) -> Color {
+        switch phase {
+        case .asking, .done, .failed: return tint(phase)
+        default: return Ink.onVariant
+        }
+    }
+}
+
+/// Round 20 (A4, F5): Merlin's question waits here with no time limit while the circle exists. The typed words are the
+/// owner's own; a choice button sends its label marked as picked from Merlin's choices (model text, never own words).
+/// It answers no yes dialog: the reply starts the follow-up run in the same circle (`TaskTray.reply`).
+private struct TaskReplyCard: View {
+    let item: TaskTray.Item
+    @ObservedObject var tray: TaskTray
+    @State private var words = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Merlin asks").font(Font.geist(11.5, .medium)).foregroundStyle(AgentArcStyle.amber)
+            Text(item.job.result ?? item.job.step).font(Font.geist(13)).foregroundStyle(Ink.onSurface)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if let choices = item.job.choices, !choices.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(Array(choices.prefix(AgentRequest.maxChoices).enumerated()), id: \.offset) { _, label in
+                        Button { tray.reply(item.id, label, picked: true) } label: {
+                            Text(label).font(Font.geist(12, .medium)).lineLimit(1)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(Ink.high, in: Capsule())
+                        }
+                        .buttonStyle(AgentPressStyle()).foregroundStyle(Ink.onSurface)
+                        .focusable(false)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("Your reply", text: $words)
+                    .textFieldStyle(.roundedBorder).font(Font.geist(12.5))
+                    .onSubmit(send)
+                Button(action: send) {
+                    Text("Send").font(Font.geist(12, .medium)).padding(.horizontal, 12).padding(.vertical, 4)
+                        .background(Ink.high, in: Capsule())
+                }
+                .buttonStyle(AgentPressStyle()).foregroundStyle(Ink.onSurface)
+                .focusable(false)
+                .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .background(Ink.low, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func send() {
+        let t = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        words = ""
+        tray.reply(item.id, t, picked: false)
     }
 }
 

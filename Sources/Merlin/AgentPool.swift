@@ -114,6 +114,13 @@ struct AgentJobView: Identifiable, Equatable, Codable {
     /// (`AgentTools.personalReadInRun`). Optional: older files lack them.
     var notices: [String]? = nil
     var readPrivate: Bool? = nil
+    /// Round 20 (A1, A4): the task ended on Merlin's question and waits for the owner's answer (a run circle only; the
+    /// state is `.stopped`, so it is not active: no Stop, and the owner can close it). Optional: older files lack it.
+    var needsAnswer: Bool? = nil
+    /// Round 20 (A1): a yes dialog of this task got no yes (No, Esc, a timeout, an unattended hold). Set by code.
+    var declined: Bool? = nil
+    /// Round 20 (A4): the short choices of Merlin's question (model text: a picked one is never the owner's own words).
+    var choices: [String]? = nil
 
     static let maxSteps = 12
 
@@ -605,9 +612,15 @@ final class AgentPool: ObservableObject {
                 $0.costUSD = cost.map { $0 + asked + reviewed }
                 $0.tokens = loop.lastTokens
             }
+            // Round 20 (A1): the one end truth (`TaskEnd.kind`). A pool job has no answer path in this round: its ASK:
+            // end is stopped with the note, never done; a dialog that got no yes marks the job declined.
+            let end = TaskEnd.kind(outcome, stopped: false, declined: tools.declined, armed: false)
+            if end == .declined { self.update(id) { $0.declined = true } }
             switch outcome {
+            case .done(let text) where end == .stopped && AgentRequest.spokenAsk(text) != nil:
+                self.finish(id, state: .stopped, line: TaskEnd.askNote(AgentRequest.spokenAsk(text) ?? ""), result: text)
             case .done(let text):
-                let stopped = text.hasPrefix("Stopped:")
+                let stopped = text.hasPrefix("Stopped:") || end == .declined
                 if let note = self.wroteNote[id] {
                     self.finish(id, state: stopped ? .stopped : .done, line: stopped ? text : "Wrote in the note \(note)", note: note)
                 } else if stopped && text.count < 160 {

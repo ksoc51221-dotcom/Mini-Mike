@@ -4,7 +4,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import SwiftUI
 
-private final class FakeAgentWorkspace: DockWorkspace {
+final class FakeAgentWorkspace: DockWorkspace {
     let apps: [DockApp]
     init(extra: [DockApp] = []) {
         apps = [DockApp(bundleID: "notion.id", name: "Notion"), DockApp(bundleID: "com.apple.Safari", name: "Safari"),
@@ -9782,7 +9782,7 @@ extension FeatureTests {
         check("r18w1r R8 (S2b): main.swift sends a request to spokenRun, joins with followUpProfile and waits only on a question line",
               requestCase.prefix(300).contains("return spokenRun(text)") && !mainSrc.contains("runAgent(text, profile: .wide)")
               && mainSrc.contains("runAgent(text, profile: AgentRequest.spokenProfile(text, context: context, chatOpen: chatOpen))")
-              && mainSrc.contains("profile: AgentRequest.followUpProfile(pending)")
+              && mainSrc.contains("profile: AgentRequest.followUpProfile(p)") // R20 A4: the join goes through answerRun
               && mainSrc.contains("AgentRequest.wideAwaitsAnswer(line: line,"))
     }
 }
@@ -10207,8 +10207,8 @@ extension FeatureTests {
               && !waits("Anything else?") && !waits("Message sent to Sam. Is there anything else?")
               && waits("Which folder should I tidy?") && waits("I can set a timer. For how long?") && waits("Did you mean the Downloads folder?"))
         check("r18f1 F1.3: main.swift ends the wait and gives the question to the joined run",
-              mainSrc.contains("AgentRequest.endsWait(text)") && mainSrc.contains("question: pending.question") && mainSrc.contains("question: line)")
-              && mainSrc.contains("ownWords: AgentRequest.followUpWords(pending: pending.text, answer: text)") && mainSrc.contains("tools.userWords = ownWords"))
+              mainSrc.contains("AgentRequest.endsWait(text)") && mainSrc.contains("question: pending.question") && mainSrc.contains("question: line, words: ownWords ?? text")
+              && mainSrc.contains("words: AgentRequest.answerWords(pending, answer: text)") && mainSrc.contains("ownWords: words, spokenToast: !typed") && mainSrc.contains("tools.userWords = ownWords"))
 
         // F1.4: open_url.
         func args(_ a: [String: Any]) -> [String: Any] { a }
@@ -10880,7 +10880,7 @@ extension FeatureTests {
               && notes.hasSuffix("\n\n") && ChatHandoff.notesBlock([]) == ""
               && panel.contains("session?.send(notes + text, images: images)"))
         check("r19s2b chat-b: a chat hand-off's done line never opens a follow-up",
-              src("main.swift").contains("if onEvent == nil,\n                       AgentRequest.wideAwaitsAnswer("))
+              src("main.swift").contains("if onEvent == nil, round < AgentRequest.maxAskRounds,\n                       AgentRequest.wideAwaitsAnswer("))
     }
 
     /// S2b repair 6c: joined follow-up text never counts as the user's own words, forged note lines are defused, a
@@ -10901,7 +10901,7 @@ extension FeatureTests {
         let joined = "remind me to call the dentist (Merlin asked: When? The user answered: at four)"
         model.ask(display: joined, prompt: joined, spoken: true) // a chat opened with userAuthored false
         check("r19s2b 6c: joined follow-up text opens a chat as not the user's own words, so a token reply does not hand off",
-              main.contains("ownWords: AgentRequest.followUpWords(") && count(runBody, "userAuthored: ownWords == nil)") == 2
+              main.contains("ownWords: words, spokenToast: !typed") && count(runBody, "userAuthored: ownWords == nil)") == 2
               && sent.own.isEmpty && sent.other == [joined]
               && !ChatHandoff.mayAct(userAuthored: false, attachments: 0, prompt: joined)
               && panel.contains("guard mayAct else {\n            model.settleNewestTurn(ChatHandoff.notOwnWordsLine)"))
@@ -10958,9 +10958,13 @@ extension FeatureTests {
         let orders = ["could you start a timer for me", "start a timer for me", "email my tutor about the essay"]
         let badOrders = orders.filter { ![.rule, .spoken].contains(path($0)) || !tools($0) }
         check("r19s2b: orders reach a rule or the spoken run with Merlin's tools (bad: \(badOrders))", badOrders.isEmpty)
-        check("r19s2b: a clear short order runs on Haiku",
-              AgentRequest.spokenModel("start a timer for me", context: ctx) == .haiku
-              && AgentRequest.spokenModel("email my tutor about the essay", context: ctx) == .haiku)
+        check("r20 A5: a clear short order runs on Sonnet with --effort medium",
+              AgentRequest.spokenModel("start a timer for me", context: ctx) == .sonnet
+              && AgentRequest.spokenModel("email my tutor about the essay", context: ctx) == .sonnet
+              && AgentRequest.spokenProfile("email my tutor about the essay", context: ctx).effort == "medium"
+              && AgentLoop.arguments(request: "x", port: 1, token: "t", model: "sonnet",
+                                     profile: AgentRequest.spokenProfile("start a timer for me", context: ctx))
+                .joined(separator: " ").contains("--effort medium"))
         // A question about this Mac's own state acts: tools on, Sonnet; "my" and "I" are not screen words.
         let battery = "how much battery do I have left"
         check("r19s2b: a question about the Mac's own state runs with tools (Sonnet), not a chat",

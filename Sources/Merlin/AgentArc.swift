@@ -45,6 +45,10 @@ enum AgentArcStyle {
     /// Colours: running = the palette's accent; waiting = amber; failed = failRed.
     static let amber = Color(red: 1.0, green: 0.72, blue: 0.25)
     static let failRed = Color(red: 1.0, green: 0.36, blue: 0.33)
+    /// Round 20 (A2): the done seal's fill, one calm green that reads on the dock in light and dark.
+    static let doneGreen = Color(red: 0.19, green: 0.62, blue: 0.40)
+    /// Round 20 (A2): the declined and stopped grey.
+    static let endGrey = Color(white: 0.62)
     /// The top-right strip: circle size and the space between circles.
     static let stripCircle: CGFloat = 30
     static let stripSpacing: CGFloat = 8

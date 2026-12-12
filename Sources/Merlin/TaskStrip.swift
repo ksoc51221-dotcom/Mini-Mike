@@ -345,11 +345,18 @@ struct TaskCircle: View {
         let d = AgentArcStyle.stripCircle
         Button(action: action) {
             ZStack {
-                Circle().fill(palette.baseDarkColor.opacity(0.9))
-                Circle().strokeBorder(rim, lineWidth: 1.5)
-                mark
+                if item.phase == .done {
+                    TaskDoneSeal(size: d, checkSize: 13, settled: item.job.ended)
+                } else {
+                    Circle().fill(palette.baseDarkColor.opacity(0.9))
+                    Circle().strokeBorder(rim, lineWidth: 1.5)
+                    mark
+                }
             }
             .frame(width: d, height: d)
+            .overlay(alignment: .topTrailing) {
+                if item.needsAnswer { TaskNeedsDot().offset(x: 1, y: -1) }
+            }
             .scaleEffect(hovering && !Motion.reduceMotion ? 1.06 : 1)
             .contentShape(Circle())
         }
@@ -367,14 +374,16 @@ struct TaskCircle: View {
         .zIndex(hovering ? 1 : 0)
         .animation(Motion.still ? nil : .spring(duration: 0.2, bounce: 0.15), value: hovering)
         .accessibilityLabel("\(item.job.name): \(TaskWorkView.word(item.phase))")
+        .help(TaskWorkView.word(item.phase) + ": " + item.job.task) // R20 A2: the state word, then the task words
     }
 
     private var rim: Color {
         switch item.phase {
         case .queued, .running: return palette.accentColor.opacity(item.phase == .queued ? 0.4 : 0.8)
         case .asking: return AgentArcStyle.amber
-        case .done: return palette.accentColor
+        case .done: return AgentArcStyle.doneGreen
         case .failed: return AgentArcStyle.failRed
+        case .declined: return AgentArcStyle.endGrey
         case .stopped: return palette.inkColor.opacity(0.4)
         }
     }
@@ -391,6 +400,67 @@ struct TaskCircle: View {
     /// One or two letters of the task's name ("Price ceilings sources" -> "PC").
     static func initials(_ name: String) -> String {
         String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased()
+    }
+}
+
+/// Round 20 (A2): the done seal: a solid green disc that scales 0.9 to 1 with a soft spring, and a white check that
+/// draws itself (a path trim 0 to 1, 0.35 s ease-out). Reduce Motion and the pictures: the end state at once.
+struct TaskDoneSeal: View {
+    let size: CGFloat
+    let checkSize: CGFloat
+    /// The end time: a new end draws again.
+    var settled: Date?
+    @State private var drawn: CGFloat = 0
+    @State private var grown = false
+
+    static var animates: Bool { !Motion.reduceMotion && !Motion.still }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(AgentArcStyle.doneGreen)
+            TaskCheckShape()
+                .trim(from: 0, to: Self.animates ? drawn : 1)
+                .stroke(Color.white, style: StrokeStyle(lineWidth: max(1.6, checkSize * 0.17), lineCap: .round, lineJoin: .round))
+                .frame(width: checkSize, height: checkSize * 0.8)
+        }
+        .frame(width: size, height: size)
+        .scaleEffect(Self.animates && !grown ? 0.9 : 1)
+        .onAppear(perform: play)
+        .onChange(of: settled) { _, _ in play() }
+    }
+
+    private func play() {
+        guard Self.animates else { drawn = 1; grown = true; return }
+        drawn = 0
+        grown = false
+        withAnimation(.spring(duration: 0.4, bounce: 0.2)) { grown = true }
+        withAnimation(.easeOut(duration: 0.35)) { drawn = 1 }
+    }
+}
+
+/// A check mark as a path (a symbol cannot be trimmed): short stroke down, long stroke up.
+struct TaskCheckShape: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX, y: r.minY + r.height * 0.55))
+        p.addLine(to: CGPoint(x: r.minX + r.width * 0.36, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+        return p
+    }
+}
+
+/// Round 20 (A2): the 7 pt amber dot of a circle that needs the owner: a slow 2 s pulse; Reduce Motion: still.
+struct TaskNeedsDot: View {
+    @State private var low = false
+    var body: some View {
+        Circle().fill(AgentArcStyle.amber)
+            .frame(width: 7, height: 7)
+            .opacity(low ? 0.35 : 1)
+            .onAppear {
+                guard TaskDoneSeal.animates else { return }
+                withAnimation(.easeInOut(duration: 1).repeatForever(autoreverses: true)) { low = true }
+            }
+            .allowsHitTesting(false)
     }
 }
 
