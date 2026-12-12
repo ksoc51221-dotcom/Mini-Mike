@@ -1812,11 +1812,11 @@ final class AgentTools {
     private func cancelSchedule(_ id: String) -> AgentToolResult {
         guard origin.isUser, let access = schedules else { return AgentToolResult(text: "No tool called cancel_schedule.", isError: true) }
         guard (!usedWeb && !usedPersonal) || privateOnlyFromChat || cancelAfterPrivateList else {
-            return AgentToolResult(text: "Not cancelled: this task read web pages or private data. The user can cancel it in the Agents window.", isError: true)
+            return AgentToolResult(text: "Not cancelled: this task read web pages or private data. The user can cancel it: click the cog on the dock, then Routines.", isError: true)
         }
         // Like creation: only when Merlin's own words ask to cancel a routine, and only after a yes that shows it.
         guard AgentSchedule.hasCancelCue(ownWords) else {
-            return AgentToolResult(text: "Not cancelled: the user's own words don't ask to cancel a routine. Tell the user they can cancel it in the Agents window.", isError: true)
+            return AgentToolResult(text: "Not cancelled: the user's own words don't ask to cancel a routine. Tell the user they can cancel it: click the cog on the dock, then Routines.", isError: true)
         }
         guard let s = onMain({ access.store.find(id) }) else {
             return AgentToolResult(text: "No routine has the id “\(id)”. Call list_schedules for the ids.", isError: true)

@@ -30,7 +30,7 @@ enum SpokenLimits {
 
     /// The line when today's spoken money is used.
     static let dayLine = "Today's limit for spoken tasks is used. Short commands still work if a little money is left; "
-        + "for a bigger task, start an agent in the Agents window, or try again tomorrow."
+        + "for a bigger task, ask an agent by name, or try again tomorrow."
     /// The stop reason of a wide run at its money stop (the loop shows "Stopped: <reason>.").
     static let runStopReason = moneyReason(wideRunUSD)
     /// F1.2: the money limit that really fired, with its real amount (a run may carry another cap than the default).

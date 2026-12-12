@@ -6,6 +6,8 @@ import AppKit
 // MERLIN_PROBE_SEND names a variant, and writes only to that one log. It plays ONE fixed public track URI, never reads
 // the library or saved songs, and logs no song name and no other URI. It reads two Mission Control keys with
 // `defaults read` (read-only). The real send path (LiveSpotifyBackend.send/source, SpotifyService) does not change.
+// P2: an unclean pick is skipped, observe mode runs one variant per process, a failed send stops the row, the player
+// check returns only a boolean, and the log names who started the probe. The matrix runs from scripts/spotify-probe.sh.
 
 enum SpotifyProbe {
     /// The one fixed public track. Nothing from the environment goes into a script.
@@ -38,7 +40,8 @@ enum SpotifyProbe {
         guard !raw.isEmpty else { return "probe refused: set MERLIN_FOCUS_LOG to a scratch log path (for example in ~/Library/Logs)" }
         let path = (raw as NSString).expandingTildeInPath
         guard path.hasPrefix("/") else { return "probe refused: MERLIN_FOCUS_LOG must be an absolute path" }
-        guard !path.contains("/Library/Application Support/") else {
+        // APFS is case-insensitive by default: "/library/application support/" is the same folder.
+        guard !((path as NSString).standardizingPath + "/").lowercased().contains("/library/application support/") else {
             return "probe refused: MERLIN_FOCUS_LOG must not be in Application Support"
         }
         return nil
@@ -90,6 +93,10 @@ enum SpotifyProbe {
                 variants.append(v)
             }
         }
+        // Observe mode has no guard to give the front back, so a second variant in the same process starts unclean.
+        guard mode == .guarded || variants.count <= 1 else {
+            return (nil, "probe refused: observe mode runs one variant per process")
+        }
         let delay = min(max(Double(env["MERLIN_PROBE_DELAY"] ?? "") ?? 3, 0), 30)
         let picks = min(max(Int(env["MERLIN_PROBE_PICKS"] ?? "") ?? 1, 1), 5)
         let rowText = String((env["MERLIN_PROBE_ROW"] ?? "").filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(8))
@@ -104,6 +111,45 @@ enum SpotifyProbe {
 
     /// The row stops: Automation consent denied (-1743), or Spotify not running for a variant that needs it.
     static func aborts(running: Bool, error: Int?) -> Bool { !running || error == -1743 }
+
+    /// The same per variant: V2's open has no consent prompt, so any open error is a failed send.
+    static func aborts(_ variant: Variant, running: Bool, error: Int?) -> Bool {
+        variant == .v2 ? (!running || error != nil) : aborts(running: running, error: error)
+    }
+
+    /// A clean start: the start Space, Spotify neither in front nor the active app. Else the pick is not measured.
+    static func isClean(onStartSpace: Bool, spotifyInFront: Bool, spotifyActive: Bool) -> Bool {
+        onStartSpace && !spotifyInFront && !spotifyActive
+    }
+
+    /// The log text of a pick that is not measured.
+    static let uncleanText = "UNCLEAN, pick skipped"
+
+    /// The player check: one constant script that compares the track URI inside Spotify and returns one boolean, so
+    /// the owner's current track never enters the app. `considering case`: track ids are case-sensitive.
+    static var playerCheckSource: String {
+        """
+        tell application id "\(LiveSpotifyBackend.bundleID)"
+            considering case
+                return (player state is playing) and ((spotify url of current track) is "\(probeURI)")
+            end considering
+        end tell
+        """
+    }
+
+    /// The player check's line: only the boolean and the error number.
+    static func playerLine(_ k: Int, plays: Bool, error: Int?) -> String {
+        "pick \(k): plays the probe track \(plays), error \(error.map(String.init) ?? "none")"
+    }
+
+    /// The row stops after the player check: consent denied, Spotify not running, or (cold) the probe track does
+    /// not play, because then the cold send failed. Another script error (-1728, no current track) reads as false.
+    static func playerAborts(_ variant: Variant, running: Bool, error: Int?, plays: Bool) -> Bool {
+        !running || error == -1743 || (variant == .cold && !plays)
+    }
+
+    /// Who started this process: LaunchServices (`open -n`, parent is launchd, pid 1) or a shell (Terminal).
+    static func startedBy(parentPID: pid_t) -> String { parentPID == 1 ? "launchservices" : "terminal" }
 
     /// A `defaults read` value as one short safe word ("unset" when the key is missing).
     static func shortValue(_ raw: String?) -> String {
@@ -143,6 +189,7 @@ final class SpotifyProbeRun {
     private var changes = 0
     private var spotifyActive = false
     private var clean = false
+    private var skipped = 0
 
     init(config: SpotifyProbe.Config, seconds: TimeInterval) {
         self.config = config
@@ -162,6 +209,7 @@ final class SpotifyProbeRun {
         let sends = config.sends
         let gaps = sends.map { SpotifyProbe.gap(for: $0, ceiling: ceiling) }
         let end = SpotifyProbe.endTime(seconds: seconds, delay: config.delay, gaps: gaps, ceiling: ceiling)
+        log.write("started by: \(SpotifyProbe.startedBy(parentPID: getppid()))")
         log.write("probe start: row \(config.row); mode \(config.mode.rawValue); sends \(sends.map(\.rawValue).joined(separator: ",").ifEmpty("none")); "
                   + "delay \(Int(config.delay)) s; gaps \(gaps.map { String(Int($0)) }.joined(separator: ",").ifEmpty("none")) s; end \(Int(end)) s")
         log.write("mission control: workspaces-auto-swoosh \(SpotifyProbe.shortValue(Self.defaultsRead(["com.apple.dock", "workspaces-auto-swoosh"]))); "
@@ -228,15 +276,23 @@ final class SpotifyProbeRun {
 
     /// The pick's own start: a clean start is the start Space with Spotify neither in front nor the active app (else a
     /// variant's 0 changes says nothing).
-    private func beginMeasure(_ k: Int, _ v: SpotifyProbe.Variant) {
+    /// false: an unclean start; the pick is skipped (no send, no result line).
+    private func beginMeasure(_ k: Int, _ v: SpotifyProbe.Variant) -> Bool {
         let front = SpotifyDesk.live.front()
         let active = spotify()?.isActive ?? false
-        clean = onStartSpace && front?.isSpotify != true && !active
+        clean = SpotifyProbe.isClean(onStartSpace: onStartSpace, spotifyInFront: front?.isSpotify == true, spotifyActive: active)
         log.write("pick \(k) (\(v.rawValue.uppercased())) start: front \(front?.name ?? "none"); on start Space \(onStartSpace); "
                   + "Spotify active \(active); Spotify hidden \(spotify()?.isHidden ?? false); clean start \(clean)")
+        guard clean else {
+            skipped += 1
+            current = nil
+            log.write("pick \(k) (\(v.rawValue.uppercased())): \(SpotifyProbe.uncleanText)")
+            return false
+        }
         current = (k, v)
         changes = 0
         spotifyActive = false
+        return true
     }
 
     private func summary() {
@@ -265,15 +321,16 @@ final class SpotifyProbeRun {
                 log.write(SpotifyProbe.pickLine(k, v, running: true, error: nil))
                 abort("Spotify runs; the cold row needs it closed", code: 4)
             }
-            beginMeasure(k, v)
+            guard beginMeasure(k, v) else { return }
             let s = SpotifyService(backend: LiveSpotifyBackend(), focus: guardian)
             service = s
             s.play(SpotifyProbe.probeURI)
             log.write(SpotifyProbe.pickLine(k, v, running: false, error: nil) + " (sent through the app's play())")
-            checkPlayer(k, after: SpotifyService.launchLimit + 6)
+            // play() returns nothing: the player check is its result (no probe track playing aborts the row).
+            checkPlayer(k, v, after: SpotifyService.launchLimit + 6)
         case .v1:
             guard running else { log.write(SpotifyProbe.pickLine(k, v, running: false, error: nil)); abort("Spotify is not running", code: 4) }
-            beginMeasure(k, v)
+            guard beginMeasure(k, v) else { return }
             sendScript(k, v)
         case .v3:
             guard running, let app = spotify() else { log.write(SpotifyProbe.pickLine(k, v, running: false, error: nil)); abort("Spotify is not running", code: 4) }
@@ -283,7 +340,8 @@ final class SpotifyProbeRun {
             DispatchQueue.main.asyncAfter(deadline: .now() + SpotifyProbe.v3HideSettle) { [self] in
                 MainActor.assumeIsolated {
                     self.log.write("pick \(k) (V3): Spotify hidden \(self.spotify()?.isHidden ?? false)")
-                    self.beginMeasure(k, v)
+                    // The hide already ran; an unclean start after it is still not measured.
+                    guard self.beginMeasure(k, v) else { return }
                     self.sendScript(k, v)
                 }
             }
@@ -291,7 +349,7 @@ final class SpotifyProbeRun {
             guard running, let url = URL(string: SpotifyProbe.probeURI) else {
                 log.write(SpotifyProbe.pickLine(k, v, running: false, error: nil)); abort("Spotify is not running", code: 4)
             }
-            beginMeasure(k, v)
+            guard beginMeasure(k, v) else { return }
             guardian?.keepFocus()
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = false
@@ -299,10 +357,18 @@ final class SpotifyProbeRun {
             NSWorkspace.shared.open(url, configuration: cfg) { [weak self] _, error in
                 let code = (error as NSError?)?.code
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.log.write(SpotifyProbe.pickLine(k, v, running: true, error: code)) }
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        // A fresh read, not a constant: Spotify can quit between the send and this answer.
+                        let running = self.spotify() != nil
+                        self.log.write(SpotifyProbe.pickLine(k, v, running: running, error: code))
+                        if SpotifyProbe.aborts(v, running: running, error: code) {
+                            self.abort(running ? "the workspace open failed (error \(code.map(String.init) ?? "none"))" : "Spotify is not running", code: 4)
+                        }
+                    }
                 }
             }
-            checkPlayer(k, after: 4)
+            checkPlayer(k, v, after: 4)
         }
     }
 
@@ -320,30 +386,37 @@ final class SpotifyProbeRun {
                     guard let self else { return }
                     let running = self.spotify() != nil
                     self.log.write(SpotifyProbe.pickLine(k, v, running: running, error: code))
-                    if SpotifyProbe.aborts(running: running, error: code) { self.abort(code == -1743 ? "Automation consent denied (-1743)" : "Spotify is not running", code: 4) }
+                    if SpotifyProbe.aborts(v, running: running, error: code) { self.abort(code == -1743 ? "Automation consent denied (-1743)" : "Spotify is not running", code: 4) }
                 }
             }
         }
-        checkPlayer(k, after: 4)
+        checkPlayer(k, v, after: 4)
     }
 
-    /// Whether Spotify plays the probe track (a constant script; the track is compared here, only a bool is logged).
-    private func checkPlayer(_ k: Int, after: TimeInterval) {
-        let source = """
-        tell application id "\(LiveSpotifyBackend.bundleID)"
-            return (player state as text) & "|" & (spotify url of current track)
-        end tell
-        """
+    /// Whether Spotify plays the probe track. The URI is compared inside the script (`playerCheckSource`); only a
+    /// boolean comes back, and only it and the error number are logged.
+    private func checkPlayer(_ k: Int, _ v: SpotifyProbe.Variant, after: TimeInterval) {
+        let source = SpotifyProbe.playerCheckSource
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + after) { [weak self] in
-            guard !NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).isEmpty else { return }
-            var error: NSDictionary?
-            let value = NSAppleScript(source: source)?.executeAndReturnError(&error).stringValue ?? ""
-            let parts = value.components(separatedBy: "|")
-            let head = parts.first?.lowercased() ?? ""
-            let state: String = ["playing", "paused", "stopped"].contains(head) ? head : "other"
-            let ours = parts.count > 1 && parts[1] == SpotifyProbe.probeURI
+            // Checked first: `tell application id` would start a closed Spotify.
+            let running = !NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).isEmpty
+            var plays = false
+            var code: Int?
+            if running {
+                var error: NSDictionary?
+                let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+                code = (error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+                plays = error == nil && (result?.booleanValue ?? false)
+            }
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.log.write("pick \(k): player \(state); plays the probe track \(ours)") }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.log.write(SpotifyProbe.playerLine(k, plays: plays, error: code) + (running ? "" : "; Spotify is not running"))
+                    guard SpotifyProbe.playerAborts(v, running: running, error: code, plays: plays) else { return }
+                    let why = !running ? "Spotify is not running at the player check"
+                        : code == -1743 ? "Automation consent denied (-1743)" : "the probe track does not play"
+                    self.abort(why, code: 4)
+                }
             }
         }
     }
@@ -358,7 +431,7 @@ final class SpotifyProbeRun {
 
     private func finish() -> Never {
         summary()
-        log.write("probe end: front \(frontName()); space changes \(totalChanges); on start Space \(onStartSpace); "
+        log.write("probe end: front \(frontName()); space changes \(totalChanges); skipped \(skipped); on start Space \(onStartSpace); "
                   + "Spotify hidden \(spotify()?.isHidden ?? false)")
         log.flush()
         print("probe end: space changes \(totalChanges); log \(config.log.path)")

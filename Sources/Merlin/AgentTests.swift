@@ -3533,7 +3533,7 @@ extension FeatureTests {
         let handLine = qt.call("start_agent", ["task": "research the printing press"])
         pump({ pool.jobs.isEmpty })
         check("repair 5: a quick-loop start_agent (the real tool and handoff) runs ATTENDED: a user run, the panel path (no hold mark), no held card",
-              handLine.text.contains("Open the Agents window") && seen.origin == .user && probe.marked == [false]
+              handLine.text.contains("Click the cog on the dock, then the task.") && seen.origin == .user && probe.marked == [false]
               && bots.messages(merlin.id).filter { $0.approval != nil }.count == cards0 && AgentDialog.shownCount == shown0
               && pool.history.first { $0.botID == merlin.id }?.origin == .user)
         check("repair 5: the handoff has Merlin's own words, Chrome clicks and remember; it starts with the quick run's private mark",
@@ -9203,7 +9203,7 @@ extension FeatureTests {
               && toMerlin?.profile?.model == typedMerlin?.profile?.model && toMerlin?.profile?.effort == typedMerlin?.profile?.effort
               && Set(typedStrict?.tools?.rules ?? ["x"]).isSubset(of: Set(toStrict?.tools?.rules ?? [])) && toStrict?.profile != nil)
         check("r17c1 status: no job started, no name", AgentBots.handoffRun("", agent: "Helper", words: "", marks: AgentMarks(), bots: rBots, pool: rPool).started == nil)
-        // Repair C2-2: a line of a job that did not start has no "Open the Agents window" suffix and no name.
+        // Repair C2-2: a line of a job that did not start has no "Click the cog on the dock" suffix and no name.
         let refused = AgentBots.handoffRun("", agent: "Helper", words: "", marks: AgentMarks(), bots: rBots, pool: rPool)
         check("r17c2 not started: no suffix, no name", refused.started == nil && refused.line == "Give the agent a task.")
         // Repair C2-4: the exact name first, so an agent called "＠Sam" is found as itself.

@@ -4,7 +4,7 @@ import SwiftUI
 
 // Merlin agents on the dock (2026-11-27, round nine): the Agents orb, the largest control after the record, sits on the
 // rim's middle place (the record stays in the centre). Round 19 S3: it shows a cog, and the small moons beside it are
-// gone. A click opens the Agents window (`AgentsWindow`, the Merlin assistant session's).
+// gone. A click shows or hides the task strip at the top right (`TaskStrip`).
 // The jobs come from `AgentPool` (the Merlin assistant session's API); the dock only shows them and calls start/stop.
 
 /// What the dock needs from the agents (`AgentPool` in the app; a fixture in the tests and pictures).
@@ -53,21 +53,20 @@ final class FixtureDockAgents: DockAgentSource {
 }
 
 enum DockAgents {
-    /// The Agents window (2026-11-27 evening, Merlin: "that should be the same size as Merlin's library"). The app sets
-    /// it (the Merlin assistant session) or the orb calls `AgentsWindow.open()` itself.
-    nonisolated(unsafe) static var openWindow: (() -> Void)?
-
-    /// Opens the Agents window (on one agent's chat with `select`); never in the tests or pictures.
-    static func openAgentsWindow(select agent: UUID? = nil) {
-        guard live() != nil else { return }
-        AgentsWindow.open(select: agent)
-    }
+    /// Round 19 S3: the cog shows or hides the task strip on the dock's screen (that screen's frame; nil: unknown).
+    /// The app sets it; nil in the tests and pictures.
+    nonisolated(unsafe) static var toggleTasks: ((NSRect?) -> Void)?
 
     /// The app's pool (nil in the tests and pictures, which set a fixture themselves).
     static func live() -> DockAgentSource? {
-        let args = CommandLine.arguments
-        guard !["--unittest", "--uishots", "--settingsshots", "--edgeglasscheck"].contains(where: { args.contains($0) }) else { return nil }
+        guard !harness else { return nil }
         return (NSApp.delegate as? AppDelegate)?.agents
+    }
+
+    /// The tests and the pictures run (no live pool, tray or strip then).
+    static var harness: Bool {
+        let args = CommandLine.arguments
+        return ["--unittest", "--uishots", "--settingsshots", "--edgeglasscheck"].contains(where: { args.contains($0) })
     }
 }
 
@@ -102,8 +101,8 @@ extension DockAgents {
 
 // MARK: - The Agents orb on the rim
 
-/// The Agents orb (the largest control after the record): a cog with its badge and its ring. A click on it opens the
-/// Agents window. Hidden while the disc's search is open (as the rim buttons are).
+/// The Agents orb (the largest control after the record): a cog with its badge and its ring. A click on it shows or
+/// hides the task strip. Hidden while the disc's search is open (as the rim buttons are).
 struct EdgeAgentHub: View {
     @ObservedObject var model: EdgePanelModel
     @State private var hovering = false

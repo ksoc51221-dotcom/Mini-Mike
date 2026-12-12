@@ -534,7 +534,7 @@ final class AgentBots: ObservableObject {
             }
             let r = bots.dispatch(task, to: b.id, origin: .user, handoff: h)
             // Repair C2-2: the suffix only when the job started (a cap or a busy agent's line stays as it is).
-            return r.started ? (b.name, r.line + " Open the Agents window to follow it.") : (nil, r.line)
+            return r.started ? (b.name, r.line + " Click the cog on the dock, then the task.") : (nil, r.line)
         }
         guard let pool else { return (nil, "Agents aren't ready.") }
         var o = AgentPool.JobOptions()
@@ -612,7 +612,7 @@ final class AgentBots: ObservableObject {
 
     /// Posts one macOS notification for a held yes (a notification, never a dialog). Tests replace it.
     nonisolated(unsafe) static var notifyHeld: (String) -> Void = { agent in
-        TimerStore.systemSchedule(UUID(), "\(agent) waits for your yes", "Open the Agents window to answer it.", 1)
+        TimerStore.systemSchedule(UUID(), "\(agent) waits for your yes", "Click the cog on the dock, then the task.", 1)
     }
 
     func dispatch(_ text: String, to id: UUID, origin given: AgentOrigin?, data: String? = nil, routine: String? = nil,

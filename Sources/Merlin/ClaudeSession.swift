@@ -394,5 +394,5 @@ enum MerlinUITest {
     static let key = "MERLIN_UI_TEST"
     static func isOn(_ env: [String: String] = ProcessInfo.processInfo.environment) -> Bool { env[key] == "1" }
     /// The "Test" menu's items (main.swift), in order.
-    static let menuTitles = ["Open Agents", "New Note", "Open Library", "Open Ask", "Open Settings"]
+    static let menuTitles = ["Show Tasks", "New Note", "Open Library", "Open Ask", "Open Settings"]
 }

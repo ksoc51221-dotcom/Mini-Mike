@@ -45,6 +45,7 @@ enum FeatureTests {
         spokenTaskChecks(check)
         agentRosterChecks(check)
         MainActor.assumeIsolated { edgePanelChecks(check) }
+        MainActor.assumeIsolated { taskTrayChecks(check) }
         MainActor.assumeIsolated { edgeLensChecks(check) }
         MainActor.assumeIsolated { spotifyDockChecks(check) }
         MainActor.assumeIsolated { spotifySongsChecks(check) }
@@ -140,7 +141,7 @@ enum FeatureTests {
         check("uitest: an agent script in a test copy gets the scratch HOME; no change without CFFIXED_USER_HOME",
               AgentTools.scriptEnvironment(["HOME": "/Users/test", "CFFIXED_USER_HOME": "/tmp/fake"], home: "/tmp/fake")?["HOME"] == "/tmp/fake"
               && AgentTools.scriptEnvironment(["HOME": "/Users/test"], home: "/tmp/fake") == nil)
-        check("uitest: the Test menu lists the five windows", MerlinUITest.menuTitles == ["Open Agents", "New Note", "Open Library", "Open Ask", "Open Settings"])
+        check("uitest: the Test menu lists the five windows", MerlinUITest.menuTitles == ["Show Tasks", "New Note", "Open Library", "Open Ask", "Open Settings"])
         check("uitest: the switch is on only for MERLIN_UI_TEST=1",
               MerlinUITest.isOn(["MERLIN_UI_TEST": "1"]) && !MerlinUITest.isOn([:]) && !MerlinUITest.isOn(["MERLIN_UI_TEST": "0"]))
         let spawned = ClaudeSession.cliProcess("/usr/bin/true", arguments: []).environment ?? [:]

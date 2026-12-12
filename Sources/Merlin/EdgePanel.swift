@@ -726,7 +726,7 @@ final class EdgePanelModel: ObservableObject {
         deactivateSongsSearch()
     }
 
-    // MARK: Merlin agents (the Agents orb and its moons; a click opens the Agents window)
+    // MARK: Merlin agents (the cog; a click shows or hides the task strip)
 
     /// The app's `AgentPool` (nil in the tests until they set a fixture). Its changes redraw the dock.
     var agentSource: DockAgentSource? {
@@ -750,18 +750,27 @@ final class EdgePanelModel: ObservableObject {
     func agentBot(_ id: UUID?) -> AgentBot? { id.flatMap { id in agentBots?.bots.first { $0.id == id } } }
     var agentJobs: [AgentJobView] { agentSource?.agentJobs ?? [] }
     var agentHistory: [AgentJobView] { agentSource?.agentHistory ?? [] }
-    var agentHub: DockAgents.Hub { DockAgents.hub(jobs: agentJobs, history: agentHistory) }
+    /// Round 19 S3: the task tray (the spoken and typed runs beside the pool's jobs). Its changes redraw the dock.
+    var taskTray: TaskTray? {
+        didSet { trayForward = taskTray?.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() } }
+    }
+    private var trayForward: AnyCancellable?
+    /// The cog's picture: the pool's jobs and the tray's runs together (`DockAgents.hub` stays pure).
+    var agentHub: DockAgents.Hub {
+        let runs = taskTray?.hubJobs ?? [], ranHistory = taskTray?.hubHistory ?? []
+        let history = ranHistory.isEmpty ? agentHistory
+            : (ranHistory + agentHistory).sorted { ($0.ended ?? .distantPast) > ($1.ended ?? .distantPast) }
+        return DockAgents.hub(jobs: agentJobs + runs, history: history)
+    }
 
-    /// The Agents window (the Merlin assistant session's, as large as the library). Tests count the calls; nil: the app's.
-    var onOpenAgents: ((UUID?) -> Void)?
+    /// Round 19 S3: the cog shows or hides the task strip. The controller passes its screen; tests count the calls.
+    var onToggleTasks: (() -> Void)?
 
-    /// The Agents orb (nil) or a moon (its agent's ID): opens the Agents window, on that agent's chat for a moon. An open
-    /// card closes first. (2026-11-27 evening: the small Agents card is gone.)
-    func tapAgents(select agent: UUID? = nil) {
+    /// The cog: an open card closes first, then the task strip shows or hides.
+    func tapAgents() {
         closeCard()
-        if let onOpenAgents { return onOpenAgents(agent) }
-        if agent == nil, let open = DockAgents.openWindow { return open() }
-        DockAgents.openAgentsWindow(select: agent)
+        if let onToggleTasks { return onToggleTasks() }
+        DockAgents.toggleTasks?(nil)
     }
 
     func stopAgent(_ id: UUID) { agentSource?.stopAgent(id) }
@@ -1677,6 +1686,8 @@ final class EdgePanelController {
         model.onCollapse = { [weak self] in self?.hide(leaveZoneFirst: true) }
         model.onSearchChange = { [weak self] open in self?.searchChanged(open) }
         model.agentSource = DockAgents.live()
+        model.taskTray = TaskTray.live()
+        model.onToggleTasks = { [weak self] in DockAgents.toggleTasks?(self?.screen) } // the strip goes on the dock's screen
         model.onOpenChat = { [weak self] id in
             self?.hide(leaveZoneFirst: true) // the panel's job is done: the chat comes out beside it
             self?.onOpenChat?(id)

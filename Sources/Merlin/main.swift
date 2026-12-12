@@ -95,8 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentBots.shared = AgentBots(pool: agents)
         edge.model.agentBots = AgentBots.shared // the dock's moons show each agent's current picture
         if let bots = AgentBots.shared { AgentScheduler.startLive(bots: bots) } // routines: a 30 s clock (normal launch only)
-        DockAgents.openWindow = { AgentsWindow.open() } // the dock's Agents orb and its moons open the Agents window
-        if MerlinUITest.isOn() { DispatchQueue.main.async { AgentsWindow.open() } } // a UI-test copy opens it once at launch
+        DockAgents.toggleTasks = { screen in TaskStrip.shared.toggle(on: screen) } // the dock's cog shows or hides the task strip
+        TaskStrip.shared.start() // the ambient orb shows by itself while a task is active
+        if MerlinUITest.isOn() { DispatchQueue.main.async { TaskStrip.shared.toggle(on: nil) } } // a UI-test copy opens it once at launch
         LibraryAssistant.actionHook = commands.actions
         // A request typed in a blank chat goes to the same agent loop; its lines show where the chat was.
         AgentLoop.typedHook = { [weak self] text, spot, box in
@@ -388,8 +389,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .refuse(let line) = SpokenLimits.gate(wide: profile.wide, spentToday: spokenSpend.today) { return last(line, true) }
         // S2b: up to 3 spoken or typed runs at once; a fourth says so in one line.
         guard spokenLoops.count < Self.maxSpokenRuns else { return last(Self.spokenRunsFullLine, true) }
+        let loop = AgentLoop(), key = ObjectIdentifier(loop)
+        // Round 19 S3: a spoken or typed run gets a circle in the task strip (a chat hand-off has its own chat: none).
+        // The circle's Stop asks this loop to stop, as the loop's own stop does; `endRun` removes it.
+        let trayID = onEvent == nil
+            ? TaskTray.live()?.beginRun(task: text, stop: { [weak loop] in loop?.stop(force: false, reason: "you stopped it") }) : nil
         let tools = AgentTools(runner: runner, confirmScript: AgentTools.liveConfirmScript)
         tools.onStep = { line in step(line + "…") }
+        if let trayID {
+            let lineOut = tools.onStep
+            tools.onStep = { line in
+                lineOut?(line)
+                DispatchQueue.main.async { TaskTray.live()?.runStep(trayID, line) }
+            }
+            // A dialog of this run opens or closes: the circle waits or works (never after the run ended).
+            tools.onAsk = { asking in DispatchQueue.main.async { TaskTray.live()?.runAsking(trayID, asking) } }
+        }
         if let ownWords { tools.userWords = ownWords } // F1.3: a joined run's prompt holds Merlin's question; the user's words do not
         tools.saveNote = AgentPool.liveSaveNote
         AgentBots.applyQuickRules(tools, bots: AgentBots.shared) // repair 2, R1: the default agent's rules
@@ -399,10 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentBots.wireQuickHandoff(tools, text: text, ownWords: ownWords, bots: { AgentBots.shared },
                                    pool: { [weak self] in self?.agents }, onOther: step)
         step(AgentLoop.onItLine) // Round 17: the line names who took the task (the default agent, Merlin)
-        let loop = AgentLoop(), key = ObjectIdentifier(loop)
         spokenLoops[key] = loop
         loop.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) },
                  chatSoFar: chatSoFar) { [weak self] outcome in
+            if let trayID { TaskTray.live()?.endRun(trayID, TaskTray.runEnd(outcome, stopped: loop.lastStopped)) } // first: never behind self
             self?.spokenLoops[key] = nil
             if let self, !loop.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
                 self.spokenSpend.add(SpokenLimits.charge(cost: loop.lastCostUSD,
@@ -652,7 +667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func testMenuAction(_ sender: NSMenuItem) {
         switch sender.title {
-        case "Open Agents": AgentsWindow.open()
+        case "Show Tasks": TaskStrip.shared.toggle(on: nil)
         case "New Note": MainActor.assumeIsolated { NoteWindow.openNew() }
         case "Open Library": LibraryWindow.shared.show()
         case "Open Ask": chatShortcut()

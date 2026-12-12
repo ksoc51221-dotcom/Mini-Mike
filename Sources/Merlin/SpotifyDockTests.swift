@@ -527,6 +527,37 @@ extension FeatureTests {
               P.shortValue(nil) == "unset" && P.shortValue("1\n") == "1" && P.shortValue("") == "unset" && P.shortValue("0; x") == "0")
         let probeSrc = (try? String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("SpotifyProbe.swift"), encoding: .utf8)) ?? ""
+        // Round 19 S3, P2 (probe repair): pure parts only; no row sends, opens a URL or plays music.
+        check("probe P2: a pick with Spotify in front, Spotify active or off the start Space is unclean and skipped",
+              P.isClean(onStartSpace: true, spotifyInFront: false, spotifyActive: false)
+              && !P.isClean(onStartSpace: true, spotifyInFront: false, spotifyActive: true)
+              && !P.isClean(onStartSpace: true, spotifyInFront: true, spotifyActive: false)
+              && !P.isClean(onStartSpace: false, spotifyInFront: false, spotifyActive: false)
+              && P.uncleanText == "UNCLEAN, pick skipped")
+        check("probe P2: observe mode runs one variant per process; guard mode may run several",
+              P.config(env: ok.merging(["MERLIN_PROBE_SEND": "v1,v2"]) { $1 }).config == nil
+              && P.config(env: ok.merging(["MERLIN_PROBE_SEND": "v1,v2"]) { $1 }).refusal?.contains("one variant") == true
+              && P.config(env: ok.merging(["MERLIN_PROBE_SEND": "v2"]) { $1 }).config?.variants == [.v2]
+              && P.config(env: ok.merging(["MERLIN_PROBE_SEND": "v1,v2", "MERLIN_PROBE_MODE": "guard"]) { $1 }).config?.variants == [.v1, .v2])
+        check("probe P2: a failed send stops the row: V2 on any open error or a closed Spotify, V1/V3 on -1743",
+              P.aborts(.v2, running: true, error: -10814) && P.aborts(.v2, running: false, error: nil) && !P.aborts(.v2, running: true, error: nil)
+              && P.aborts(.v1, running: true, error: -1743) && !P.aborts(.v1, running: true, error: -1728) && P.aborts(.v3, running: false, error: nil))
+        check("probe P2: the player check aborts on -1743 or a closed Spotify, and a cold pick also when the probe track does not play",
+              P.playerAborts(.v1, running: true, error: -1743, plays: false) && P.playerAborts(.v1, running: false, error: nil, plays: false)
+              && !P.playerAborts(.v1, running: true, error: -1728, plays: false) && !P.playerAborts(.v2, running: true, error: nil, plays: false)
+              && P.playerAborts(.cold, running: true, error: nil, plays: false) && !P.playerAborts(.cold, running: true, error: nil, plays: true)
+              && P.playerLine(2, plays: true, error: nil) == "pick 2: plays the probe track true, error none")
+        let checkSrc = P.playerCheckSource
+        check("probe P2: the player check compares the URI inside the script and returns one boolean (no track URI comes back)",
+              checkSrc.contains("is \"\(P.probeURI)\"") && checkSrc.contains("considering case") && checkSrc.contains("player state is playing")
+              && !checkSrc.contains("&") && !checkSrc.contains("as text")
+              && !probeSrc.contains("components(separatedBy: \"|\")") && probeSrc.contains("booleanValue"))
+        check("probe P2: the Application Support refusal ignores case (APFS)",
+              P.refusal(env: ["MERLIN_FOCUS_LOG": "/Users/x/library/application SUPPORT/Merlin/x.log"]) != nil
+              && P.refusal(env: ["MERLIN_FOCUS_LOG": "/Users/x/Library/Logs/merlin-probe/S1.log"]) == nil)
+        check("probe P2: the log names who started the probe (launchd parent = LaunchServices)",
+              P.startedBy(parentPID: 1) == "launchservices" && P.startedBy(parentPID: 4242) == "terminal"
+              && probeSrc.contains("started by: "))
         check("probe: it reads the Mission Control keys with defaults read only, and never reads the library",
               !probeSrc.isEmpty && probeSrc.contains("[\"read\"] + args") && !probeSrc.contains("\"write\"")
               && !probeSrc.contains("SpotifySongs") && !probeSrc.contains("saved track") && !probeSrc.contains("fetchSource"))

@@ -460,13 +460,12 @@ extension FeatureTests {
             EdgeDockFixtures.waitUntil(0.5) { redraws > 0 }
             check("agents: a change in the pool redraws the dock", redraws > 0)
             sink.cancel()
-            var opened: [UUID?] = []
-            am.onOpenAgents = { opened.append($0) }
+            var toggles = 0
+            am.onToggleTasks = { toggles += 1 }
             am.section = .spotify
             am.tapAgents()
-            am.tapAgents(select: fx.jobs[0].id)
-            check("agents: the orb opens the Agents window (an open card closes); a moon opens its agent's chat",
-                  opened == [nil, fx.jobs[0].id] && am.section == nil && !am.wantsKeyboard)
+            check("agents: the cog shows or hides the task strip once (an open card closes, no keyboard)",
+                  toggles == 1 && am.section == nil && !am.wantsKeyboard)
             am.stopAgent(fx.jobs[0].id)
             am.openAgentResult(fx.history[0].id)
             check("agents: Stop and Open note reach the pool", fx.stopped == [fx.jobs[0].id] && fx.opened == [fx.history[0].id])
