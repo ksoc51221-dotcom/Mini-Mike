@@ -93,9 +93,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CommandRunner.shared = commands
         // Merlin's agents as chatbots (the Agents window); their tasks run in the pool.
         AgentBots.shared = AgentBots(pool: agents)
+        // Round 19 build 5, C5: the one task memory (Merlin/Tasks), made here only (the normal launch; a test run never
+        // gets here): the quick loop records and reads it, the pool through its injected store, Settings shows it.
+        let taskMemory = TaskMemory(folder: TaskMemory.defaultFolder, settings: Settings.shared)
+        TaskMemory.live = taskMemory
+        agents.taskMemory = taskMemory
         edge.model.agentBots = AgentBots.shared // the dock's moons show each agent's current picture
         if let bots = AgentBots.shared { AgentScheduler.startLive(bots: bots) } // routines: a 30 s clock (normal launch only)
         DockAgents.toggleTasks = { screen in TaskStrip.shared.toggle(on: screen) } // the dock's cog shows or hides the task strip
+        DockAgents.dockScreen = { screen in TaskStrip.shared.setDock(screen) } // R7: the orb opens on the dock's screen
         TaskStrip.shared.start() // the ambient orb shows by itself while a task is active
         if MerlinUITest.isOn() { DispatchQueue.main.async { TaskStrip.shared.toggle(on: nil) } } // a UI-test copy opens it once at launch
         LibraryAssistant.actionHook = commands.actions
@@ -415,9 +421,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                    pool: { [weak self] in self?.agents }, onOther: step)
         step(AgentLoop.onItLine) // Round 17: the line names who took the task (the default agent, Merlin)
         spokenLoops[key] = loop
+        // Round 19 build 5, C5: the PAST TASKS block for the owner's own words: data in the user message only.
+        let past = MainActor.assumeIsolated { TaskMemory.live?.pastTasks(for: ownWords ?? text, origin: .user) }
         loop.run(text, tools: tools, profile: profile, roster: AgentBots.shared.flatMap { AgentBots.roster($0.bots) },
-                 chatSoFar: chatSoFar) { [weak self] outcome in
+                 chatSoFar: chatSoFar, pastTasks: past) { [weak self] outcome in
             if let trayID { TaskTray.live()?.endRun(trayID, TaskTray.runEnd(outcome, stopped: loop.lastStopped)) } // first: never behind self
+            // Round 19 build 5, C5: the run's one task-memory record, at this one end point, after the branch below has
+            // said whether the run asked back. A question, an ASK: end or a hand-off the pool took records nothing here.
+            var askedBack = false
+            defer {
+                let run = AgentLoop.taskRun(outcome, words: ownWords ?? text, chat: onEvent != nil, typed: !spokenToast,
+                                            profile: profile, tools: tools, stopped: loop.lastStopped, askedBack: askedBack)
+                if let run { MainActor.assumeIsolated { _ = TaskMemory.live?.record(run) } }
+            }
             self?.spokenLoops[key] = nil
             if let self, !loop.isRunning { // Round 18, W3: every finished spoken run goes on the spoken meter (not a refused second one)
                 self.spokenSpend.add(SpokenLimits.charge(cost: loop.lastCostUSD,
@@ -433,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // not a question (`spokenDone`).
                     let shown = AgentRequest.spokenDone(line, request: text, context: self.commands.actionContext, toolCalls: tools.steps,
                                                         toolsOK: tools.okCalls, web: tools.marks.web, stopped: loop.lastStopped)
+                    askedBack = shown.awaitAnswer
                     if shown.awaitAnswer {
                         self.askedFollowUp(text, spoken: followUp, question: shown.line, model: ModelChoice(rawValue: profile.model))
                     }
@@ -446,14 +463,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Round 18 (W1): the line is shown exactly. W1r (R1): only a question to the user (no tool, no web)
                     // makes the next press its answer; a full answer never waits.
                     // S2b: a chat hand-off's question is answered in its chat, never by the next press (no follow-up from it).
+                    // C5: only a question whose next press answers it asks back (that follow-up records); a chat hand-off records once.
                     if onEvent == nil,
                        AgentRequest.wideAwaitsAnswer(line: line, toolCalls: tools.steps, web: tools.marks.web, stopped: loop.lastStopped) {
+                        askedBack = true
                         self.askedFollowUp(text, spoken: followUp, wide: true, question: line)
                     }
                     return last(line, false)
                 }
                 let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext,
                                                    toolsOK: tools.okCalls, stopped: loop.lastStopped) // Repair A2-2
+                askedBack = shown.awaitAnswer
                 if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp, question: shown.line) }
                 last(shown.line, false)
             case .failed(let line): last(line, true)

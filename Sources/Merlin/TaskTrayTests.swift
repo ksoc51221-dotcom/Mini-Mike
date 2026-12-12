@@ -179,7 +179,7 @@ extension FeatureTests {
         check("tray wiring: steps and dialogs reach the circle on the main queue",
               body.contains("DispatchQueue.main.async { TaskTray.live()?.runStep(trayID, line) }")
               && body.contains("tools.onAsk = { asking in DispatchQueue.main.async { TaskTray.live()?.runAsking(trayID, asking) } }"))
-        let finish = body.components(separatedBy: "chatSoFar: chatSoFar) { [weak self] outcome in\n").dropFirst().first ?? ""
+        let finish = body.components(separatedBy: "chatSoFar: chatSoFar, pastTasks: past) { [weak self] outcome in\n").dropFirst().first ?? ""
         check("tray wiring: the run's end is the finish closure's first line, not behind self",
               finish.hasPrefix("            if let trayID { TaskTray.live()?.endRun(trayID, TaskTray.runEnd(outcome, stopped: loop.lastStopped)) }"))
     }
@@ -247,6 +247,50 @@ extension FeatureTests {
         let onTwo = TaskScreen.visible(for: two.frame, screens: [one, two]).map { TaskStrip.frame(count: 2, visible: $0) }
         check("strip: a dock on the second screen puts the strip on that screen", onTwo.map { two.visible.contains($0) } == true
               && onTwo.map { one.visible.intersects($0) } == false)
+        // R7: the dock gives its screen to the strip when it shows (not only on a cog click).
+        let fresh = TaskStrip()
+        fresh.setDock(two.frame)
+        let edge = src("EdgePanel.swift")
+        let present = edge.components(separatedBy: "private func present(section:").dropFirst().first?
+            .components(separatedBy: "refreshNotes()").first ?? ""
+        check("strip R7: the dock's screen reaches the strip when the dock shows, so the orb opens there before any cog click",
+              fresh.dockScreen == two.frame && present.contains("self.screen = screen") && present.contains("DockAgents.dockScreen?(screen)")
+              && src("main.swift").contains("DockAgents.dockScreen = { screen in TaskStrip.shared.setDock(screen) }")
+              && TaskScreen.visible(for: fresh.dockScreen, screens: [one, two]) == two.visible)
+        // R7: only the circles, the orb and the pill take a click; the label room and the glow room let it through.
+        let size3 = three.size
+        let hit3 = TaskStrip.solidRects(mode: .strip, count: 3, routines: false, pillWidth: 100, size: size3)
+        let local3 = NSRect(origin: .zero, size: size3)
+        check("strip R7: three circles give three circle-sized solid parts, flush top right inside the glow room",
+              hit3.count == 3 && hit3.allSatisfy { abs($0.width - d) < 0.5 && abs($0.height - d) < 0.5 && local3.contains($0) }
+              && abs((hit3.map(\.maxX).max() ?? 0) - (size3.width - TaskStrip.glowInset)) < 0.5
+              && hit3.allSatisfy { abs($0.maxY - (size3.height - TaskStrip.glowInset)) < 0.5 }
+              && abs((hit3.map(\.minX).min() ?? 0) - TaskStrip.labelRoom - TaskStrip.glowInset) < 0.5
+              && hit3.allSatisfy { TaskStrip.takesClick(NSPoint(x: $0.midX, y: $0.midY), rects: hit3) }
+              && hit3[0].minX < hit3[1].minX && hit3[1].minX < hit3[2].minX // the tray's order, left to right
+              && (0..<3).allSatisfy { TaskStrip.hitIndex(NSPoint(x: hit3[$0].midX, y: hit3[$0].midY), rects: hit3) == $0 })
+        check("strip R7: a point in the label room or the glow room takes no click",
+              !TaskStrip.takesClick(NSPoint(x: 20, y: size3.height / 2), rects: hit3)
+              && !TaskStrip.takesClick(NSPoint(x: TaskStrip.labelRoom - 10, y: size3.height / 2), rects: hit3)
+              && !TaskStrip.takesClick(NSPoint(x: size3.width - 1, y: 1), rects: hit3)
+              && !hit3.contains { $0.intersects(NSRect(x: 0, y: 0, width: TaskStrip.labelRoom, height: size3.height)) })
+        let size9 = TaskStrip.frame(count: 9, visible: visible, routines: true).size
+        let hit9 = TaskStrip.solidRects(mode: .strip, count: 9, routines: true, pillWidth: 96, size: size9)
+        let pillRect = hit9.last ?? .zero
+        check("strip R7: nine circles fill two rows flush right; the pill sits below them, flush right, inside the frame",
+              hit9.count == 10 && Set(hit9.prefix(9).map { Int($0.minY.rounded()) }).count == 2
+              && hit9.prefix(9).filter { $0.minY < hit9[0].minY - 1 }.count == 1
+              && abs(pillRect.width - 96) < 0.5 && abs(pillRect.height - TaskStrip.pillHeight) < 0.5
+              && abs(pillRect.maxX - (size9.width - TaskStrip.glowInset)) < 0.5 && abs(pillRect.minY - TaskStrip.glowInset) < 0.5
+              && hit9.prefix(9).allSatisfy { $0.minY >= pillRect.maxY + gap - 0.5 }
+              && abs(hit9[8].maxX - (size9.width - TaskStrip.glowInset)) < 0.5 && hit9[8].minY < hit9[7].minY - 1 // the ninth: row two, flush right
+              && TaskStrip.hitIndex(NSPoint(x: pillRect.midX, y: pillRect.midY), rects: hit9) == 9)
+        let sizeOrb = TaskStrip.frame(count: 1, visible: visible).size
+        let orb = TaskStrip.solidRects(mode: .orb, count: 5, routines: true, pillWidth: 100, size: sizeOrb)
+        check("strip R7: the orb is one solid circle at the top right; a hidden strip and an empty strip's line take no click",
+              orb.count == 1 && abs(orb[0].maxX - (sizeOrb.width - TaskStrip.glowInset)) < 0.5
+              && TaskStrip.solidRects(mode: .hidden, count: 3, routines: true, pillWidth: 100, size: sizeOrb).isEmpty
+              && TaskStrip.solidRects(mode: .strip, count: 0, routines: false, pillWidth: 100, size: empty.size).isEmpty)
         // The modes (pure).
         check("strip: an open strip always shows; else the orb only while a task is active and not on a full-screen Space",
               TaskStrip.mode(expanded: true, active: 0, fullScreen: true) == .strip
@@ -271,8 +315,10 @@ extension FeatureTests {
               && !TaskOrb.arc([TaskTray.Item(job: working, source: .run)], live: false).animates)
         // The source: the published flag, the dock's hover, a panel that never takes the keyboard.
         let s = src("TaskStrip.swift")
-        check("strip source: a published read-only shown, the dock's hover, a panel that cannot take the keyboard",
-              !s.isEmpty && s.contains("@Published private(set) var shown") && s.contains(".edgeHover")
+        // R7: the hover comes from the strip's own pointer watch (the panel ignores the mouse off the solid parts).
+        check("strip source: a published read-only shown, the strip's own pointer watch for the hover, a panel that cannot take the keyboard",
+              !s.isEmpty && s.contains("@Published private(set) var shown") && s.contains("@Published private(set) var pointerIndex")
+              && s.contains("panel.ignoresMouseEvents = !on") && !s.contains(".edgeHover")
               && !s.contains(".onHover") && s.contains("canKey: false") && s.contains("Motion.still"))
         // The hold path: in the new files the only answer calls are the held card's two, with the message id.
         let all = ["TaskTray.swift", "TaskWorkWindow.swift", "TaskStrip.swift"].map(src)

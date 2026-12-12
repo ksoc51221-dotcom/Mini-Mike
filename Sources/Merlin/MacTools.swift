@@ -26,6 +26,17 @@ struct MacBackend {
     /// Runs a Shortcut (only after `confirmShortcut`): (name, input or "") → its output.
     var runShortcut: (String, String) -> AgentToolResult
     var confirmShortcut: (String, String) -> Bool
+    /// Round 19 build 5, C4a (must-fix 9): the calendar an event goes to: (the name the model gave, or nil) → the real
+    /// calendar's name as the dialog shows it, or nil. A name with no single match gives nil (the tool refuses). With no
+    /// name: the default calendar, or nil when the app can't tell (then the old dialog and add). A fake: always nil.
+    var calendarNamed: (String?) -> String? = { _ in nil }
+    /// The same three steps for that named calendar: the dialog shows the name; the add goes to it. Fakes: no and refused.
+    var confirmEventIn: (String, Date, Int, String) -> Bool = { _, _, _, _ in false }
+    var calendarAddIn: (String, Date, Int, String) -> AgentToolResult = { _, _, _, _ in AgentToolResult(text: "No calendar is ready.", isError: true) }
+    /// The Reminders list a reminder goes to, the same way: (the name the model gave, or nil) → the real list's name, or nil.
+    var reminderListNamed: (String?) -> String? = { _ in nil }
+    var confirmReminderIn: (String, Date?, String) -> Bool = { _, _, _ in false }
+    var remindersAddIn: (String, Date?, String) -> AgentToolResult = { _, _, _ in AgentToolResult(text: "No Reminders list is ready.", isError: true) }
 
     static let live = live(agent: nil)
 
@@ -39,7 +50,13 @@ struct MacBackend {
                           confirmReminder: { t, d in MacTools.confirm(who + "Add this to Apple Reminders?", t + (d.map { "\nDue \(MacTools.say($0))" } ?? ""), yes: "Add") },
                           remindersList: MacTools.liveRemindersList,
                           files: MacTools.liveFiles, shortcutNames: MacTools.liveShortcutNames, runShortcut: MacTools.liveRunShortcut,
-                          confirmShortcut: { n, i in MacTools.confirm(who + "Run the Shortcut “\(n)”?", i.isEmpty ? "With no input." : "Input:\n\(i)", yes: "Run it") })
+                          confirmShortcut: { n, i in MacTools.confirm(who + "Run the Shortcut “\(n)”?", i.isEmpty ? "With no input." : "Input:\n\(i)", yes: "Run it") },
+                          calendarNamed: MacTools.liveCalendarNamed,
+                          confirmEventIn: { t, d, m, c in MacTools.confirm(who + "Add this event to your calendar?", "\(t)\n\(MacTools.say(d)), \(m) minutes\nCalendar: \(c)", yes: "Add") },
+                          calendarAddIn: MacTools.liveCalendarAddIn,
+                          reminderListNamed: MacTools.liveReminderListNamed,
+                          confirmReminderIn: { t, d, l in MacTools.confirm(who + "Add this to Apple Reminders?", t + (d.map { "\nDue \(MacTools.say($0))" } ?? "") + "\nList: \(l)", yes: "Add") },
+                          remindersAddIn: MacTools.liveRemindersAddIn)
     }
 }
 
@@ -121,6 +138,79 @@ enum MacTools {
         let draft = CalendarIntent.Draft(title: title, start: start, end: start.addingTimeInterval(Double(minutes) * 60))
         do { return AgentToolResult(text: try CalendarStore.add(draft, to: dest), isError: false) }
         catch { return AgentToolResult(text: error.localizedDescription, isError: true) }
+    }
+
+    /// Round 19 build 5, C4a: a calendar by the name the model gave (its name, or "name · account"; any case), else
+    /// the default one. Two calendars that match: nil (the tool refuses, and no real names are listed).
+    static func liveCalendarNamed(_ name: String?) -> String? {
+        let all = CalendarStore.destinations()
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return CalendarStore.preferred()?.label }
+        let hits = all.filter { $0.label.caseInsensitiveCompare(name) == .orderedSame }
+        let byName = hits.isEmpty ? all.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame } : hits
+        return byName.count == 1 ? byName[0].label : nil
+    }
+
+    static func liveCalendarAddIn(_ title: String, _ start: Date, _ minutes: Int, _ calendar: String) -> AgentToolResult {
+        let hits = CalendarStore.destinations().filter { $0.label == calendar }
+        guard hits.count == 1 else { return AgentToolResult(text: "That calendar isn't available any more. Nothing was added.", isError: true) }
+        let draft = CalendarIntent.Draft(title: title, start: start, end: start.addingTimeInterval(Double(minutes) * 60))
+        do { _ = try CalendarStore.add(draft, to: hits[0]); return AgentToolResult(text: "Added to \(calendar).", isError: false) }
+        catch { return AgentToolResult(text: error.localizedDescription, isError: true) }
+    }
+
+    /// The default list's name on the first line, then every list's name.
+    static let reminderListsScript = """
+    tell application "Reminders"
+      set out to (name of default list) & linefeed
+      repeat with l in lists
+        set out to out & (name of l) & linefeed
+      end repeat
+    end tell
+    return out
+    """
+
+    /// A Reminders list by the name the model gave (any case), else the default list. Two lists that match, or a script
+    /// that fails: nil.
+    static func liveReminderListNamed(_ name: String?) -> String? {
+        let r = MailTools.osascript(reminderListsScript, [])
+        guard !r.isError else { return nil }
+        let lines = r.text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let first = lines.first else { return nil }
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return first }
+        let hits = Set(lines.dropFirst().filter { $0.caseInsensitiveCompare(name) == .orderedSame })
+        return hits.count == 1 ? hits.first : nil
+    }
+
+    /// The list's name and the values go to AppleScript as arguments, never as script text.
+    static let remindersAddInScript = """
+    on run argv
+      set t to item 1 of argv
+      set ln to item 2 of argv
+      tell application "Reminders"
+        set l to first list whose name is ln
+        if (count of argv) > 2 then
+          set d to current date
+          set day of d to 1
+          set year of d to (item 3 of argv) as integer
+          set month of d to (item 4 of argv) as integer
+          set day of d to (item 5 of argv) as integer
+          set time of d to ((item 6 of argv) as integer) * 3600 + ((item 7 of argv) as integer) * 60
+          make new reminder at end of l with properties {name:t, due date:d}
+        else
+          make new reminder at end of l with properties {name:t}
+        end if
+      end tell
+      return "Added to the list " & ln & "."
+    end run
+    """
+
+    static func liveRemindersAddIn(_ title: String, _ due: Date?, _ list: String) -> AgentToolResult {
+        var args = [title, list]
+        if let due {
+            let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due)
+            args += [c.year, c.month, c.day, c.hour, c.minute].map { String($0 ?? 0) }
+        }
+        return MailTools.osascript(remindersAddInScript, args)
     }
 
     static let remindersAddScript = """

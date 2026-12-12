@@ -147,6 +147,25 @@ final class AgentTools {
     private let okLock = NSLock()
     private var okCount = 0
     var okCalls: Int { okLock.lock(); defer { okLock.unlock() }; return okCount }
+    /// Round 19 build 5, C4a: the names of the tools this run called, each once in order (a failed or refused call
+    /// too), for the task memory's result rule. Under `okLock` (`call` runs on the tool thread). Past `maxToolNames`
+    /// names one "…" stands for the rest, so a name never goes unseen (it is on no allow-list).
+    private var calledNames: [String] = []
+    static let maxToolNames = 40
+    var toolNames: [String] { okLock.lock(); defer { okLock.unlock() }; return calledNames }
+    /// The calendar or Reminders list name the app checked and used in an add of this run ("Work · iCloud"), and the
+    /// note a `note_save` of this run wrote in. App-written, for the task memory (`TaskRun.target`, `TaskRun.note`).
+    private var usedTarget: String?
+    private var usedNote: String?
+    var target: String? { okLock.lock(); defer { okLock.unlock() }; return usedTarget }
+    var savedNote: String? { okLock.lock(); defer { okLock.unlock() }; return usedNote }
+    /// Set by the quick loop's hand-off wiring (`AgentBots.wireQuickHandoff`) when the pool really took a job of this
+    /// run: that job records the task, this run does not (must-fix 7). A refused hand-off leaves it false.
+    var handedOff = false
+    /// Must-fix 8: the person's name for each number or address a `contacts_find` of this run gave, for the send
+    /// dialog only (never for `knownRecipients`, the warning or the send itself). Two names for one: no name.
+    private var contactNames: [String: String] = [:]
+    private var contactClash: Set<String> = []
     /// Result cards of this run (at most `maxCards`), made from tool results only, never from the model's words.
     private(set) var cards: [AgentCard] = []
     /// Called with each new card, on the tool's thread (the pool moves it to the main queue).
@@ -561,9 +580,11 @@ final class AgentTools {
         tool("calendar_list", "List the user's calendar events from now for some days.", ["days": ["type": "number", "description": "1 to 31 (default 7)"]]),
         tool("calendar_add", "Add an event to the user's calendar. Merlin asks the user first.",
              ["title": ["type": "string"], "start": ["type": "string", "description": "Local time, yyyy-MM-ddTHH:mm"],
-              "minutes": ["type": "number", "description": "Length (default 60)"]], required: ["title", "start"]),
+              "minutes": ["type": "number", "description": "Length (default 60)"],
+              "calendar": ["type": "string", "description": "Optional: the calendar's name, only when the user named one"]], required: ["title", "start"]),
         tool("reminders_add", "Add a reminder to Apple Reminders (the Reminders app, not Merlin's dock).",
-             ["title": ["type": "string"], "due": ["type": "string", "description": "Optional, local time yyyy-MM-ddTHH:mm"]], required: ["title"]),
+             ["title": ["type": "string"], "due": ["type": "string", "description": "Optional, local time yyyy-MM-ddTHH:mm"],
+              "list": ["type": "string", "description": "Optional: the Reminders list's name, only when the user named one"]], required: ["title"]),
         tool("reminders_list", "List the user's open Apple Reminders."),
         tool("files_find", "Find files by name in the user's Documents, Desktop and Downloads. It gives names and places only.",
              ["name": ["type": "string", "description": "Words in the file name"]], required: ["name"]),
@@ -703,6 +724,11 @@ final class AgentTools {
             args["query"] = c.query
             cutNote = c.note
         }
+        okLock.lock()
+        if !calledNames.contains(name) {
+            if calledNames.count < Self.maxToolNames { calledNames.append(name) } else if calledNames.last != "…" { calledNames.append("…") }
+        }
+        okLock.unlock()
         var r = AgentHold.unattended(origin.isUnattended) { callTool(name, args) }
         if !r.isError { makeCards(name, args, r.text); okLock.lock(); okCount += 1; okLock.unlock() }
         if let cutNote, !r.isError { r = AgentToolResult(text: cutNote + "\n" + r.text, isError: false) }
@@ -835,6 +861,7 @@ final class AgentTools {
             if !r.isError, ownWords.lowercased().contains(q.lowercased()) {
                 knownRecipients.formUnion(MacTools.recipients(inContactLines: r.text))
             }
+            if !r.isError { noteContactNames(r.text) }
             let many = r.text.split(separator: "\n").count > 1
             return r.isError ? r : AgentToolResult(text: "CONTACTS (data):\n" + r.text + (many ? "\nMore than one person matches: ask the user which one. Send nothing yet." : ""), isError: false)
         case "calendar_list":
@@ -848,19 +875,44 @@ final class AgentTools {
                 return AgentToolResult(text: "calendar_add needs a title and a start like 2026-11-28T15:00.", isError: true)
             }
             let minutes = min(max((args["minutes"] as? Double).flatMap { SystemTools.whole($0) } ?? (args["minutes"] as? Int) ?? 60, 5), 24 * 60)
-            return confirmed({ mac.confirmEvent(title, start, minutes) }, no: "The user said don't add it.") {
-                onMain { onStep?("Adding to your calendar") }
-                return mac.calendarAdd(title, start, minutes)
+            // Round 19 build 5, C4a (must-fix 9): the calendar is the app's match of the name (or the default one); the
+            // dialog shows it and the add goes to it. A name with no single match: nothing asked, nothing added.
+            let asked = str("calendar")
+            let calendar = mac.calendarNamed(asked.isEmpty ? nil : asked)
+            if !asked.isEmpty && calendar == nil {
+                return AgentToolResult(text: "No single calendar is called “\(asked)”. Ask the user which calendar. Nothing was added.", isError: true)
             }
+            guard let calendar else {
+                return confirmed({ mac.confirmEvent(title, start, minutes) }, no: "The user said don't add it.") {
+                    onMain { onStep?("Adding to your calendar") }
+                    return mac.calendarAdd(title, start, minutes)
+                }
+            }
+            return keepTarget(calendar, confirmed({ mac.confirmEventIn(title, start, minutes, calendar) }, no: "The user said don't add it.") {
+                onMain { onStep?("Adding to your calendar") }
+                return mac.calendarAddIn(title, start, minutes, calendar)
+            })
         case "reminders_add":
             let title = str("title")
             guard !title.isEmpty else { return AgentToolResult(text: "reminders_add needs a title.", isError: true) }
             let due = str("due").isEmpty ? nil : MacTools.date(str("due"))
             if !str("due").isEmpty && due == nil { return AgentToolResult(text: "Write the due time like 2026-11-28T15:00.", isError: true) }
-            return confirmed({ mac.confirmReminder(title, due) }, no: "The user said don't add it.") {
-                onMain { onStep?("Adding to Reminders") }
-                return mac.remindersAdd(title, due)
+            // Round 19 build 5, C4a (must-fix 9): the list, the same way as the calendar above.
+            let asked = str("list")
+            let list = mac.reminderListNamed(asked.isEmpty ? nil : asked)
+            if !asked.isEmpty && list == nil {
+                return AgentToolResult(text: "No single Reminders list is called “\(asked)”. Ask the user which list. Nothing was added.", isError: true)
             }
+            guard let list else {
+                return confirmed({ mac.confirmReminder(title, due) }, no: "The user said don't add it.") {
+                    onMain { onStep?("Adding to Reminders") }
+                    return mac.remindersAdd(title, due)
+                }
+            }
+            return keepTarget(list, confirmed({ mac.confirmReminderIn(title, due, list) }, no: "The user said don't add it.") {
+                onMain { onStep?("Adding to Reminders") }
+                return mac.remindersAddIn(title, due, list)
+            })
         case "reminders_list":
             onMain { onStep?("Reading Reminders") }
             return mac.remindersList()
@@ -886,7 +938,9 @@ final class AgentTools {
             guard !note.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return AgentToolResult(text: "note_save needs a note name and a text.", isError: true)
             }
-            return AgentToolResult(text: onMain { onStep?("Writing in \(note)"); return save(note, text) }, isError: false)
+            let line = onMain { onStep?("Writing in \(note)"); return save(note, text) }
+            if line.hasPrefix("Saved in the note") || line.hasPrefix("Added to the note") { okLock.lock(); usedNote = note; okLock.unlock() }
+            return AgentToolResult(text: line, isError: false)
         case "remember": return rememberFact((args["fact"] as? String) ?? "")
         case "suggest_change": return suggest(args)
         case "taught_task":
@@ -1638,13 +1692,53 @@ final class AgentTools {
         }
         let known = MessagesTools.inRequest(target, request: ownWords) || knownRecipients.contains(target)
         let warning = known ? nil : "Check the number: \(target) is not in your words."
+        // Must-fix 8: the dialog names the person Contacts gave for this number ("Anna Smith (+44…)"); the send and the
+        // warning still use the number alone.
+        let shown = contactName(target).map { "\($0) (\(target))" } ?? target
         onAsk?(true)
-        let yes = askingInTurn { messages.confirm(target, body, warning) }
+        let yes = askingInTurn { messages.confirm(shown, body, warning) }
         onAsk?(false)
         guard !cancelled else { return AgentToolResult(text: "This request was stopped before the yes came.", isError: true) }
         guard yes else { return AgentToolResult(text: "The user said don't send. Do not send it another way; tell the user it was not sent.", isError: true) }
         onMain { onStep?("Sending the message") }
         return messages.send(target, body)
+    }
+
+    /// Round 19 build 5, C4a: keeps the app-checked calendar or list name of an add that worked.
+    private func keepTarget(_ name: String, _ r: AgentToolResult) -> AgentToolResult {
+        if !r.isError { okLock.lock(); usedTarget = name; okLock.unlock() }
+        return r
+    }
+
+    /// Must-fix 8: each "Name | phones | emails" line of a Contacts result: its numbers and addresses map to the name
+    /// (escaped, letters and spaces only, at most 40 characters). A number with two different names keeps none.
+    private func noteContactNames(_ text: String) {
+        for line in text.split(separator: "\n") {
+            let raw = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            let name = Self.contactDisplayName(raw)
+            guard !name.isEmpty else { continue }
+            okLock.lock()
+            for r in MacTools.recipients(inContactLines: String(line)) {
+                if let had = contactNames[r], had != name { contactClash.insert(r) } else { contactNames[r] = name }
+            }
+            okLock.unlock()
+        }
+    }
+
+    private func contactName(_ recipient: String) -> String? {
+        okLock.lock(); defer { okLock.unlock() }
+        return contactClash.contains(recipient) ? nil : contactNames[recipient]
+    }
+
+    /// A contact's name as a dialog may show it: escaped, only letters, spaces and . - ' kept, at most 40 characters
+    /// (a name planted in Contacts can't show a second number or a line of its own).
+    static func contactDisplayName(_ raw: String) -> String {
+        let flat = AgentEvents.inline(raw)
+        let kept = String(String.UnicodeScalarView(flat.unicodeScalars.filter {
+            CharacterSet.letters.contains($0) || $0 == " " || $0 == "." || $0 == "-" || $0 == "'" || $0 == "’"
+        }))
+        let one = kept.split(separator: " ").joined(separator: " ")
+        return one.count > 40 ? String(one.prefix(40)).trimmingCharacters(in: .whitespaces) : one
     }
 
     /// WhatsApp: the number from Contacts (or the request), one yes, then WhatsApp's own link. No number: nothing.

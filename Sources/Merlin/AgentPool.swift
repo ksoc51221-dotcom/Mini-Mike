@@ -51,9 +51,25 @@ protocol AgentJobRunner: AnyObject {
     var elapsed: TimeInterval { get }
     /// What the agents it asked spent: it counts against the run's own cap.
     var extraSpentUSD: Double { get set }
+    /// Round 19 build 5, C5: the same run with the PAST TASKS block (data in the user message, never in the request).
+    func run(_ request: String, tools: AgentTools, model: String?, profile: AgentLoop.Profile, pastTasks: String?,
+             finish: @escaping (AgentLoop.Outcome) -> Void)
 }
 
-extension AgentLoop: AgentJobRunner {}
+extension AgentJobRunner {
+    /// A runner with no block support runs without it.
+    func run(_ request: String, tools: AgentTools, model: String?, profile: AgentLoop.Profile, pastTasks: String?,
+             finish: @escaping (AgentLoop.Outcome) -> Void) {
+        run(request, tools: tools, model: model, profile: profile, finish: finish)
+    }
+}
+
+extension AgentLoop: AgentJobRunner {
+    func run(_ request: String, tools: AgentTools, model: String?, profile: AgentLoop.Profile, pastTasks: String?,
+             finish: @escaping (AgentLoop.Outcome) -> Void) {
+        run(request, tools: tools, model: model, profile: profile, roster: nil, chatSoFar: nil, pastTasks: pastTasks, finish: finish)
+    }
+}
 
 /// One agent job as a view shows it.
 struct AgentJobView: Identifiable, Equatable, Codable {
@@ -177,6 +193,12 @@ final class AgentPool: ObservableObject {
     private var calleeSpent: [UUID: Double] = [:]
     private var unattendedMoney: [UUID: Bool] = [:]
     private var endMarks: [UUID: AgentMarks] = [:]
+    /// Round 19 build 5, C4: the task memory (injected at launch; nil: nothing is recorded, as in every test that does
+    /// not hand in its own temporary store), the tool names and the app-checked target of each job that ended (for its
+    /// record), and how many jobs the pool took (started or queued), so a hand-off knows its job was really taken.
+    var taskMemory: TaskMemory?
+    private var endTools: [UUID: (names: [String], target: String?)] = [:]
+    private(set) var accepted = 0
     /// The money each running job may still spend (its own cap): kept free in the day's total.
     private var reserves: [UUID: Double] = [:]
     /// The same, for the unattended jobs only (their own $1.50 share).
@@ -212,6 +234,13 @@ final class AgentPool: ObservableObject {
         var inGroup = false
         /// Merlin's own words for this run when they differ from the task (a handoff). Nil: the task.
         var userWords: String? = nil
+        /// Round 19 build 5, C4: the owner's own typed or spoken words of this job, for the task memory (set only by
+        /// `AgentBots.dispatch` for an attended run and by an agentless hand-off). Nil: the job records nothing. And
+        /// whether its prompt held chat history (then the record keeps the words only, never the result).
+        var recordWords: String? = nil
+        var hadChat = false
+        /// Round 19 build 5, C5: the PAST TASKS block for the owner's words (`pastBlock`), or nil.
+        var pastTasks: String? = nil
         /// A schedule or event run that could start only inside 04:00–12:00 (it waited in the queue): it never
         /// starts, and this is called instead of `onEnd` (the routine gives its fire back for 12:00).
         var onSleep: (() -> Void)? = nil
@@ -287,6 +316,7 @@ final class AgentPool: ObservableObject {
                                    started: nil, ended: nil, tokens: 0, costUSD: nil, resultNote: nil, result: nil, botID: botID, origin: origin)
             options[job.id] = opts
             jobs.append(job)
+            accepted += 1
             callees[parent] = job.id
             launch(job.id)
             return "Agent “\(job.name)” started."
@@ -305,6 +335,7 @@ final class AgentPool: ObservableObject {
                                origin: origin)
         options[job.id] = opts
         jobs.append(job)
+        accepted += 1
         if running < Self.size {
             launch(job.id)
             if slept.remove(job.id) != nil { return Self.sleepLine }
@@ -534,7 +565,7 @@ final class AgentPool: ObservableObject {
             }
         }
         if moneyUnattended { unattendedReserves[id] = budget }
-        loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile) { [weak self] outcome in
+        loop.run(opts.prompt ?? job.task, tools: tools, model: opts.model, profile: jobProfile, pastTasks: opts.pastTasks) { [weak self] outcome in
             guard let self else { return }
             let cost = loop.lastCostUSD
             // A stopped or capped run reports no cost: count all of its cap, so the day's limit holds. A caller's
@@ -562,6 +593,7 @@ final class AgentPool: ObservableObject {
                 if self.callees[parent] == id { self.callees[parent] = nil }
             }
             self.endMarks[id] = tools.marks
+            self.endTools[id] = (tools.toolNames, tools.target)
             self.jobTools[id] = nil
             self.unattendedMoney[id] = nil
             let readList = tools.taughtRead
@@ -616,13 +648,37 @@ final class AgentPool: ObservableObject {
         if let parent = options[id]?.parent, callees[parent] == id { callees[parent] = nil }
         // A caller that ended stops the agent it asked.
         if let c = callees[id] { loops[c]?.stop(force: false, reason: "the agent that asked has ended") }
+        // Round 19 build 5, C4: read before `onEnd` (it takes the marks): the job's options, marks and tool facts.
+        let recordOpts = options[id], recordMarks = endMarks[id], recordTools = endTools.removeValue(forKey: id)
         options.removeValue(forKey: id)?.onEnd?(j)
         loops[id] = nil
         wroteNote[id] = nil
         remember(j)
+        record(j, options: recordOpts, marks: recordMarks, tools: recordTools)
         let verb = state == .done ? "done" : (state == .stopped ? "stopped" : "failed")
         report("Agent “\(j.name)” \(verb): \(j.step)" + (j.costUSD.map { String(format: " ($%.2f)", $0) } ?? ""))
         if let next = jobs.first(where: { $0.state == .queued }), running < Self.size { launch(next.id) }
+    }
+
+    /// Round 19 build 5, C4: one record for a job the owner typed or spoke (`recordWords`), at its one end point. A
+    /// group run, a job with no own words, or no store: nothing. The words are the owner's only; the result is the
+    /// app's line or the run's answer, and `TaskMemory.record` keeps it only for a clean run (its own gates).
+    private func record(_ j: AgentJobView, options o: JobOptions?, marks: AgentMarks?, tools: (names: [String], target: String?)?) {
+        guard let o, !o.inGroup, let words = o.recordWords, let memory = taskMemory, Thread.isMainThread else { return }
+        let profile = profile
+        MainActor.assumeIsolated {
+            let run = TaskRun(words: words, resultText: j.result ?? j.step, note: j.resultNote, target: tools?.target,
+                              toolNames: tools?.names, origin: o.origin, marks: marks, readPrivate: j.readPrivate == true,
+                              hadChat: o.hadChat, webUngated: TaskMemory.webUngated(profile), ok: j.state == .done,
+                              kind: o.handoff ? .handoff : .agent, botID: j.botID, jobID: j.id)
+            _ = memory.record(run)
+        }
+    }
+
+    /// Round 19 build 5, C5: the PAST TASKS block for the owner's own words, from the injected store (nil: none). Main thread.
+    func pastBlock(_ words: String, origin: AgentOrigin) -> String? {
+        guard let memory = taskMemory, Thread.isMainThread else { return nil }
+        return MainActor.assumeIsolated { memory.pastTasks(for: words, origin: origin) }
     }
 
     private func remember(_ j: AgentJobView) {

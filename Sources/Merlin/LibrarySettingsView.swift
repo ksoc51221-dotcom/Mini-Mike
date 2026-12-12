@@ -134,6 +134,8 @@ struct LibrarySettingsView: View {
     @AppStorage("binAutoEmptyDays") private var binDays = 30
     @AppStorage("screenshotRetentionDays") private var shotDays = 0
 
+    @AppStorage(Settings.taskMemoryKey) private var taskMemoryOn = true
+    @State private var showingTaskMemory = false
     @State private var confirmingBin = false
     @State private var confirmingDelete = false
     @State private var typed = ""
@@ -429,6 +431,14 @@ struct LibrarySettingsView: View {
         VStack(alignment: .leading, spacing: 24) {
             LSGroup {
                 LSRow("What is stored", "Chats and notes as JSON files in \(data.folder.isEmpty ? "Application Support/Merlin/Library" : abbreviated(data.folder)). Screenshots and the Bin sit beside them. A usage count (numbers and labels, never your text) is kept in usage.jsonl next to it.") { EmptyView() }
+                // Round 19 build 5, C7: the task memory: on or off, and its list to see, fix and delete.
+                LSRow("Task memory", TaskMemoryCopy.about) {
+                    HStack(spacing: 10) {
+                        LSButton(showingTaskMemory ? "Hide" : "Show") { withAnimation(smallSpring) { showingTaskMemory.toggle() } }
+                        LSSwitch(isOn: $taskMemoryOn)
+                    }
+                }
+                if showingTaskMemory { TaskMemoryPanel().transition(.opacity) }
                 LSRow("What leaves this Mac", "The text you highlight and what you ask go to Claude to be answered, through the Claude command line tool. With Local mode on, quick questions stay on this Mac. With the Groq Whisper voice engine on, the audio of what you say goes to Groq to be turned into text. Merlin has no server and no analytics.") { EmptyView() }
                 LSRow("Notes as Markdown", "Kept notes are also written to Documents/\(Notebook.folder.lastPathComponent), outside the Library. They are your files.") { EmptyView() }
             }

@@ -76,8 +76,9 @@ enum TaskWorkWindow {
         p.makeKeyAndOrderFront(nil)
     }
 
-    /// The window closed: the task is seen (a finished circle goes; a running one stays), and the window is let go
-    /// on the next turn (not inside its own close).
+    /// The window closed: the task is seen (a finished circle goes; a running one stays). R7: the maps let go of the
+    /// window and its watcher at once, so a reopen right after the close builds a new window that this close never
+    /// clears; the two stay alive until the next turn (not freed inside their own close), when the delegate is reset.
     private final class Closer: NSObject, NSWindowDelegate {
         let key: Key
         let onClose: () -> Void
@@ -85,11 +86,13 @@ enum TaskWorkWindow {
 
         func windowWillClose(_ notification: Notification) {
             onClose()
-            let key = self.key
+            let closing = notification.object as? NSWindow
+            guard let closing, TaskWorkWindow.panels[key] === closing else { return }
+            let window = TaskWorkWindow.panels.removeValue(forKey: key)
+            let watcher = TaskWorkWindow.closers.removeValue(forKey: key)
             DispatchQueue.main.async {
-                TaskWorkWindow.panels[key]?.delegate = nil
-                TaskWorkWindow.panels[key] = nil
-                TaskWorkWindow.closers[key] = nil
+                if window?.delegate === watcher { window?.delegate = nil }
+                _ = watcher
             }
         }
     }

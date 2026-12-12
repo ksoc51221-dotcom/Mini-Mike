@@ -19,6 +19,10 @@ final class TaskStrip: ObservableObject {
     @Published private(set) var shown = false
     /// The strip is open (the cog or the orb opened it); false: the orb, or nothing.
     @Published private(set) var expanded = false
+    /// R7: the solid part under the pointer (`solidRects` order: a circle's index is its item's index in the tray), or
+    /// nil. It drives the hover too, so a label never depends on an enter or exit the panel missed while it ignored
+    /// the mouse.
+    @Published private(set) var pointerIndex: Int?
 
     enum Mode: Equatable { case hidden, orb, strip }
 
@@ -54,6 +58,43 @@ final class TaskStrip: ObservableObject {
         return NSRect(x: right - w, y: top - h, width: w, height: h)
     }
 
+    /// R7: the parts of the panel that take a click (panel coordinates, bottom-left origin): each circle in the tray's
+    /// order, then the Routines pill (`pillWidth` wide, measured); the orb alone in its mode. The label room, the glow
+    /// room and the "No tasks." line are clear: a click there goes to the app below. Mirrors `TaskStripView`: rows of
+    /// `perRow`, left to right, each row flush right, the pill below.
+    static func solidRects(mode: Mode, count: Int, routines: Bool, pillWidth: CGFloat, size: CGSize) -> [NSRect] {
+        let d = AgentArcStyle.stripCircle, gap = AgentArcStyle.stripSpacing
+        let right = size.width - glowInset, top = size.height - glowInset
+        func circle(row: Int, fromRight i: Int) -> NSRect {
+            NSRect(x: right - CGFloat(i + 1) * d - CGFloat(i) * gap, y: top - CGFloat(row + 1) * d - CGFloat(row) * gap,
+                   width: d, height: d)
+        }
+        switch mode {
+        case .hidden: return []
+        case .orb: return [circle(row: 0, fromRight: 0)]
+        case .strip:
+            var rects = (0..<count).map { k in
+                let row = k / perRow, inRow = min(count - row * perRow, perRow)
+                return circle(row: row, fromRight: inRow - 1 - k % perRow)
+            }
+            if routines {
+                let rows = max(1, Int((Double(count) / Double(perRow)).rounded(.up)))
+                let below = top - CGFloat(rows) * d - CGFloat(rows - 1) * gap - gap
+                rects.append(NSRect(x: right - pillWidth, y: below - pillHeight, width: pillWidth, height: pillHeight))
+            }
+            return rects
+        }
+    }
+
+    /// A point takes the click (and the hover): inside a solid part, or within 3 pt of one (so a circle's hover starts
+    /// before the pointer reaches it).
+    static func takesClick(_ p: NSPoint, rects: [NSRect]) -> Bool { hitIndex(p, rects: rects) != nil }
+
+    /// The solid part a point is on (with the same 3 pt ring), or nil.
+    static func hitIndex(_ p: NSPoint, rects: [NSRect]) -> Int? {
+        rects.firstIndex { $0.insetBy(dx: -3, dy: -3).contains(p) }
+    }
+
     // MARK: The app's strip
 
     private var tray: TaskTray?
@@ -64,6 +105,14 @@ final class TaskStrip: ObservableObject {
     private var started = false
     private var watches: [AnyCancellable] = []
     private var observers: [NSObjectProtocol] = []
+    /// R7: the solid parts in screen coordinates, the pill's measured width, and the pointer watch while shown.
+    private var solid: [NSRect] = []
+    private var pillWidth: CGFloat = 110
+    private var pointerMonitors: [Any] = []
+    private var pointerTimer: Timer?
+
+    /// The dock's screen as the strip knows it (nil: none yet; then the menu-bar screen).
+    var dockScreen: NSRect? { dock }
 
     /// Watches the tray (the orb shows by itself). Once, on main; nothing in the tests or pictures.
     func start() {
@@ -82,6 +131,12 @@ final class TaskStrip: ObservableObject {
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in self?.sync() })
+        // R7: Reduce Motion changed: the views read it again (the arrival, the springs, the arcs).
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                                                                          object: nil, queue: .main) { [weak self] _ in
+            self?.objectWillChange.send()
+            self?.sync()
+        })
         sync()
     }
 
@@ -91,6 +146,14 @@ final class TaskStrip: ObservableObject {
         start()
         if let dock { self.dock = dock }
         expanded.toggle()
+        sync()
+    }
+
+    /// R7: the dock showed on a screen (that screen's frame): the orb and the strip go there. Stored before `start()`
+    /// too (then `sync` does nothing).
+    func setDock(_ screen: NSRect) {
+        guard dock != screen else { return }
+        dock = screen
         sync()
     }
 
@@ -115,14 +178,59 @@ final class TaskStrip: ObservableObject {
         guard mode != .hidden, let visible = TaskScreen.visible(for: dock, screens: TaskScreen.live) else {
             panel?.orderOut(nil)
             if shown { shown = false }
+            watchPointer(false)
             return
         }
         let routines = mode == .strip && (AgentBots.shared?.schedules.schedules.count ?? 0) > 0
         let f = Self.frame(count: mode == .orb ? 1 : count, visible: visible, routines: routines)
         let p = ensurePanel(tray)
         p.setFrame(f, display: true)
+        let placed = p.frame // as macOS placed it
+        solid = Self.solidRects(mode: mode, count: count, routines: routines, pillWidth: pillWidth, size: placed.size)
+            .map { $0.offsetBy(dx: placed.minX, dy: placed.minY) }
         if !shown { shown = true }
         p.orderFrontRegardless()
+        watchPointer(true)
+        updateClickThrough()
+    }
+
+    /// R7: the panel takes the mouse only while the pointer is on a solid part; elsewhere a click goes to the app below.
+    /// The pointer is read from move events (a global and a local monitor, for low delay) and from a 10 Hz timer while
+    /// the panel shows (move events do not reach every app state; the timer always does).
+    private func watchPointer(_ on: Bool) {
+        if on {
+            guard pointerTimer == nil else { return }
+            let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.updateClickThrough() }
+            RunLoop.main.add(t, forMode: .common)
+            pointerTimer = t
+            let types: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
+            if let m = NSEvent.addGlobalMonitorForEvents(matching: types, handler: { [weak self] _ in self?.updateClickThrough() }) {
+                pointerMonitors.append(m)
+            }
+            if let m = NSEvent.addLocalMonitorForEvents(matching: types, handler: { [weak self] e in self?.updateClickThrough(); return e }) {
+                pointerMonitors.append(m)
+            }
+        } else {
+            pointerMonitors.forEach(NSEvent.removeMonitor)
+            pointerMonitors = []
+            pointerTimer?.invalidate()
+            pointerTimer = nil
+            if pointerIndex != nil { pointerIndex = nil }
+        }
+    }
+
+    private func updateClickThrough() {
+        guard let panel, shown else { return }
+        let index = Self.hitIndex(NSEvent.mouseLocation, rects: solid), on = index != nil
+        if panel.ignoresMouseEvents == on { panel.ignoresMouseEvents = !on }
+        if pointerIndex != index { pointerIndex = index }
+    }
+
+    /// The pill's width as laid out (its text decides it).
+    fileprivate func pillMeasured(_ width: CGFloat) {
+        guard width > 0, abs(width - pillWidth) >= 0.5 else { return }
+        pillWidth = width
+        DispatchQueue.main.async { [weak self] in self?.sync() } // not inside SwiftUI's layout pass
     }
 
     private func ensurePanel(_ tray: TaskTray) -> FloatingPanel {
@@ -187,13 +295,18 @@ struct TaskStripView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                         HStack(spacing: AgentArcStyle.stripSpacing) {
                             ForEach(row) { item in
-                                TaskCircle(item: item, palette: palette, live: live) { onOpen(item.id) }
+                                TaskCircle(item: item, palette: palette, live: live,
+                                           hovering: strip.pointerIndex != nil && strip.pointerIndex == tray.items.firstIndex { $0.id == item.id }) {
+                                    onOpen(item.id)
+                                }
                                     .transition(Self.arrival)
                             }
                         }
                     }
                 }
-                if let schedules { TaskRoutinesPill(schedules: schedules, palette: palette, action: onRoutines) }
+                if let schedules {
+                    TaskRoutinesPill(schedules: schedules, palette: palette, action: onRoutines, onWidth: { [weak strip] in strip?.pillMeasured($0) })
+                }
             } else {
                 TaskOrb(items: tray.items, palette: palette, live: live, action: onOrb).transition(Self.arrival)
             }
@@ -218,8 +331,10 @@ struct TaskCircle: View {
     let item: TaskTray.Item
     let palette: DockPalette
     let live: Bool
+    /// R7: the strip's own pointer watch says the pointer is on this circle (no tracking area: the panel ignores the
+    /// mouse off the solid parts, so an enter or exit can be missed).
+    var hovering = false
     let action: () -> Void
-    @State private var hovering = false
 
     /// The arc for a task: only an active one can move, and only while `live`.
     static func arc(_ job: AgentJobView, live: Bool, now: Date = Date()) -> AgentArcModel {
@@ -242,7 +357,7 @@ struct TaskCircle: View {
         .focusable(false)
         .background(AgentArcView(model: Self.arc(item.job, live: live), palette: palette, size: d))
         .overlay(alignment: .trailing) {
-            if hovering {
+            if hovering && !Motion.still {
                 EdgeAgentLabel(job: item.job, bot: nil, palette: palette)
                     .offset(x: -(d + 4))
                     .allowsHitTesting(false)
@@ -250,7 +365,6 @@ struct TaskCircle: View {
             }
         }
         .zIndex(hovering ? 1 : 0)
-        .edgeHover { hovering = $0 }
         .animation(Motion.still ? nil : .spring(duration: 0.2, bounce: 0.15), value: hovering)
         .accessibilityLabel("\(item.job.name): \(TaskWorkView.word(item.phase))")
     }
@@ -320,6 +434,8 @@ private struct TaskRoutinesPill: View {
     @ObservedObject var schedules: AgentScheduleStore
     let palette: DockPalette
     let action: () -> Void
+    /// R7: the laid-out width, for the strip's solid parts.
+    var onWidth: (CGFloat) -> Void = { _ in }
 
     var body: some View {
         let n = schedules.schedules.count
@@ -333,6 +449,7 @@ private struct TaskRoutinesPill: View {
             }
             .buttonStyle(EdgePressStyle(scale: 0.96))
             .focusable(false)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { onWidth($0) }
         }
     }
 }

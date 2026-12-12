@@ -555,6 +555,18 @@ extension FeatureTests {
         check("probe P2: the Application Support refusal ignores case (APFS)",
               P.refusal(env: ["MERLIN_FOCUS_LOG": "/Users/x/library/application SUPPORT/Merlin/x.log"]) != nil
               && P.refusal(env: ["MERLIN_FOCUS_LOG": "/Users/x/Library/Logs/merlin-probe/S1.log"]) == nil)
+        let spot = P.WindowOwner(pid: 700, name: "Spotify", layer: 0), edit = P.WindowOwner(pid: 701, name: "TextEdit", layer: 0)
+        check("probe R7: a Spotify window on the active Space is an on-screen layer-0 window of its pid (owner only, never a title)",
+              P.spotifyWindowOnSpace([edit, spot], spotifyPID: 700) && !P.spotifyWindowOnSpace([edit], spotifyPID: 700)
+              && !P.spotifyWindowOnSpace([P.WindowOwner(pid: 700, name: "Spotify", layer: 25)], spotifyPID: 700)
+              && P.spotifyWindowOnSpace([P.WindowOwner(pid: 700, name: nil, layer: 0)], spotifyPID: 700)
+              && P.spotifyWindowLine(2, onSpace: false) == "pick 2: Spotify window on the active Space false"
+              && !probeSrc.contains("kCGWindowName"))
+        let merlins: [(pid: pid_t, bundle: String?, name: String?)] = [(10, "app.merlin", "Merlin"), (11, "app.merlin", "Merlin"), (12, "x.other", "Other")]
+        check("probe R7: another Merlin (not this probe) gives one confound line; none gives no line",
+              P.otherMerlins(merlins, me: 10, bundle: "app.merlin") == 1 && P.otherMerlins(Array(merlins.prefix(1)), me: 10, bundle: "app.merlin") == 0
+              && P.otherMerlins(merlins, me: 99, bundle: nil) == 2
+              && P.confoundLine(1)?.hasPrefix("confound: ") == true && P.confoundLine(0) == nil)
         check("probe P2: the log names who started the probe (launchd parent = LaunchServices)",
               P.startedBy(parentPID: 1) == "launchservices" && P.startedBy(parentPID: 4242) == "terminal"
               && probeSrc.contains("started by: "))

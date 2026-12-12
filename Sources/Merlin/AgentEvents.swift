@@ -93,6 +93,7 @@ enum AgentEvents {
         #"other\s*agents\s*you\s*can\s*ask"#, #"this\s*run\s*started\s*by\s*itself"#, #"end\s*of\s*data"#,
         #"taught\s*task"#, #"tasks\s*the\s*user\s*taught\s*you"#,
         #"(?<![a-z])task\s*(result|running)"#, // S2b repair 6c: a chat hand-off's notes (`ChatHandoff.notesBlock`)
+        #"past\s*tasks"#, // Round 19 build 5 (C3): the shared task memory's block (`TaskMemory.pastTasks`)
         #"(?<![a-z])(task|request|question|routines|emails|contacts|events|system|user|assistant)\s*(\([^)\n]{0,80}\))?\s*:"#,
     ]
 

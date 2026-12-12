@@ -1858,6 +1858,7 @@ final class EdgePanelController {
     private func present(section: EdgePanelModel.Section?, on screen: NSRect, animated: Bool) {
         hideWork?.cancel()
         self.screen = screen
+        DockAgents.dockScreen?(screen) // R7: the strip and the orb follow the dock to this screen
         refreshNotes()
         let w = ensureWindow()
         var t = Transaction()

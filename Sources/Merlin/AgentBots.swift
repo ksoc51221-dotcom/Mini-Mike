@@ -542,6 +542,8 @@ final class AgentBots: ObservableObject {
         o.handoff = true
         o.userWords = words
         o.startMarks = marks
+        o.recordWords = words // Round 19 build 5, C4: the job records the owner's words once (the quick run does not)
+        o.pastTasks = pool.pastBlock(words, origin: .user) // C5: data in the job's user message, never in its words
         return (nil, pool.start(task, name: nil, botID: nil, options: o))
     }
 
@@ -551,13 +553,26 @@ final class AgentBots: ObservableObject {
     static func wireQuickHandoff(_ tools: AgentTools, text: String, ownWords: String?, bots: @escaping () -> AgentBots?,
                                  pool: @escaping () -> AgentPool?, onOther: @escaping (String) -> Void) {
         let words = ownWords ?? text
+        // Round 19 build 5, C4 (must-fix 7): a job the pool really took (started or queued) records the task; this
+        // quick run then records nothing (`AgentTools.handedOff`). A refused hand-off leaves it false. Main thread.
+        weak var runTools = tools // no cycle: the closures below live in `tools`
+        func taken(_ start: () -> String) -> String {
+            let before = pool()?.accepted ?? 0
+            let line = start()
+            if (pool()?.accepted ?? 0) > before { runTools?.handedOff = true }
+            return line
+        }
         tools.startAgent = { [weak tools] task in
-            handoff(task, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: bots(), pool: pool())
+            taken { handoff(task, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true), bots: bots(), pool: pool()) }
         }
         // Round 17, slice C: the loop may hand the task to a fitting existing agent (named from AGENTS, resolved here).
         tools.startAgentTo = { [weak tools] task, name in
-            let r = handoffRun(task, agent: name, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
+            var r: (started: String?, line: String) = (nil, "")
+            _ = taken {
+                r = handoffRun(task, agent: name, words: words, marks: tools?.marks ?? AgentMarks(web: true, personal: true),
                                bots: bots(), pool: pool())
+                return r.line
+            }
             // Repair C1-3: only when the job really started, and never a second "Merlin is on it…".
             if let who = r.started, who != AgentBot.defaultName { onOther(onItLine(who)) }
             return r.line
@@ -697,6 +712,14 @@ final class AgentBots: ObservableObject {
             opts.startMarks = handoff.marks
         }
         if let replay { opts.taughtStart = AgentTaughtRules.read(replay) }
+        // Round 19 build 5, C4: an attended run's words are the owner's own (typed here, spoken to the agent, or a
+        // hand-off's words): the job records them once at its end. A group, routine, event or asked run: none. A prompt
+        // that held chat history keeps the words only.
+        if attended && group == nil && routine == nil {
+            opts.recordWords = typedWords
+            opts.pastTasks = pool.pastBlock(typedWords, origin: origin) // C5: data in the user message, never the prompt or words
+        }
+        opts.hadChat = !Self.promptChat(chatShown).isEmpty
         // Round 13, slice 4: Merlin's rules (a copy) and the reviewer; no rules, no reviewer call.
         opts.rules = runRules
         opts.reviewer = opts.rules.isEmpty ? nil : reviewer

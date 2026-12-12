@@ -86,6 +86,13 @@ final class Settings {
         set { defaults.set(newValue, forKey: "webSearch") }
     }
 
+    /// Round 19 build 5 (C1): the shared task memory (`TaskMemory`). Off: no run is saved and no PAST TASKS block is made.
+    var taskMemoryOn: Bool {
+        get { defaults.object(forKey: Self.taskMemoryKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Self.taskMemoryKey) }
+    }
+    static let taskMemoryKey = "taskMemoryOn"
+
     var screenContext: ScreenContext {
         get { ScreenContext(rawValue: defaults.string(forKey: "screenContext") ?? "") ?? .smart }
         set { defaults.set(newValue.rawValue, forKey: "screenContext") }

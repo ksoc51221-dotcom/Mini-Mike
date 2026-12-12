@@ -56,6 +56,9 @@ enum DockAgents {
     /// Round 19 S3: the cog shows or hides the task strip on the dock's screen (that screen's frame; nil: unknown).
     /// The app sets it; nil in the tests and pictures.
     nonisolated(unsafe) static var toggleTasks: ((NSRect?) -> Void)?
+    /// R7: the dock shows on a screen (that screen's frame), so the strip and its ambient orb go there too. The app sets
+    /// it; nil in the tests and pictures.
+    nonisolated(unsafe) static var dockScreen: ((NSRect) -> Void)?
 
     /// The app's pool (nil in the tests and pictures, which set a fixture themselves).
     static func live() -> DockAgentSource? {

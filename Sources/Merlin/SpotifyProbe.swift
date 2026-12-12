@@ -148,6 +148,28 @@ enum SpotifyProbe {
         !running || error == -1743 || (variant == .cold && !plays)
     }
 
+    /// R7: one on-screen window, by its owner only (the pid, the app name and the layer; never a title).
+    struct WindowOwner { var pid: pid_t; var name: String?; var layer: Int }
+
+    /// R7: Spotify has a normal (layer 0) window among the on-screen windows, that is on the active Space (pure).
+    static func spotifyWindowOnSpace(_ windows: [WindowOwner], spotifyPID: pid_t?) -> Bool {
+        windows.contains { w in w.layer == 0 && (spotifyPID.map { w.pid == $0 } ?? false || w.name == "Spotify") }
+    }
+
+    static func spotifyWindowLine(_ k: Int, onSpace: Bool, multiDisplay: Bool = false) -> String {
+        "pick \(k): Spotify window on the active Space \(onSpace)" + (multiDisplay ? "; multi-display: line unreliable" : "")
+    }
+
+    /// R7: other Merlin processes than this probe (the same bundle id, or the name Merlin when there is none) (pure).
+    static func otherMerlins(_ apps: [(pid: pid_t, bundle: String?, name: String?)], me: pid_t, bundle: String?) -> Int {
+        apps.filter { a in a.pid != me && (bundle != nil ? a.bundle == bundle : a.name == "Merlin") }.count
+    }
+
+    /// R7: the line when another Merlin runs (its own focus changes can mix into the row), else nil.
+    static func confoundLine(_ others: Int) -> String? {
+        others > 0 ? "confound: \(others) other Merlin process(es) running; their focus changes can mix into this row" : nil
+    }
+
     /// Who started this process: LaunchServices (`open -n`, parent is launchd, pid 1) or a shell (Terminal).
     static func startedBy(parentPID: pid_t) -> String { parentPID == 1 ? "launchservices" : "terminal" }
 
@@ -210,6 +232,10 @@ final class SpotifyProbeRun {
         let gaps = sends.map { SpotifyProbe.gap(for: $0, ceiling: ceiling) }
         let end = SpotifyProbe.endTime(seconds: seconds, delay: config.delay, gaps: gaps, ceiling: ceiling)
         log.write("started by: \(SpotifyProbe.startedBy(parentPID: getppid()))")
+        let apps = NSWorkspace.shared.runningApplications.map { (pid: $0.processIdentifier, bundle: $0.bundleIdentifier, name: $0.localizedName) }
+        if let line = SpotifyProbe.confoundLine(SpotifyProbe.otherMerlins(apps, me: getpid(), bundle: Bundle.main.bundleIdentifier)) {
+            log.write(line)
+        }
         log.write("probe start: row \(config.row); mode \(config.mode.rawValue); sends \(sends.map(\.rawValue).joined(separator: ",").ifEmpty("none")); "
                   + "delay \(Int(config.delay)) s; gaps \(gaps.map { String(Int($0)) }.joined(separator: ",").ifEmpty("none")) s; end \(Int(end)) s")
         log.write("mission control: workspaces-auto-swoosh \(SpotifyProbe.shortValue(Self.defaultsRead(["com.apple.dock", "workspaces-auto-swoosh"]))); "
@@ -283,6 +309,7 @@ final class SpotifyProbeRun {
         clean = SpotifyProbe.isClean(onStartSpace: onStartSpace, spotifyInFront: front?.isSpotify == true, spotifyActive: active)
         log.write("pick \(k) (\(v.rawValue.uppercased())) start: front \(front?.name ?? "none"); on start Space \(onStartSpace); "
                   + "Spotify active \(active); Spotify hidden \(spotify()?.isHidden ?? false); clean start \(clean)")
+        log.write(SpotifyProbe.spotifyWindowLine(k, onSpace: spotifyWindowOnSpace(), multiDisplay: NSScreen.screens.count > 1))
         guard clean else {
             skipped += 1
             current = nil
@@ -293,6 +320,18 @@ final class SpotifyProbeRun {
         changes = 0
         spotifyActive = false
         return true
+    }
+
+    /// R7: the on-screen windows (this Space), read by owner only: the pid, the app name and the layer, never a title.
+    private func spotifyWindowOnSpace() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let owners = list.map { d in
+            SpotifyProbe.WindowOwner(pid: d[kCGWindowOwnerPID as String] as? pid_t ?? 0, name: d[kCGWindowOwnerName as String] as? String,
+                                     layer: d[kCGWindowLayer as String] as? Int ?? -1)
+        }
+        return SpotifyProbe.spotifyWindowOnSpace(owners, spotifyPID: spotify()?.processIdentifier)
     }
 
     private func summary() {
@@ -334,6 +373,8 @@ final class SpotifyProbeRun {
             sendScript(k, v)
         case .v3:
             guard running, let app = spotify() else { log.write(SpotifyProbe.pickLine(k, v, running: false, error: nil)); abort("Spotify is not running", code: 4) }
+            // R8: the window line is read before the hide (after it the line is always false) and logged as read.
+            log.write("before hide: " + SpotifyProbe.spotifyWindowLine(k, onSpace: spotifyWindowOnSpace(), multiDisplay: NSScreen.screens.count > 1))
             let hid = app.hide()
             log.write("pick \(k) (V3): hide -> \(hid)")
             // The hide itself can move the front: measure from after it settles.
@@ -402,11 +443,19 @@ final class SpotifyProbeRun {
             let running = !NSRunningApplication.runningApplications(withBundleIdentifier: LiveSpotifyBackend.bundleID).isEmpty
             var plays = false
             var code: Int?
-            if running {
+            func read() {
                 var error: NSDictionary?
                 let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
                 code = (error?[NSAppleScript.errorNumber] as? NSNumber)?.intValue
                 plays = error == nil && (result?.booleanValue ?? false)
+            }
+            if running {
+                read()
+                // R8: a slow start is not a failed send: one more read at 8 s before it logs false.
+                if !plays, code == nil, after < 8 {
+                    Thread.sleep(forTimeInterval: 8 - after)
+                    read()
+                }
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

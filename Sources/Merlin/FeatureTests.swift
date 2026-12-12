@@ -42,6 +42,7 @@ enum FeatureTests {
         chatStarChecks(check)
         actionChecks(check)
         agentChecks(check)
+        MainActor.assumeIsolated { taskMemoryChecks(check) }
         spokenTaskChecks(check)
         agentRosterChecks(check)
         MainActor.assumeIsolated { edgePanelChecks(check) }

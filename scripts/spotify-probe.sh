@@ -11,6 +11,10 @@
 
 set -u
 ONLY="${1:-}"
+if [[ -n $ONLY && $ONLY != S[0-8] ]]; then
+  print "usage: scripts/spotify-probe.sh [S0 to S8]   (no argument: the whole matrix, S0 to S7)"
+  exit 2
+fi
 APP="$HOME/Applications/Merlin.app"
 BIN="$APP/Contents/MacOS/Merlin"
 RUN="$HOME/Library/Logs/merlin-probe/$(date +%Y%m%d-%H%M%S)"
@@ -36,12 +40,17 @@ fi
 } > "$RUN/header.txt"
 
 # Read-only: the two Mission Control keys.
+SWOOSH=$(defaults read com.apple.dock workspaces-auto-swoosh 2>/dev/null || print "unset")
+SWITCH=$(defaults read -g AppleSpacesSwitchOnActivate 2>/dev/null || print "unset")
 {
-  print -n "workspaces-auto-swoosh: "
-  defaults read com.apple.dock workspaces-auto-swoosh 2>/dev/null || print "unset"
-  print -n "AppleSpacesSwitchOnActivate: "
-  defaults read -g AppleSpacesSwitchOnActivate 2>/dev/null || print "unset"
+  print "workspaces-auto-swoosh: $SWOOSH"
+  print "AppleSpacesSwitchOnActivate: $SWITCH"
 } > "$RUN/mission-control.txt"
+if [[ $SWOOSH == 0 || $SWITCH == 0 ]]; then
+  print "WARNING: a Mission Control key reads 0 (workspaces-auto-swoosh $SWOOSH, AppleSpacesSwitchOnActivate $SWITCH)."
+  print "         macOS does not switch Spaces on activation now, so a row can show 0 changes for that reason alone."
+  print "WARNING: a Mission Control key reads 0 (workspaces-auto-swoosh $SWOOSH, AppleSpacesSwitchOnActivate $SWITCH)" >> "$RUN/header.txt"
+fi
 
 # Rough seconds per row: delay + one gap per pick + ceiling + 1 (the probe's own end time).
 row_seconds() {
@@ -95,7 +104,14 @@ row() {
     print "   the installed Merlin is older than this probe (no 'started by' line): install the P2 build, run this row again"
     print "   OLD BUILD, row not valid" >> "$RUN/summary.txt"
   fi
-  grep -E "started by|row aborted|UNCLEAN|result:|probe end" "$log" | sed 's/^/   /' | tee -a "$RUN/summary.txt"
+  grep -E "started by|mission control|confound|row aborted|UNCLEAN|Spotify window|plays the probe track|result:|probe end" "$log" \
+    | sed 's/^/   /' | tee -a "$RUN/summary.txt"
+  if [[ -n $send && $send != cold ]] && grep -q "plays the probe track false" "$log"; then
+    print "   SEND NOT CONFIRMED within 4 s: the probe track did not play after the send; do not count this row" | tee -a "$RUN/summary.txt"
+    if [[ $mode == guard ]]; then
+      print "   picks 2 and 3: send not confirmed by the player check" | tee -a "$RUN/summary.txt"
+    fi
+  fi
 }
 
 # The matrix. TextEdit is open with one window on this desktop (Space A) in every row.
