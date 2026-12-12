@@ -43,8 +43,65 @@ private final class FakeDesk: @unchecked Sendable {
     var front: pid_t? { lock.lock(); defer { lock.unlock() }; return current }
     func set(_ pid: pid_t?) {
         lock.lock()
-        if pid == Self.spotify, current != Self.spotify { beneath = current }
-        current = pid; changes.append((Date(), pid)); lock.unlock()
+        if pid == Self.spotify, current != Self.spotify { beneath = current; spotifyHidden = false; jumped = true }
+        current = pid; changes.append((Date(), pid))
+        if let pid { fronted.insert(pid) }
+        let space = pid.map { spaceOf[$0] ?? 0 } ?? activeSpace
+        let delay = pid == Self.spotify ? switchDelay : 0
+        let moves = space != activeSpace
+        lock.unlock()
+        guard moves else { return }
+        if delay > 0 { // macOS moves the Space a moment after the activation; an activation before that keeps the Space
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.lock.lock(); if self.current == pid { self.moveSpace(to: space) }; self.lock.unlock()
+            }
+        } else {
+            lock.lock(); moveSpace(to: space); lock.unlock()
+        }
+    }
+    /// Under `lock`.
+    private func moveSpace(to space: Int) {
+        guard space != activeSpace else { return }
+        activeSpace = space; spaceChanges += 1
+    }
+
+    // Round 19 step 9 (G): Spaces and the hand-off. Every app is on Space 0 unless `spaceOf` says otherwise; an app that
+    // takes the front on another Space moves the Space there (counted in `spaceChanges`).
+    var spaceOf: [pid_t: Int] = [:]
+    private(set) var activeSpace = 0, spaceChanges = 0
+    /// Every pid that activate() or reopen() was asked for.
+    private(set) var activated: [pid_t] = []
+    /// Hides while Spotify was the active app (macOS then picks "the next app").
+    private(set) var hidesWhileFront = 0
+    /// Every app that came to the front.
+    private(set) var fronted: Set<pid_t> = []
+    /// activate() / the workspace open say yes and do nothing (a background app refused).
+    var refuseActivate = false, refuseReopen = false
+    /// false: the app in front before shows no window after Spotify's first jump (its windows are on the start Space).
+    var windowAfterJump = true
+    /// The app in front before shows a window at all (false: Finder with no window, a menu-bar app).
+    var beforeWindow = true
+    /// The fresh "active app" read answers (live: Accessibility); false: `.unknown`.
+    var activeKnown = true
+    /// After its first jump, Spotify's window stays the top window while it shows (the live `front` reads the top window first).
+    var spotifyOnTop = false
+    /// `front` is stale (live: `frontmostApplication` waits for the busy main run loop): Spotify active on another Space
+    /// reads as the app before it until its window is on screen.
+    var staleFront = false
+    /// The Space moves this long after Spotify's activation (0: at once).
+    var switchDelay: TimeInterval = 0
+    /// Called (outside the lock) on each activate().
+    var onActivate: (() -> Void)?
+    private var spotifyHidden = false, jumped = false
+    /// Spotify shows a window on the active Space.
+    private var shows: Bool { !spotifyHidden && (spaceOf[Self.spotify] ?? 0) == activeSpace }
+    /// What `front` reads (see `spotifyOnTop`, `staleFront`).
+    private var seen: pid_t? {
+        lock.lock(); defer { lock.unlock() }
+        if spotifyOnTop, jumped, shows { return Self.spotify }
+        if staleFront, current == Self.spotify, !shows { return beneath }
+        return current
     }
     /// The app in front just before Spotify came forward (`nextAfterHide == nil` fronts it again on hide).
     private var beneath: pid_t?
@@ -56,6 +113,8 @@ private final class FakeDesk: @unchecked Sendable {
     /// The newest click or key went to Merlin's own panels.
     var ownInput = false
     func click(_ pid: pid_t) { lock.lock(); clickedAt = Date(); lock.unlock(); set(pid) }
+    /// A click that fronts no app (the pick's own mouse-down `ago` seconds back, or a click on the Dock).
+    func markInput(ago: TimeInterval = 0) { lock.lock(); clickedAt = Date().addingTimeInterval(-ago); lock.unlock() }
     var lastInputAgo: TimeInterval {
         lock.lock(); defer { lock.unlock() }
         return clickedAt.map { Date().timeIntervalSince($0) } ?? inputAgo
@@ -74,9 +133,12 @@ private final class FakeDesk: @unchecked Sendable {
 
     var desk: SpotifyDesk {
         SpotifyDesk(
-            front: { [unowned self] in self.front.map { SpotifyDesk.App(pid: $0, name: self.name($0), isSpotify: $0 == Self.spotify) } },
+            front: { [unowned self] in self.seen.map { SpotifyDesk.App(pid: $0, name: self.name($0), isSpotify: $0 == Self.spotify) } },
             hideSpotify: { [unowned self] in
-                self.lock.lock(); self.hides += 1; let fail = self.stuck > 0; if fail { self.stuck -= 1 }; self.lock.unlock()
+                self.lock.lock(); self.hides += 1; let fail = self.stuck > 0; if fail { self.stuck -= 1 }
+                if self.current == Self.spotify { self.hidesWhileFront += 1 }
+                if !fail { self.spotifyHidden = true }
+                self.lock.unlock()
                 if fail { return false }
                 if self.front == Self.spotify { // macOS fronts "the next app"
                     self.lock.lock(); let next = self.nextAfterHide ?? self.beneath; self.lock.unlock()
@@ -85,15 +147,30 @@ private final class FakeDesk: @unchecked Sendable {
                 return true
             },
             activate: { [unowned self] pid in
-                self.lock.lock(); self.activations += 1; let ignored = self.ignoreNext && self.current == Self.spotify
-                if ignored { self.ignoreNext = false }; self.lock.unlock()
+                self.lock.lock(); self.activations += 1; self.activated.append(pid)
+                let ignored = self.refuseActivate || (self.ignoreNext && self.current == Self.spotify)
+                if ignored, !self.refuseActivate { self.ignoreNext = false }; let hook = self.onActivate; self.lock.unlock()
                 if !ignored { self.set(pid) }
+                hook?()
                 return true
             },
-            reopen: { [unowned self] pid in self.lock.lock(); self.reopens += 1; self.lock.unlock(); self.set(pid); return true },
-            hasWindow: { _ in true },
+            reopen: { [unowned self] pid in
+                self.lock.lock(); self.reopens += 1; self.activated.append(pid); let refused = self.refuseReopen; self.lock.unlock()
+                if !refused { self.set(pid) }
+                return true
+            },
+            hasWindow: { [unowned self] pid in
+                self.lock.lock(); defer { self.lock.unlock() }
+                return pid != Self.chrome || (self.beforeWindow && (self.windowAfterJump || !self.jumped))
+            },
             lastInputAgo: { [unowned self] in self.lastInputAgo },
-            inputIsOwn: { [unowned self] in self.ownInput })
+            inputIsOwn: { [unowned self] in self.ownInput },
+            spotifyShows: { [unowned self] in self.lock.lock(); defer { self.lock.unlock() }; return self.shows },
+            spotifyActive: { [unowned self] in
+                self.lock.lock(); defer { self.lock.unlock() }
+                guard self.activeKnown else { return .unknown }
+                return self.current == Self.spotify ? .spotify(Self.spotify) : .other
+            })
     }
     /// Seconds since the newest click or key (the user typing in the front app: about 0.1).
     var inputAgo: TimeInterval = .infinity
@@ -250,7 +327,9 @@ extension FeatureTests {
             var timing = SpotifyFocusGuard.Timing.live
             timing.window = 0.8; timing.quiet = 0.3; timing.ceiling = 2.5; timing.poll = 0.01
             timing.repairGap = 0.05; timing.reclaimWindow = 0.3; timing.fallbackDelay = 0.05
-            func pick(running: Bool, afterTap: @escaping (FakeDesk) -> Void = { _ in }, configure: (FakeDesk, FakeDesk.Runner) -> Void)
+            timing.handoffWait = 0.05; timing.lastResortAfter = 0.3
+            func pick(running: Bool, trigger: Bool = false, afterTap: @escaping (FakeDesk) -> Void = { _ in },
+                      onActivate: ((LiveSpotifyFocus, FakeDesk) -> Void)? = nil, configure: (FakeDesk, FakeDesk.Runner) -> Void)
                 -> (before: String, after: String, longest: TimeInterval, desk: FakeDesk, runner: FakeDesk.Runner, ws: FixtureDockWorkspace,
                     guarding: Bool) {
                 let desk = FakeDesk(), runner = FakeDesk.Runner(running: running)
@@ -262,6 +341,7 @@ extension FeatureTests {
                 let log = SpotifyFocusLog(url: FileManager.default.temporaryDirectory
                     .appendingPathComponent("merlin-focus-test-\(UUID().uuidString).log"))
                 let focus = LiveSpotifyFocus(desk: desk.desk, timing: timing, log: log)
+                if let onActivate { desk.onActivate = { [unowned focus, unowned desk] in onActivate(focus, desk) } }
                 let service = SpotifyService(backend: backend, loader: FakeLoader(image: nil), focus: focus)
                 service.launchSettle = 0.2
                 service.refresh()
@@ -271,6 +351,7 @@ extension FeatureTests {
                 defer { EdgeDockFixtures.forget(n) }
                 let model = EdgePanelModel(apps: EdgeDockFixtures.appStore(ws, defaults: d), spotify: service, songs: SpotifySongs(folder: nil))
                 let before = desk.name(desk.front)
+                if trigger { desk.markInput(ago: 0.1) } // the pick's own mouse-down, just before the row's action (mouse-up)
                 model.tapSong(SpotifySong(uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC", name: "S", artist: "A", artworkURL: nil,
                                           lastPlayed: Date(), starred: false))
                 afterTap(desk)
@@ -331,6 +412,75 @@ extension FeatureTests {
             }) { _, runner in runner.jumps = [0.5] }
             check("spotify focus live: a click in Merlin's own panel, then Spotify raises itself -> the app in front before gets the front back (\(own.before) -> \(own.after))",
                   own.after == "Chrome" && own.desk.hides >= 1 && own.desk.activations >= 1)
+
+            // Round 19 step 9 (G): the hand-off. Chrome (the app in front before) is on Space 0; Spotify and Zalo can sit
+            // on other Spaces. The guard hands the front back first and hides Spotify only after it left the front.
+            let C = FakeDesk.chrome, S = FakeDesk.spotify, Z = FakeDesk.zalo
+            // R1: Spotify on Space 1, Zalo (macOS's "next app" after a hide) on Space 2.
+            let r1 = pick(running: true) { desk, _ in desk.spaceOf = [S: 1, Z: 2] }
+            check("spotify guard R1: Spotify on another Space -> there and back only (2 Space changes, start Space, Zalo never fronted, no hide while Spotify is active) (\(r1.desk.spaceChanges) changes, \(r1.after))",
+                  r1.after == "Chrome" && r1.desk.spaceChanges == 2 && r1.desk.activeSpace == 0 && !r1.desk.fronted.contains(Z)
+                  && r1.desk.hidesWhileFront == 0)
+            // B: after the hand-back Spotify shows no window on this Space: no hide (a hide lets macOS front an app elsewhere).
+            check("spotify guard B: Spotify with no window on this Space -> no hide at all (\(r1.desk.hides) hides)", r1.desk.hides == 0)
+            // R2: all on one Space: the hide comes after Chrome is back.
+            let r2 = pick(running: true) { _, _ in }
+            check("spotify guard R2: one Space -> no Space change, Spotify hidden only after Chrome is back (\(r2.desk.hides) hides, \(r2.desk.hidesWhileFront) while active)",
+                  r2.desk.spaceChanges == 0 && r2.desk.hides >= 1 && r2.desk.hidesWhileFront == 0 && r2.after == "Chrome")
+            // R3: activate() is refused and Chrome shows no window on Spotify's Space: the arm-time note still opens it.
+            let r3 = pick(running: true) { desk, _ in desk.refuseActivate = true; desk.windowAfterJump = false; desk.spaceOf = [S: 1, Z: 2] }
+            check("spotify guard R3: activate() refused after the Space moved -> the workspace open of Chrome (window noted at the click) brings the start Space back (\(r3.desk.reopens) opens, \(r3.after), Space \(r3.desk.activeSpace))",
+                  r3.desk.reopens >= 1 && r3.after == "Chrome" && r3.desk.activeSpace == 0 && !r3.desk.fronted.contains(Z))
+            // R4: activate() and the open are both refused: the last resort (hide first) after 3 fails AND lastResortAfter.
+            let r4 = pick(running: true) { desk, runner in
+                desk.refuseActivate = true; desk.refuseReopen = true; desk.nextAfterHide = nil; runner.jumps = [0.05, 0.3, 0.6, 0.9]
+            }
+            check("spotify guard R4: every hand-off refused -> the last resort gives Chrome the front, the guard ends, only Chrome is ever activated (\(r4.after))",
+                  r4.after == "Chrome" && !r4.guarding && r4.desk.hides >= 1 && !r4.desk.activated.isEmpty && r4.desk.activated.allSatisfy { $0 == C })
+            // R4t: three fast refused hand-offs are not yet the last resort: it also waits lastResortAfter (here 1.5 s).
+            final class Seen { var at: [(TimeInterval, Int)] = []; let lock = NSLock() }
+            let seen4 = Seen(), t4 = Date()
+            timing.lastResortAfter = 1.5
+            let r4t = pick(running: true, onActivate: { _, desk in
+                seen4.lock.lock(); seen4.at.append((Date().timeIntervalSince(t4), desk.hides)); seen4.lock.unlock()
+            }) { desk, runner in desk.refuseActivate = true; desk.refuseReopen = true; desk.nextAfterHide = nil; runner.jumps = [0.05] }
+            timing.lastResortAfter = 0.3
+            let early4 = seen4.at.filter { $0.0 - (seen4.at.first?.0 ?? 0) < 1.0 }
+            check("spotify guard R4t: 3 fast refused hand-offs -> no last resort (no hide) before lastResortAfter (\(early4.count) activates in 1 s, \(early4.map(\.1).max() ?? 0) hides)",
+                  early4.count >= 4 && early4.allSatisfy { $0.1 == 0 } && r4t.desk.activated.allSatisfy { $0 == C })
+            // R5: Spotify was in front at the click: nothing to give back.
+            let r5 = pick(running: true) { desk, _ in desk.set(S) }
+            check("spotify guard R5: Spotify in front at the click -> no hide, no activate, no Space change",
+                  r5.desk.hides == 0 && r5.desk.activated.isEmpty && r5.desk.spaceChanges == 0
+                  && r5.runner.scripts.allSatisfy { !$0.contains("activate") && !$0.contains("open location") && !$0.contains("reopen") })
+            // R6: Chrome has no window (Finder with none) and the active app cannot be read: Spotify's window stays on top,
+            // so the hide follows a working activate() at once.
+            let r6 = pick(running: true) { desk, _ in desk.beforeWindow = false; desk.activeKnown = false; desk.spotifyOnTop = true }
+            check(String(format: "spotify guard R6: the app in front before has no window -> activate, then the hide at once, no open (longest %.0f ms)", r6.longest * 1000),
+                  r6.desk.hides >= 1 && r6.desk.hidesWhileFront == 0 && r6.longest < 0.15 && r6.desk.reopens == 0 && r6.after == "Chrome")
+            // R7: "Open Spotify" (release) during the hand-off: no open of Chrome and no hide after it.
+            let r7 = pick(running: true, onActivate: { focus, _ in focus.release() }) { desk, _ in desk.refuseActivate = true }
+            check("spotify guard R7: release() during the hand-off -> no workspace open and no hide after it (\(r7.desk.reopens) opens, \(r7.desk.hides) hides)",
+                  r7.desk.activations == 1 && r7.desk.reopens == 0 && r7.desk.hides == 0 && !r7.guarding)
+            // R8: a click (on the Dock: no app fronted yet) during the hand-off: no more activate or open after it.
+            let r8 = pick(running: true, onActivate: { _, desk in desk.markInput() }) { desk, runner in
+                desk.refuseActivate = true; desk.nextAfterHide = nil; runner.jumps = [0.2] // the click is well after the arm
+            }
+            check("spotify guard R8: a click during the hand-off -> no workspace open and no second activate (\(r8.desk.activations) activates, \(r8.desk.reopens) opens)",
+                  r8.desk.activations == 1 && r8.desk.reopens == 0 && r8.after == "Chrome")
+            // A: Spotify activates on Space 1 and the front read is stale until the Space moved (live: the busy main run
+            // loop); the Space moves 0.1 s after the activation. The fresh active-app read hands the front back first.
+            let stale = pick(running: true) { desk, _ in desk.spaceOf = [S: 1]; desk.staleFront = true; desk.switchDelay = 0.1; desk.nextAfterHide = nil }
+            check("spotify guard A: Spotify active on another Space with a stale front read -> handed back before the Space moves (\(stale.desk.spaceChanges) changes, \(stale.after))",
+                  stale.desk.spaceChanges == 0 && stale.desk.activeSpace == 0 && stale.after == "Chrome" && stale.desk.activations >= 1)
+            // The pick's own click (its mouse-down comes before the row's action) is not a take-over.
+            let trig = pick(running: true, trigger: true) { _, _ in }
+            check("spotify guard: the pick's own click is not a take-over -> Chrome gets the front back (\(trig.after), \(trig.desk.activations) activates)",
+                  trig.after == "Chrome" && trig.desk.activations >= 1 && trig.desk.hides >= 1)
+            // A later click on another app still stands the guard down, also after the pick's own click.
+            let later = pick(running: true, trigger: true, afterTap: clickZalo) { desk, runner in runner.jumps = [0.5]; desk.nextAfterHide = nil }
+            check("spotify guard: a later click on another app still ends the give-back -> Zalo stays, no activate, no open (\(later.after))",
+                  later.after == "Zalo" && later.desk.activations == 0 && later.desk.reopens == 0 && later.desk.hides >= 1)
         }
 
         let fake = FakeSpotify()
