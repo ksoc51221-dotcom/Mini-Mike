@@ -449,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // not a question (`spokenDone`).
                     let shown = AgentRequest.spokenDone(line, request: text, context: self.commands.actionContext, toolCalls: tools.steps,
                                                         toolsOK: tools.okCalls, web: tools.marks.web, stopped: loop.lastStopped)
-                    askedBack = shown.awaitAnswer
+                    askedBack = shown.awaitAnswer || AgentRequest.spokenAsk(line) != nil // M2-R 1: an ASK: end asks back, armed or not
                     if shown.awaitAnswer {
                         self.askedFollowUp(text, spoken: followUp, question: shown.line, model: ModelChoice(rawValue: profile.model))
                     }
@@ -473,7 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let shown = AgentRequest.afterDone(line, request: text, context: self.commands.actionContext,
                                                    toolsOK: tools.okCalls, stopped: loop.lastStopped) // Repair A2-2
-                askedBack = shown.awaitAnswer
+                askedBack = shown.awaitAnswer || AgentRequest.spokenAsk(line) != nil // M2-R 1: an ASK: end asks back, armed or not
                 if shown.awaitAnswer { self.askedFollowUp(text, spoken: followUp, question: shown.line) }
                 last(shown.line, false)
             case .failed(let line): last(line, true)

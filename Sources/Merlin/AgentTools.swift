@@ -888,7 +888,8 @@ final class AgentTools {
                     return mac.calendarAdd(title, start, minutes)
                 }
             }
-            return keepTarget(calendar, confirmed({ mac.confirmEventIn(title, start, minutes, calendar) }, no: "The user said don't add it.") {
+            // M2-R 2: the dialog and the add keep the full label; the kept target is the calendar's name only.
+            return keepTarget(mac.calendarTargetName(calendar), confirmed({ mac.confirmEventIn(title, start, minutes, calendar) }, no: "The user said don't add it.") {
                 onMain { onStep?("Adding to your calendar") }
                 return mac.calendarAddIn(title, start, minutes, calendar)
             })
@@ -1705,9 +1706,17 @@ final class AgentTools {
     }
 
     /// Round 19 build 5, C4a: keeps the app-checked calendar or list name of an add that worked.
-    private func keepTarget(_ name: String, _ r: AgentToolResult) -> AgentToolResult {
-        if !r.isError { okLock.lock(); usedTarget = name; okLock.unlock() }
+    private func keepTarget(_ name: String?, _ r: AgentToolResult) -> AgentToolResult {
+        if !r.isError, let kept = name.flatMap(Self.storedTarget) { okLock.lock(); usedTarget = kept; okLock.unlock() }
         return r
+    }
+
+    /// M2-R 2: a target name as the task memory may keep it: nil when empty, when it holds "@" or "＠" (an account
+    /// e-mail) or when it holds a secret.
+    static func storedTarget(_ name: String) -> String? {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.contains("@"), !t.contains("＠"), !AgentMemory.holdsSecret(t) else { return nil }
+        return t
     }
 
     /// Must-fix 8: each "Name | phones | emails" line of a Contacts result: its numbers and addresses map to the name

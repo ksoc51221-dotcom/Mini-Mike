@@ -1118,7 +1118,8 @@ final class AgentLoop {
         let line: String, ok: Bool
         switch outcome {
         case .question: return nil
-        case .done(let l): line = l; ok = !stopped && !l.hasPrefix("Stopped:")
+        // M2-R 1: an ASK: end asks back (armed or not): the model's question is never a task's result.
+        case .done(let l): if AgentRequest.spokenAsk(l) != nil { return nil }; line = l; ok = !stopped && !l.hasPrefix("Stopped:")
         case .failed(let l): line = l; ok = false
         }
         return TaskRun(words: words, resultText: chat ? nil : line, note: tools.savedNote, target: tools.target,

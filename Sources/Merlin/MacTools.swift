@@ -37,6 +37,9 @@ struct MacBackend {
     var reminderListNamed: (String?) -> String? = { _ in nil }
     var confirmReminderIn: (String, Date?, String) -> Bool = { _, _, _ in false }
     var remindersAddIn: (String, Date?, String) -> AgentToolResult = { _, _, _ in AgentToolResult(text: "No Reminders list is ready.", isError: true) }
+    /// M2-R 2: the name alone of the calendar a dialog label names (never the account, which can be the owner's e-mail),
+    /// for the kept target only. A fake: the label as it is (the tools still drop a name with "@").
+    var calendarTargetName: (String) -> String? = { $0 }
 
     static let live = live(agent: nil)
 
@@ -56,7 +59,8 @@ struct MacBackend {
                           calendarAddIn: MacTools.liveCalendarAddIn,
                           reminderListNamed: MacTools.liveReminderListNamed,
                           confirmReminderIn: { t, d, l in MacTools.confirm(who + "Add this to Apple Reminders?", t + (d.map { "\nDue \(MacTools.say($0))" } ?? "") + "\nList: \(l)", yes: "Add") },
-                          remindersAddIn: MacTools.liveRemindersAddIn)
+                          remindersAddIn: MacTools.liveRemindersAddIn,
+                          calendarTargetName: { MacTools.calendarName(ofLabel: $0, in: CalendarStore.destinations()) })
     }
 }
 
@@ -150,6 +154,12 @@ enum MacTools {
         return byName.count == 1 ? byName[0].label : nil
     }
 
+    /// M2-R 2: the `Destination.name` of the one calendar with this label; nil for none or two.
+    static func calendarName(ofLabel label: String, in all: [CalendarStore.Destination]) -> String? {
+        let hits = all.filter { $0.label == label }
+        return hits.count == 1 ? hits[0].name : nil
+    }
+
     static func liveCalendarAddIn(_ title: String, _ start: Date, _ minutes: Int, _ calendar: String) -> AgentToolResult {
         let hits = CalendarStore.destinations().filter { $0.label == calendar }
         guard hits.count == 1 else { return AgentToolResult(text: "That calendar isn't available any more. Nothing was added.", isError: true) }
@@ -174,11 +184,20 @@ enum MacTools {
     static func liveReminderListNamed(_ name: String?) -> String? {
         let r = MailTools.osascript(reminderListsScript, [])
         guard !r.isError else { return nil }
-        let lines = r.text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return reminderList(named: name, inScriptOutput: r.text)
+    }
+
+    /// M2-R 3: the list from `reminderListsScript`'s output (the default's name, then every list's name). The matches
+    /// are counted one by one (two lists with one name are two, in any case, as AppleScript's `whose name is` reads
+    /// them); only exactly one gives its name. With no name: the default's name only when no other list shares it,
+    /// else nil (the old dialog and the add to the true default).
+    static func reminderList(named name: String?, inScriptOutput text: String) -> String? {
+        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard let first = lines.first else { return nil }
-        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return first }
-        let hits = Set(lines.dropFirst().filter { $0.caseInsensitiveCompare(name) == .orderedSame })
-        return hits.count == 1 ? hits.first : nil
+        let want = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = want.isEmpty ? first : want
+        let hits = lines.dropFirst().filter { $0.caseInsensitiveCompare(key) == .orderedSame }
+        return hits.count == 1 ? hits[0] : nil
     }
 
     /// The list's name and the values go to AppleScript as arguments, never as script text.

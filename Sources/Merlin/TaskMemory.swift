@@ -404,9 +404,12 @@ final class TaskMemory: ObservableObject {
     static func line(_ e: TaskEntry) -> String {
         let date = day(e.date)
         if e.personal { return "- \(date): a private task (\(e.ok ? "done" : "failed"))" }
-        var result = e.result.map(piece).flatMap { $0.isEmpty ? nil : cut($0, 90) } ?? (e.ok ? "done" : "did not finish")
+        // M2-R 1: a result that is the model's ASK: question renders as no result.
+        var result = e.result.map(piece).flatMap { $0.isEmpty || AgentRequest.spokenAsk($0) != nil ? nil : cut($0, 90) }
+            ?? (e.ok ? "done" : "did not finish")
         var tag = e.apps.map(piece).joined(separator: ", ")
-        if let t = e.target.map(piece), !t.isEmpty { tag += (tag.isEmpty ? "" : ": ") + cut(t, 40) }
+        // M2-R 2: a target that holds an address sign (an account e-mail) never renders.
+        if let t = e.target.map(piece), !t.isEmpty, !holdsAt(t), !holdsAt(e.target ?? "") { tag += (tag.isEmpty ? "" : ": ") + cut(t, 40) }
         var note = e.note.map(piece).flatMap { $0.isEmpty ? nil : " in the note '\(cut($0, 40))'" } ?? ""
         func fixed() -> Int { "- \(date): asked \"\" -> \(result)\(note)\(tag.isEmpty ? "" : " [\(tag)]")".count }
         if fixed() > maxLine - 20 { note = "" }
@@ -417,6 +420,9 @@ final class TaskMemory: ObservableObject {
         let words = w.count > room ? String(w.prefix(max(room - 1, 0))) + "…" : w
         return "- \(date): asked \"\(words)\" -> \(result)\(note)\(tag.isEmpty ? "" : " [\(tag)]")"
     }
+
+    /// M2-R 2: "@" or the full-width "＠" anywhere.
+    nonisolated static func holdsAt(_ text: String) -> Bool { text.contains("@") || text.contains("＠") }
 
     private static func fit(_ line: String) -> String { line.count > maxLine ? String(line.prefix(maxLine - 1)) + "…" : line }
 
